@@ -197,6 +197,8 @@ async def ingest_raw_event_record(
         async with db.begin_nested():
             db.add(event)
             await db.flush()
+        from app.services import sql_server_service
+        sql_server_service.record_ingested_event(1)
         return event
     except IntegrityError:
         return None
@@ -214,7 +216,8 @@ async def ingest_raw_event(db: AsyncSession, device: Device, item: dict,
 
 async def sync_device_events(db: AsyncSession, device: Device, hours: float = 24,
                              start_time: datetime | None = None,
-                             end_time: datetime | None = None) -> dict:
+                             end_time: datetime | None = None,
+                             log_when_empty: bool = True) -> dict:
     from app.services.device_service import adapter_for_device, mark_device_auth_error
     from app.services.factory_catalog import AUTH_ERROR_MESSAGE
 
@@ -260,17 +263,18 @@ async def sync_device_events(db: AsyncSession, device: Device, hours: float = 24
             error = str(e)
         logger.warning("Sync events %s error: %s", device.name, e)
     status = "FAILED" if error else ("COMPLETED" if synced or not skipped else "NO_NEW")
-    log_entry = DeviceSyncLog(
-        device_id=device.id,
-        device_name=device.name,
-        status=status,
-        events_synced=synced,
-        events_skipped=skipped,
-        error_message=error,
-        synced_at=datetime.now(timezone.utc),
-    )
-    db.add(log_entry)
-    await db.flush()
+    if log_when_empty or synced > 0 or error:
+        log_entry = DeviceSyncLog(
+            device_id=device.id,
+            device_name=device.name,
+            status=status,
+            events_synced=synced,
+            events_skipped=skipped,
+            error_message=error,
+            synced_at=datetime.now(timezone.utc),
+        )
+        db.add(log_entry)
+        await db.flush()
     return {"device_id": device.id, "device_name": device.name, "status": status,
             "fetched": total_raw, "synced": synced, "skipped": skipped, "error": error}
 

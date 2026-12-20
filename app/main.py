@@ -85,18 +85,24 @@ async def lifespan(app: FastAPI):
     async with engine.begin() as conn:
         await conn.run_sync(_ensure_tables)
         await conn.run_sync(_migrate_columns)
+        await conn.run_sync(_ensure_indexes)
         await conn.run_sync(_bootstrap_system_settings)
         await conn.run_sync(_bootstrap_sync)
         await conn.run_sync(_migrate_plaintext_secrets)
     await _seed_initial_data()
+    from app.services import alert_stream, sql_server_service
+    sql_server_service.warm_caches_in_background()
     _poll_stop_event = asyncio.Event()
     poll_task = asyncio.create_task(_run_polling(_poll_stop_event))
+    fast_poll_task = asyncio.create_task(_run_fast_polling(_poll_stop_event))
     stream_task = asyncio.create_task(_run_alert_streams(_poll_stop_event))
     yield
     _poll_stop_event.set()
+    await alert_stream.alert_stream_manager.stop()
     poll_task.cancel()
+    fast_poll_task.cancel()
     stream_task.cancel()
-    for t in (poll_task, stream_task):
+    for t in (poll_task, fast_poll_task, stream_task):
         try:
             await t
         except asyncio.CancelledError:
@@ -285,6 +291,42 @@ def _migrate_columns(sync_conn):
             pass
 
 
+def _ensure_indexes(sync_conn):
+    """Create partial & covering indexes on access_events idempotently for fast status/events queries."""
+    from sqlalchemy import text
+
+    false_lit = "0" if sync_conn.dialect.name == "sqlite" else "FALSE"
+    ddl_statements = [
+        (
+            "ix_access_events_sql_pending",
+            f"CREATE INDEX IF NOT EXISTS ix_access_events_sql_pending "
+            f"ON access_events(event_type, timestamp, id) WHERE sql_synced = {false_lit}",
+        ),
+        (
+            "ix_access_events_sql_errors",
+            "CREATE INDEX IF NOT EXISTS ix_access_events_sql_errors "
+            "ON access_events(timestamp DESC, id DESC) "
+            "WHERE sql_sync_error IS NOT NULL AND sql_sync_error != ''",
+        ),
+        (
+            "ix_access_events_device_time",
+            "CREATE INDEX IF NOT EXISTS ix_access_events_device_time "
+            "ON access_events(device_id, event_time DESC)",
+        ),
+        (
+            "ix_access_events_device_timestamp",
+            "CREATE INDEX IF NOT EXISTS ix_access_events_device_timestamp "
+            "ON access_events(device_id, timestamp DESC)",
+        ),
+    ]
+    for name, ddl in ddl_statements:
+        try:
+            sync_conn.execute(text(ddl))
+        except Exception as e:
+            logger.warning("Failed to ensure index %s: %s", name, e)
+    logger.info("Ensured access_events performance indexes")
+
+
 async def check_device_status() -> dict:
     from app.services.device_service import check_device_health
     return await check_device_health()
@@ -293,6 +335,11 @@ async def check_device_status() -> dict:
 async def _run_polling(stop_event: asyncio.Event):
     from app.services.poller import poll_loop
     await poll_loop(stop_event)
+
+
+async def _run_fast_polling(stop_event: asyncio.Event):
+    from app.services.poller import fast_poll_loop
+    await fast_poll_loop(stop_event)
 
 
 async def _run_alert_streams(stop_event: asyncio.Event):

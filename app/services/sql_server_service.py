@@ -4,10 +4,11 @@ import hashlib
 import json
 import logging
 import re
+import time
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -143,6 +144,13 @@ ENTER_DIRECTIONS = {"checkin", "breakin", "overtimein", "in", "enter"}
 
 _sync_lock = asyncio.Lock()
 _pending_notify_task: asyncio.Task | None = None
+
+# Module-level RAM caches to avoid Windows ODBC Registry scans and full-table COUNT(*) on /status
+_drivers_cache: dict[str, Any] | None = None
+STATS_COUNT_CACHE_TTL = 10.0
+LARGE_TABLE_CACHE_THRESHOLD = 5000
+_stats_count_cache: dict[str, Any] | None = None
+_stats_refresh_task: asyncio.Task | None = None
 
 
 def encrypt_password(plain: str) -> str:
@@ -332,7 +340,17 @@ def build_insert_sql(
     return insert_stmt, insert_keys
 
 
-def detect_available_drivers() -> dict[str, Any]:
+def reset_drivers_cache() -> None:
+    """Clear the cached ODBC/TDS driver detection result (mainly for tests)."""
+    global _drivers_cache
+    _drivers_cache = None
+
+
+def detect_available_drivers(use_cache: bool = True) -> dict[str, Any]:
+    global _drivers_cache
+    if use_cache and _drivers_cache is not None:
+        return dict(_drivers_cache)
+
     odbc_drivers: list[str] = []
     preferred_odbc: str | None = None
     pyodbc_available = False
@@ -361,13 +379,16 @@ def detect_available_drivers() -> dict[str, Any]:
         pass
 
     recommended = "pymssql" if pymssql_available else ("pyodbc" if preferred_odbc else "none")
-    return {
+    result = {
         "pyodbc_available": pyodbc_available,
         "pymssql_available": pymssql_available,
         "odbc_drivers": odbc_drivers,
         "preferred_odbc_driver": preferred_odbc,
         "recommended_backend": recommended,
     }
+    if use_cache:
+        _drivers_cache = dict(result)
+    return result
 
 
 def _is_odbc_driver_manager_error(err: Exception) -> bool:
@@ -472,7 +493,7 @@ def _open_mssql_connection(
     if not host or not database or not username:
         raise ValueError("Thiếu thông tin kết nối SQL Server (Host, Database, Username).")
 
-    drivers_info = detect_available_drivers()
+    drivers_info = detect_available_drivers(use_cache=False)
     pref = (driver_preference or "auto").strip().lower()
 
     if pref == "pymssql":
@@ -1164,10 +1185,98 @@ def _push_batch_sync(
 
 
 def _unsynced_filter(only_valid_auth: bool):
-    conds = [or_(AccessEvent.sql_synced.is_(False), AccessEvent.sql_synced.is_(None))]
+    """Filter matching partial covering index ix_access_events_sql_pending (WHERE sql_synced = 0)."""
+    conds = [AccessEvent.sql_synced == False]  # noqa: E712 — compiles to '= 0' to hit SQLite partial index
     if only_valid_auth:
         conds.append(AccessEvent.event_type == "ACCESS_GRANTED")
     return conds
+
+
+def _error_present_clause():
+    """Literal predicate matching partial index ix_access_events_sql_errors."""
+    return text("access_events.sql_sync_error IS NOT NULL AND access_events.sql_sync_error != ''")
+
+
+def _session_db_key(db: AsyncSession) -> str:
+    try:
+        bind = db.get_bind()
+        url = getattr(bind, "url", None)
+        if url is not None:
+            return str(url)
+    except Exception:
+        pass
+    return settings.database_url
+
+
+def invalidate_stats_cache() -> None:
+    global _stats_count_cache
+    _stats_count_cache = None
+
+
+def record_ingested_event(delta: int = 1) -> None:
+    """Keep cached total_events fresh without re-scanning 1.8M+ rows."""
+    if _stats_count_cache is not None and delta:
+        _stats_count_cache["total_events"] = max(0, int(_stats_count_cache["total_events"]) + int(delta))
+
+
+def record_synced_events(delta: int) -> None:
+    """Keep cached synced_count fresh immediately after a sync batch commits."""
+    if _stats_count_cache is not None and delta:
+        total = int(_stats_count_cache["total_events"])
+        _stats_count_cache["synced_count"] = min(total, max(0, int(_stats_count_cache["synced_count"]) + int(delta)))
+
+
+async def _compute_total_and_synced_counts(db: AsyncSession) -> tuple[int, int]:
+    """Compute (total_events, synced_count) using covering indexes (no full table scan)."""
+    total_events = (await db.execute(select(func.count(AccessEvent.id)))).scalar() or 0
+    unsynced_all = (await db.execute(
+        select(func.count(AccessEvent.id)).where(AccessEvent.sql_synced == False)  # noqa: E712
+    )).scalar() or 0
+    synced_count = max(0, int(total_events) - int(unsynced_all))
+    return int(total_events), int(synced_count)
+
+
+async def _refresh_stats_count_cache_bg() -> None:
+    global _stats_count_cache
+    try:
+        async with async_session_factory() as db:
+            db_key = _session_db_key(db)
+            total_events, synced_count = await _compute_total_and_synced_counts(db)
+            _stats_count_cache = {
+                "db_key": db_key,
+                "total_events": total_events,
+                "synced_count": synced_count,
+                "updated_at": time.monotonic(),
+            }
+    except asyncio.CancelledError:
+        pass
+    except Exception as e:
+        logger.debug("Background stats count refresh failed: %s", e)
+
+
+def _schedule_stats_count_refresh() -> None:
+    global _stats_refresh_task
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    if _stats_refresh_task is not None and not _stats_refresh_task.done():
+        return
+    _stats_refresh_task = loop.create_task(_refresh_stats_count_cache_bg())
+
+
+async def warm_caches() -> None:
+    """Pre-warm driver detection and aggregate event counts at startup."""
+    await asyncio.to_thread(detect_available_drivers, True)
+    await _refresh_stats_count_cache_bg()
+
+
+def warm_caches_in_background() -> None:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    loop.create_task(warm_caches())
 
 
 async def sync_pending_events(
@@ -1261,6 +1370,8 @@ async def sync_pending_events(
 
         if not rows_payload:
             await db.flush()
+            if skipped_no_id_events:
+                record_synced_events(len(skipped_no_id_events))
             remaining = (await db.execute(
                 select(func.count(AccessEvent.id)).where(*conds)
             )).scalar() or 0
@@ -1312,6 +1423,9 @@ async def sync_pending_events(
             cfg.last_sync_at = now
         cfg.last_sync_error = last_err[:500] if last_err else None
         await db.flush()
+        total_marked_synced = len(batch_res["succeeded_ids"]) + len(skipped_no_id_events) + len(extra_skipped_no_id)
+        if total_marked_synced:
+            record_synced_events(total_marked_synced)
 
         remaining = (await db.execute(
             select(func.count(AccessEvent.id)).where(*conds)
@@ -1329,28 +1443,62 @@ async def sync_pending_events(
 
 
 async def get_sync_stats(db: AsyncSession) -> dict[str, Any]:
+    global _stats_count_cache
     cfg = await get_or_create_config(db)
-    total_events = (await db.execute(select(func.count(AccessEvent.id)))).scalar() or 0
-    synced_count = (await db.execute(
-        select(func.count(AccessEvent.id)).where(AccessEvent.sql_synced.is_(True))
-    )).scalar() or 0
     pending_conds = _unsynced_filter(bool(cfg.only_valid_auth))
+    err_clause = _error_present_clause()
+
+    # Fast partial-index queries (<1 ms even on 2M+ rows)
     pending_count = (await db.execute(
         select(func.count(AccessEvent.id)).where(*pending_conds)
     )).scalar() or 0
     error_count = (await db.execute(
-        select(func.count(AccessEvent.id)).where(
-            *pending_conds,
-            AccessEvent.sql_sync_error.is_not(None),
-            AccessEvent.sql_sync_error != "",
-        )
+        select(func.count(AccessEvent.id)).where(*pending_conds, err_clause)
     )).scalar() or 0
-    recent_err_rows = list((await db.execute(
-        select(AccessEvent)
-        .where(AccessEvent.sql_sync_error.is_not(None), AccessEvent.sql_sync_error != "")
-        .order_by(AccessEvent.timestamp.desc(), AccessEvent.id.desc())
-        .limit(5)
-    )).scalars().all())
+
+    recent_err_rows: list[AccessEvent] = []
+    if error_count > 0:
+        recent_err_rows = list((await db.execute(
+            select(AccessEvent)
+            .where(err_clause)
+            .order_by(AccessEvent.timestamp.desc(), AccessEvent.id.desc())
+            .limit(5)
+        )).scalars().all())
+    else:
+        # Also check if any non-pending row still has an error (e.g. only_valid_auth toggled)
+        has_any_err = (await db.execute(
+            select(AccessEvent.id).where(err_clause).limit(1)
+        )).scalar_one_or_none()
+        if has_any_err is not None:
+            recent_err_rows = list((await db.execute(
+                select(AccessEvent)
+                .where(err_clause)
+                .order_by(AccessEvent.timestamp.desc(), AccessEvent.id.desc())
+                .limit(5)
+            )).scalars().all())
+
+    db_key = _session_db_key(db)
+    now_mono = time.monotonic()
+    cached = _stats_count_cache
+    if (
+        cached is not None
+        and cached.get("db_key") == db_key
+        and int(cached.get("total_events", 0)) >= LARGE_TABLE_CACHE_THRESHOLD
+    ):
+        total_events = int(cached["total_events"])
+        synced_count = int(cached["synced_count"])
+        if (now_mono - float(cached.get("updated_at", 0.0))) > STATS_COUNT_CACHE_TTL:
+            _schedule_stats_count_refresh()
+    else:
+        total_events, synced_count = await _compute_total_and_synced_counts(db)
+        if total_events >= LARGE_TABLE_CACHE_THRESHOLD:
+            _stats_count_cache = {
+                "db_key": db_key,
+                "total_events": total_events,
+                "synced_count": synced_count,
+                "updated_at": now_mono,
+            }
+
     recent_errors = [
         {
             "id": e.id,

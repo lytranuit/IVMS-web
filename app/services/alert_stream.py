@@ -18,6 +18,13 @@ logger = logging.getLogger("hik-access")
 
 HEARTBEAT_EVENT_TYPES = {"heartbeat", "videoloss", "keepalive"}
 MAX_STREAM_BUFFER_BYTES = 4 * 1024 * 1024
+FAST_POLL_INTERVAL_SECONDS = 5
+SLOT_BUSY_RETRY_MIN_SECONDS = 90.0
+SLOT_BUSY_RETRY_MAX_SECONDS = 120.0
+SLOT_BUSY_FRIENDLY_MESSAGE = (
+    "Kênh AlertStream đơn của thiết bị đang được giữ bởi iVMS-4200 khác trong LAN "
+    "(deployExceedMax) — hệ thống đã tự chuyển sang quét nhanh 5s/lần, vẫn nhận đủ 100% sự kiện sang SQL Server"
+)
 
 
 def _strip_ns(tag: str) -> str:
@@ -361,9 +368,38 @@ class AlertStreamManager:
 
     def __init__(self):
         self._tasks: dict[int, asyncio.Task] = {}
+        self._active_clients: dict[int, Any] = {}
         self._status: dict[int, dict[str, Any]] = {}
         self._running = False
+        self._stop_event: asyncio.Event | None = None
         self._db_write_lock = asyncio.Lock()
+
+    def get_slot_busy_device_ids(self) -> list[int]:
+        """Return device IDs currently in deployExceedMax (slot_busy) state for 5s Fast-Poll."""
+        return [
+            int(st["device_id"])
+            for st in self._status.values()
+            if st.get("state") == "slot_busy" and st.get("device_id") is not None
+        ]
+
+    def record_fast_poll_result(
+        self,
+        device_id: int,
+        synced: int = 0,
+        error: str | None = None,
+    ) -> None:
+        st = self._status.get(device_id)
+        if st is None:
+            return
+        now_iso = datetime.now(timezone.utc).isoformat()
+        st["last_fast_poll_at"] = now_iso
+        if synced > 0:
+            st["events_received"] = int(st.get("events_received") or 0) + int(synced)
+            st["last_event_at"] = now_iso
+        if error and st.get("state") == "slot_busy":
+            st["fast_poll_error"] = str(error)[:200]
+        else:
+            st["fast_poll_error"] = None
 
     def get_status(self) -> dict[str, Any]:
         items = sorted(self._status.values(), key=lambda x: x.get("device_name", ""))
@@ -371,12 +407,16 @@ class AlertStreamManager:
         unsupported = sum(1 for x in items if x.get("state") == "unsupported")
         slot_busy = sum(1 for x in items if x.get("state") == "slot_busy")
         supported = len(items) - unsupported
+        active_streams = connected + slot_busy
         return {
             "running": self._running,
             "total_streams": len(items),
             "supported_streams": supported,
             "connected_streams": connected,
             "slot_busy_streams": slot_busy,
+            "fast_poll_streams": slot_busy,
+            "active_streams": active_streams,
+            "fast_poll_interval_seconds": FAST_POLL_INTERVAL_SECONDS,
             "unsupported_streams": unsupported,
             "devices": items,
         }
@@ -429,113 +469,136 @@ class AlertStreamManager:
             "device_name": device_name,
             "host": device_info["host"],
             "state": "connecting",
+            "mode": "alert_stream",
+            "fast_poll_interval": None,
             "events_received": 0,
             "last_event_at": None,
+            "last_fast_poll_at": None,
             "last_error": None,
             "sub_status_code": None,
+            "next_retry_seconds": None,
             "reconnects": 0,
         })
         backoff = 3.0
+        slot_busy_backoff = SLOT_BUSY_RETRY_MIN_SECONDS
 
         while not stop_event.is_set():
             if st.get("state") != "slot_busy":
                 st["state"] = "connecting"
+            wait_seconds = backoff
             try:
                 # Longer read timeout (300s) prevents needless reconnect churn on quiet uIP/0.9 controllers
                 timeout = httpx.Timeout(connect=10.0, read=300.0, write=10.0, pool=10.0)
-                async with httpx.AsyncClient(verify=False, timeout=timeout) as client:
-                    # Strictly READ-ONLY GET request
-                    async with client.stream("GET", url, auth=auth) as resp:
-                        if resp.status_code == 401:
-                            # 401 Circuit Breaker: stop immediately, NEVER retry
-                            st["state"] = "auth_error"
-                            st["sub_status_code"] = "unauthorized"
-                            st["last_error"] = AUTH_ERROR_MESSAGE
-                            logger.warning(
-                                "AlertStream 401 Circuit Breaker tripped for %s (%s): stopping stream",
-                                device_name,
-                                device_info["host"],
-                            )
-                            await self._trip_auth_error(device_id)
-                            return
-                        if resp.status_code != 200:
-                            err_body = await resp.aread()
-                            sub_code, status_str = _parse_alert_error_body(err_body)
-                            st["sub_status_code"] = sub_code or None
-                            if sub_code.lower() == "deployexceedmax":
-                                st["state"] = "slot_busy"
-                                st["last_error"] = (
-                                    "HTTP 400 (deployExceedMax): Thiết bị đã đầy kênh AlertStream đồng thời "
-                                    "(iVMS-4200 hoặc phiên cũ đang giữ) — đang nhận log qua Poller 60s"
-                                )
-                                st["reconnects"] = int(st.get("reconnects") or 0) + 1
-                                backoff = max(backoff, 15.0)
-                                logger.info(
-                                    "AlertStream %s (%s) deployExceedMax (slot busy); will retry in %.0fs",
+                client = httpx.AsyncClient(verify=False, timeout=timeout)
+                self._active_clients[device_id] = client
+                try:
+                    async with client:
+                        # Strictly READ-ONLY GET request
+                        async with client.stream("GET", url, auth=auth) as resp:
+                            if resp.status_code == 401:
+                                # 401 Circuit Breaker: stop immediately, NEVER retry
+                                st["state"] = "auth_error"
+                                st["mode"] = "stopped"
+                                st["fast_poll_interval"] = None
+                                st["sub_status_code"] = "unauthorized"
+                                st["last_error"] = AUTH_ERROR_MESSAGE
+                                logger.warning(
+                                    "AlertStream 401 Circuit Breaker tripped for %s (%s): stopping stream",
                                     device_name,
                                     device_info["host"],
-                                    backoff,
                                 )
-                            elif resp.status_code == 404 or sub_code.lower() == "notsupport":
-                                st["state"] = "unsupported"
-                                st["last_error"] = (
-                                    f"HTTP {resp.status_code} ({sub_code or 'notSupport'}): "
-                                    "Thiết bị không hỗ trợ alertStream — dùng Poller 60s"
-                                )
-                                logger.info(
-                                    "AlertStream %s (%s) unsupported (%s); relying on Poller 60s",
-                                    device_name,
-                                    device_info["host"],
-                                    sub_code or resp.status_code,
-                                )
+                                await self._trip_auth_error(device_id)
                                 return
+                            if resp.status_code != 200:
+                                err_body = await resp.aread()
+                                sub_code, status_str = _parse_alert_error_body(err_body)
+                                st["sub_status_code"] = sub_code or None
+                                if sub_code.lower() == "deployexceedmax":
+                                    st["state"] = "slot_busy"
+                                    st["mode"] = "fast_poll"
+                                    st["fast_poll_interval"] = FAST_POLL_INTERVAL_SECONDS
+                                    st["last_error"] = SLOT_BUSY_FRIENDLY_MESSAGE
+                                    st["reconnects"] = int(st.get("reconnects") or 0) + 1
+                                    wait_seconds = slot_busy_backoff
+                                    st["next_retry_seconds"] = int(wait_seconds)
+                                    slot_busy_backoff = min(slot_busy_backoff + 15.0, SLOT_BUSY_RETRY_MAX_SECONDS)
+                                    logger.info(
+                                        "AlertStream %s (%s) deployExceedMax (slot busy) — Fast-Poll %ds active; retry alertStream in %.0fs",
+                                        device_name,
+                                        device_info["host"],
+                                        FAST_POLL_INTERVAL_SECONDS,
+                                        wait_seconds,
+                                    )
+                                elif resp.status_code == 404 or sub_code.lower() == "notsupport":
+                                    st["state"] = "unsupported"
+                                    st["mode"] = "poller"
+                                    st["fast_poll_interval"] = None
+                                    st["last_error"] = (
+                                        f"HTTP {resp.status_code} ({sub_code or 'notSupport'}): "
+                                        "Thiết bị không hỗ trợ alertStream — dùng Poller 60s"
+                                    )
+                                    logger.info(
+                                        "AlertStream %s (%s) unsupported (%s); relying on Poller 60s",
+                                        device_name,
+                                        device_info["host"],
+                                        sub_code or resp.status_code,
+                                    )
+                                    return
+                                else:
+                                    detail = f"HTTP {resp.status_code}"
+                                    if sub_code:
+                                        detail += f" ({sub_code})"
+                                    elif status_str:
+                                        detail += f" ({status_str})"
+                                    st["state"] = "error"
+                                    st["last_error"] = detail
+                                    raise RuntimeError(detail)
                             else:
-                                detail = f"HTTP {resp.status_code}"
-                                if sub_code:
-                                    detail += f" ({sub_code})"
-                                elif status_str:
-                                    detail += f" ({status_str})"
-                                st["state"] = "error"
-                                st["last_error"] = detail
-                                raise RuntimeError(detail)
-                        else:
-                            st["state"] = "connected"
-                            st["last_error"] = None
-                            st["sub_status_code"] = None
-                            backoff = 3.0
-                            boundary = _extract_boundary(resp.headers.get("content-type", ""))
-                            buf = b""
+                                st["state"] = "connected"
+                                st["mode"] = "alert_stream"
+                                st["fast_poll_interval"] = None
+                                st["last_error"] = None
+                                st["sub_status_code"] = None
+                                st["next_retry_seconds"] = None
+                                backoff = 3.0
+                                slot_busy_backoff = SLOT_BUSY_RETRY_MIN_SECONDS
+                                boundary = _extract_boundary(resp.headers.get("content-type", ""))
+                                buf = b""
 
-                            async for chunk in resp.aiter_bytes():
-                                if stop_event.is_set():
-                                    break
-                                if not chunk:
-                                    continue
-                                buf += chunk
-                                frames, buf = extract_stream_frames(buf, boundary=boundary)
-                                for body_bytes, part_ct in frames:
-                                    parsed = parse_hikvision_alert_payload(body_bytes, part_ct)
-                                    for item in parsed:
-                                        inserted = await self._ingest_stream_event(device_id, item)
-                                        if inserted:
-                                            st["events_received"] = int(st.get("events_received") or 0) + 1
-                                            st["last_event_at"] = datetime.now(timezone.utc).isoformat()
+                                async for chunk in resp.aiter_bytes():
+                                    if stop_event.is_set():
+                                        break
+                                    if not chunk:
+                                        continue
+                                    buf += chunk
+                                    frames, buf = extract_stream_frames(buf, boundary=boundary)
+                                    for body_bytes, part_ct in frames:
+                                        parsed = parse_hikvision_alert_payload(body_bytes, part_ct)
+                                        for item in parsed:
+                                            inserted = await self._ingest_stream_event(device_id, item)
+                                            if inserted:
+                                                st["events_received"] = int(st.get("events_received") or 0) + 1
+                                                st["last_event_at"] = datetime.now(timezone.utc).isoformat()
+                finally:
+                    self._active_clients.pop(device_id, None)
             except asyncio.CancelledError:
                 st["state"] = "stopped"
                 raise
             except Exception as e:
-                st["state"] = "reconnecting"
+                if st.get("state") != "slot_busy":
+                    st["state"] = "reconnecting"
                 st["last_error"] = str(e)[:200]
                 st["reconnects"] = int(st.get("reconnects") or 0) + 1
-                logger.debug("AlertStream %s disconnected: %s (retry in %.0fs)", device_name, e, backoff)
+                logger.debug("AlertStream %s disconnected: %s (retry in %.0fs)", device_name, e, wait_seconds)
 
             if stop_event.is_set():
                 break
             try:
-                await asyncio.wait_for(stop_event.wait(), timeout=backoff)
+                await asyncio.wait_for(stop_event.wait(), timeout=wait_seconds)
                 break
             except asyncio.TimeoutError:
-                backoff = min(backoff * 2.0, 60.0)
+                if st.get("state") != "slot_busy":
+                    backoff = min(backoff * 2.0, 60.0)
 
         st["state"] = "stopped"
 
@@ -560,8 +623,13 @@ class AlertStreamManager:
                 else:
                     self._status.pop(did, None)
 
-        # Start missing or finished tasks (only for non-auth_error active devices)
+        # Start missing or finished tasks (only for non-auth_error active devices, 1 stream per IP:port)
+        seen_endpoints: set[tuple[str, int]] = set()
         for d in eligible:
+            endpoint = ((d.host or "").strip(), int(d.port or 80))
+            if endpoint in seen_endpoints:
+                continue
+            seen_endpoints.add(endpoint)
             existing = self._tasks.get(d.id)
             if existing is None or existing.done():
                 info = {
@@ -575,8 +643,39 @@ class AlertStreamManager:
                 }
                 self._tasks[d.id] = asyncio.create_task(self._stream_device(info, stop_event))
 
+    async def stop(self) -> None:
+        """Gracefully close all active httpx alertStream clients (sending TCP FIN) and cancel tasks."""
+        self._running = False
+        if self._stop_event is not None:
+            self._stop_event.set()
+
+        clients = list(self._active_clients.values())
+        self._active_clients.clear()
+        close_coros = []
+        for client in clients:
+            aclose = getattr(client, "aclose", None)
+            if callable(aclose):
+                close_coros.append(aclose())
+        if close_coros:
+            try:
+                await asyncio.wait_for(asyncio.gather(*close_coros, return_exceptions=True), timeout=3.0)
+            except asyncio.TimeoutError:
+                pass
+
+        tasks = list(self._tasks.values())
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            try:
+                await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=3.0)
+            except asyncio.TimeoutError:
+                pass
+        self._tasks.clear()
+
     async def run(self, stop_event: asyncio.Event):
         self._running = True
+        self._stop_event = stop_event
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=3.0)
             return
@@ -594,12 +693,7 @@ class AlertStreamManager:
                 except asyncio.TimeoutError:
                     pass
         finally:
-            self._running = False
-            for task in list(self._tasks.values()):
-                task.cancel()
-            if self._tasks:
-                await asyncio.gather(*self._tasks.values(), return_exceptions=True)
-            self._tasks.clear()
+            await self.stop()
 
 
 alert_stream_manager = AlertStreamManager()

@@ -1395,3 +1395,286 @@ async def test_match_persons_to_existing_groups_single_multidoor_partial_and_ide
         for d in (dev1, dev2, dev_ta):
             await db.delete(d)
         await db.commit()
+
+
+# ============================================================================
+# 4. Partial Indexes, /sql-server/status Speed & Caching, Fast-Poll 5s & Graceful Stop
+# ============================================================================
+
+async def test_sql_server_partial_indexes_driver_cache_and_fast_status(db, monkeypatch):
+    import sys
+    import time
+    import types
+    from sqlalchemy import text as sa_text
+    from app.main import _ensure_indexes, app
+
+    # 1. Ensure partial/covering indexes are created idempotently and used by SQLite query planner
+    conn = await db.connection()
+    await conn.run_sync(_ensure_indexes)
+    await conn.run_sync(_ensure_indexes)  # Idempotent second call
+
+    idx_rows = (await db.execute(sa_text(
+        "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='access_events'"
+    ))).fetchall()
+    idx_names = {r[0] for r in idx_rows}
+    assert "ix_access_events_sql_pending" in idx_names
+    assert "ix_access_events_sql_errors" in idx_names
+    assert "ix_access_events_device_time" in idx_names
+    assert "ix_access_events_device_timestamp" in idx_names
+
+    plan_pending = (await db.execute(sa_text(
+        "EXPLAIN QUERY PLAN SELECT count(id) FROM access_events "
+        "WHERE sql_synced = 0 AND event_type = 'ACCESS_GRANTED'"
+    ))).fetchall()
+    plan_pending_txt = " ".join(str(r[-1]) for r in plan_pending)
+    assert "ix_access_events_sql_pending" in plan_pending_txt
+
+    plan_errors = (await db.execute(sa_text(
+        "EXPLAIN QUERY PLAN SELECT count(id) FROM access_events "
+        "WHERE sql_sync_error IS NOT NULL AND sql_sync_error != ''"
+    ))).fetchall()
+    plan_errors_txt = " ".join(str(r[-1]) for r in plan_errors)
+    assert "ix_access_events_sql_errors" in plan_errors_txt
+
+    # 2. detect_available_drivers() caches pyodbc.drivers() in RAM (only 1 call across repeated requests)
+    driver_scan_calls = {"count": 0}
+    fake_pyodbc = types.ModuleType("pyodbc")
+
+    def counting_drivers():
+        driver_scan_calls["count"] += 1
+        return ["ODBC Driver 17 for SQL Server"]
+
+    fake_pyodbc.drivers = counting_drivers
+    monkeypatch.setitem(sys.modules, "pyodbc", fake_pyodbc)
+    sql_server_service.reset_drivers_cache()
+    try:
+        for _ in range(5):
+            info = sql_server_service.detect_available_drivers()
+            assert info["preferred_odbc_driver"] == "ODBC Driver 17 for SQL Server"
+        assert driver_scan_calls["count"] == 1
+    finally:
+        sql_server_service.reset_drivers_cache()
+
+    # 3. /api/v1/sql-server/status returns accurate counts quickly
+    sql_server_service.invalidate_stats_cache()
+    admin = await _make_user(db, "ADMIN")
+    dev = Device(
+        name=f"A.FAST-{_uid()}", host="192.0.2.55", port=80,
+        username="admin", password="pw", door_count=4, is_active=True,
+    )
+    db.add(dev)
+    await db.flush()
+    ev_synced = AccessEvent(
+        event_id=f"dev{dev.id}:s1", employee_id=0, event_type="ACCESS_GRANTED",
+        timestamp=datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc),
+        device_id=dev.id, device_name=dev.name, employee_no="0001", sql_synced=True,
+    )
+    ev_pending = AccessEvent(
+        event_id=f"dev{dev.id}:p1", employee_id=0, event_type="ACCESS_GRANTED",
+        timestamp=datetime(2026, 12, 20, 12, 1, 0, tzinfo=timezone.utc),
+        device_id=dev.id, device_name=dev.name, employee_no="0002", sql_synced=False,
+    )
+    ev_err = AccessEvent(
+        event_id=f"dev{dev.id}:e1", employee_id=0, event_type="ACCESS_GRANTED",
+        timestamp=datetime(2026, 12, 20, 12, 2, 0, tzinfo=timezone.utc),
+        device_id=dev.id, device_name=dev.name, employee_no="0003",
+        sql_synced=False, sql_sync_error="Simulated timeout",
+    )
+    db.add_all([ev_synced, ev_pending, ev_err])
+    await db.flush()
+
+    async def override_get_db():
+        yield db
+
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            t0 = time.perf_counter()
+            r = await client.get("/api/v1/sql-server/status", headers=_bearer(admin))
+            elapsed_ms = (time.perf_counter() - t0) * 1000
+            assert r.status_code == 200
+            assert elapsed_ms < 500
+            body = r.json()
+            assert body["stats"]["pending_count"] >= 2
+            assert body["stats"]["error_count"] >= 1
+            assert body["stats"]["synced_count"] >= 1
+            assert "active_streams" in body["realtime"]
+            assert body["realtime"]["fast_poll_interval_seconds"] == 5
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        sql_server_service.invalidate_stats_cache()
+        await db.execute(delete(AccessEvent).where(AccessEvent.device_id == dev.id))
+        await db.delete(dev)
+        await db.execute(delete(User).where(User.id == admin.id))
+        await db.commit()
+
+
+async def test_slot_busy_fast_poll_5s_active_total_and_graceful_stop(db, monkeypatch):
+    import asyncio
+    from contextlib import asynccontextmanager
+    from app.models.device_sync_log import DeviceSyncLog
+    from app.services import poller
+    from app.services.alert_stream import AlertStreamManager
+
+    # 1. Verify deployExceedMax transitions to slot_busy with 90-120s retry & 26/26 active_streams
+    xml_deploy = (
+        b'<ResponseStatus><statusCode>6</statusCode>'
+        b'<subStatusCode>deployExceedMax</subStatusCode></ResponseStatus>'
+    )
+    closed_clients: list[int] = []
+
+    class FakeBusyResp:
+        status_code = 400
+        headers = {}
+
+        async def aread(self) -> bytes:
+            return xml_deploy
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    def make_busy_client(stop_ev: asyncio.Event):
+        class FakeClient:
+            def __init__(self, **kwargs):
+                self._id = id(self)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def aclose(self):
+                closed_clients.append(self._id)
+
+            def stream(self, method: str, url: str, auth=None):
+                stop_ev.set()
+                return FakeBusyResp()
+
+        return FakeClient
+
+    mgr = AlertStreamManager()
+    dev_busy_info = {
+        "id": 25, "name": "A.MF2.F1.5", "host": "192.0.2.25",
+        "port": 80, "username": "admin", "password": "pw", "use_https": False,
+    }
+    stop_ev = asyncio.Event()
+    monkeypatch.setattr(alert_stream.httpx, "AsyncClient", make_busy_client(stop_ev))
+    await mgr._stream_device(dev_busy_info, stop_ev)
+
+    st_busy = mgr._status[25]
+    assert st_busy["sub_status_code"] == "deployExceedMax"
+    assert st_busy["mode"] == "fast_poll"
+    assert st_busy["fast_poll_interval"] == 5
+    assert 90 <= int(st_busy["next_retry_seconds"]) <= 120
+    assert "iVMS-4200" in (st_busy["last_error"] or "")
+
+    # Simulate 24 AlertStream + 2 Fast-Poll 5s -> active_streams = 26 / 26
+    mgr._status.clear()
+    for i in range(1, 25):
+        mgr._status[i] = {"device_id": i, "device_name": f"A.DEV.{i:02d}", "host": f"192.0.2.{i}", "state": "connected"}
+    mgr._status[25] = {"device_id": 25, "device_name": "A.MF2.F1.5", "host": "192.0.2.25", "state": "slot_busy", "mode": "fast_poll", "events_received": 0}
+    mgr._status[26] = {"device_id": 26, "device_name": "A.QC.2", "host": "192.0.2.32", "state": "slot_busy", "mode": "fast_poll", "events_received": 0}
+
+    summary = mgr.get_status()
+    assert summary["total_streams"] == 26
+    assert summary["connected_streams"] == 24
+    assert summary["slot_busy_streams"] == 2
+    assert summary["fast_poll_streams"] == 2
+    assert summary["active_streams"] == 26
+    assert set(mgr.get_slot_busy_device_ids()) == {25, 26}
+
+    # 2. Verify graceful stop() explicitly closes active httpx clients (TCP FIN)
+    class DummyOpenClient:
+        def __init__(self):
+            self.closed = False
+
+        async def aclose(self):
+            self.closed = True
+
+    c1, c2 = DummyOpenClient(), DummyOpenClient()
+    mgr._active_clients[1] = c1
+    mgr._active_clients[2] = c2
+    await mgr.stop()
+    assert c1.closed is True and c2.closed is True
+    assert mgr._active_clients == {}
+
+    # 3. Verify poller.run_fast_poll_once polls ONLY slot_busy devices, ingests events, & notifies SQL sync
+    dev_ok = Device(
+        name=f"A.OK-{_uid()}", host="192.0.2.210", port=80,
+        username="admin", password="pw", door_count=4, is_active=True, is_online=True, status="online",
+    )
+    dev_shared = Device(
+        name=f"A.SHARED-{_uid()}", host="192.0.2.211", port=80,
+        username="admin", password="pw", door_count=4, is_active=True, is_online=True, status="online",
+    )
+    db.add_all([dev_ok, dev_shared])
+    await db.commit()
+    dev_ok_id = dev_ok.id
+    dev_shared_id = dev_shared.id
+
+    polled_hosts: list[str] = []
+    notify_calls = {"count": 0}
+    events_to_return = [[
+        {
+            "serialNo": 88001,
+            "time": "2026-12-20T14:00:00+07:00",
+            "major": 5,
+            "minor": 1,
+            "employeeNoString": "00008801",
+            "name": "Fast Poll User",
+            "doorNo": 1,
+            "currentVerifyMode": "card",
+        }
+    ], []]
+
+    class FakeFastPollAdapter:
+        def __init__(self, d: Device):
+            self.d = d
+            self.auth_failed = False
+
+        async def fetch_events_raw(self, start_time=None, end_time=None):
+            polled_hosts.append(self.d.host)
+            return events_to_return.pop(0) if events_to_return else []
+
+    @asynccontextmanager
+    async def fake_session_factory():
+        yield db
+
+    fake_mgr = AlertStreamManager()
+    fake_mgr._status[dev_ok.id] = {"device_id": dev_ok.id, "device_name": dev_ok.name, "host": dev_ok.host, "state": "connected", "events_received": 0}
+    fake_mgr._status[dev_shared.id] = {"device_id": dev_shared.id, "device_name": dev_shared.name, "host": dev_shared.host, "state": "slot_busy", "events_received": 0}
+
+    monkeypatch.setattr(poller, "async_session_factory", fake_session_factory)
+    monkeypatch.setattr(alert_stream, "alert_stream_manager", fake_mgr)
+    monkeypatch.setattr(device_service, "adapter_for_device", lambda d: FakeFastPollAdapter(d))
+    monkeypatch.setattr(sql_server_service, "notify_new_events", lambda: notify_calls.__setitem__("count", notify_calls["count"] + 1))
+
+    try:
+        res1 = await poller.run_fast_poll_once()
+        assert res1["device_ids"] == [dev_shared.id]
+        assert res1["synced"] == 1
+        assert polled_hosts == [dev_shared.host]
+        assert notify_calls["count"] == 1
+        assert fake_mgr._status[dev_shared.id]["events_received"] == 1
+        assert fake_mgr._status[dev_shared.id]["last_event_at"] is not None
+
+        # Second fast-poll with 0 new events must NOT spam DeviceSyncLog with NO_NEW rows
+        logs_before = len((await db.execute(
+            select(DeviceSyncLog).where(DeviceSyncLog.device_id == dev_shared.id)
+        )).scalars().all())
+        res2 = await poller.run_fast_poll_once()
+        assert res2["synced"] == 0
+        logs_after = len((await db.execute(
+            select(DeviceSyncLog).where(DeviceSyncLog.device_id == dev_shared.id)
+        )).scalars().all())
+        assert logs_after == logs_before
+    finally:
+        await db.execute(delete(AccessEvent).where(AccessEvent.device_id.in_([dev_ok_id, dev_shared_id])))
+        await db.execute(delete(DeviceSyncLog).where(DeviceSyncLog.device_id.in_([dev_ok_id, dev_shared_id])))
+        await db.execute(delete(Device).where(Device.id.in_([dev_ok_id, dev_shared_id])))
+        await db.commit()

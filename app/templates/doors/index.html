@@ -617,12 +617,22 @@ async function rescanAllDoors(){
 }
 
 document.addEventListener('DOMContentLoaded', () => {
+  if (window.__doorsRefreshTimer) {
+    clearInterval(window.__doorsRefreshTimer);
+    window.__doorsRefreshTimer = null;
+  }
   refreshAllDoorStatuses(false);
-  setInterval(() => {
+  window.__doorsRefreshTimer = setInterval(() => {
     if(document.visibilityState === 'visible'){
       refreshAllDoorStatuses(false);
     }
   }, AUTO_REFRESH_MS);
+  window.addEventListener('beforeunload', () => {
+    if (window.__doorsRefreshTimer) {
+      clearInterval(window.__doorsRefreshTimer);
+      window.__doorsRefreshTimer = null;
+    }
+  });
   document.addEventListener('visibilitychange', () => {
     if(document.visibilityState === 'visible' && (Date.now() - lastFetchedAtMs) >= AUTO_REFRESH_MS){
       refreshAllDoorStatuses(false);

@@ -13,9 +13,15 @@ from app.services.device_service import check_all_devices
 logger = logging.getLogger("hik-access")
 
 POLL_INTERVAL_SECONDS = 60
+FAST_POLL_INTERVAL_SECONDS = 5
 
 
-async def _sync_events_incremental(db, device: Device) -> dict:
+async def _sync_events_incremental(
+    db,
+    device: Device,
+    lookback_minutes: int = 5,
+    log_when_empty: bool = True,
+) -> dict:
     last = (await db.execute(
         select(func.max(AccessEvent.timestamp)).where(AccessEvent.device_id == device.id)
     )).scalar()
@@ -23,11 +29,98 @@ async def _sync_events_incremental(db, device: Device) -> dict:
     if last is not None:
         if last.tzinfo is None:
             last = last.replace(tzinfo=timezone.utc)
-        start = last - timedelta(minutes=5)
+        start = last - timedelta(minutes=lookback_minutes)
     else:
         start = now - timedelta(hours=1)
     end = now + timedelta(minutes=5)
-    return await event_service.sync_device_events(db, device, start_time=start, end_time=end)
+    return await event_service.sync_device_events(
+        db,
+        device,
+        start_time=start,
+        end_time=end,
+        log_when_empty=log_when_empty,
+    )
+
+
+async def run_fast_poll_once(device_ids: list[int] | None = None) -> dict:
+    """Fast-poll (5s) only devices whose single alertStream slot is held by another client (deployExceedMax).
+
+    POST /ISAPI/AccessControl/AcsEvent?format=json is stateless and never hits deployExceedMax,
+    so these shared DS-K2604T controllers continue delivering realtime events alongside iVMS-4200.
+    """
+    from app.services import alert_stream, sql_server_service
+
+    target_ids = (
+        list(device_ids)
+        if device_ids is not None
+        else alert_stream.alert_stream_manager.get_slot_busy_device_ids()
+    )
+    if not target_ids:
+        return {"polled": 0, "synced": 0, "device_ids": []}
+
+    polled_ids: list[int] = []
+    total_synced = 0
+    async with async_session_factory() as db:
+        try:
+            devices = list((await db.execute(
+                select(Device)
+                .where(
+                    Device.id.in_(target_ids),
+                    Device.is_active.is_(True),
+                    Device.is_online.is_(True),
+                    Device.status != "auth_error",
+                )
+                .order_by(Device.name)
+            )).scalars().all())
+            for device in devices:
+                polled_ids.append(device.id)
+                try:
+                    res = await _sync_events_incremental(
+                        db,
+                        device,
+                        lookback_minutes=3,
+                        log_when_empty=False,
+                    )
+                    synced = int(res.get("synced") or 0)
+                    err = res.get("error")
+                    if synced > 0 or err:
+                        await db.commit()
+                    total_synced += synced
+                    alert_stream.alert_stream_manager.record_fast_poll_result(
+                        device.id, synced=synced, error=err
+                    )
+                    if synced > 0:
+                        sql_server_service.notify_new_events()
+                except Exception as e:
+                    await db.rollback()
+                    alert_stream.alert_stream_manager.record_fast_poll_result(
+                        device.id, synced=0, error=str(e)
+                    )
+                    logger.debug("Fast-Poll %s exception: %s", device.name, e)
+        except Exception as e:
+            await db.rollback()
+            logger.debug("Fast-Poll cycle failed: %s", e)
+    if total_synced:
+        logger.info("Fast-Poll (5s) synced %d new event(s) from %d slot_busy device(s)", total_synced, len(polled_ids))
+    return {"polled": len(polled_ids), "synced": total_synced, "device_ids": polled_ids}
+
+
+async def fast_poll_loop(stop_event: asyncio.Event):
+    """Background 5s fast-poll loop for slot_busy (deployExceedMax) devices."""
+    try:
+        await asyncio.wait_for(stop_event.wait(), timeout=FAST_POLL_INTERVAL_SECONDS)
+        return
+    except asyncio.TimeoutError:
+        pass
+    while not stop_event.is_set():
+        try:
+            await run_fast_poll_once()
+        except Exception as e:
+            logger.debug("Fast-Poll loop error: %s", e)
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=FAST_POLL_INTERVAL_SECONDS)
+        except asyncio.TimeoutError:
+            pass
 
 
 async def run_poll_once():

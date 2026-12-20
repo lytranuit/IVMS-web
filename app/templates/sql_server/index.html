@@ -478,21 +478,30 @@ async function refreshStatus(){
     const connectedStreams = rt.connected_streams || 0;
     const unsupportedStreams = rt.unsupported_streams || 0;
     const slotBusyStreams = rt.slot_busy_streams || 0;
+    const activeStreams = rt.active_streams ?? (connectedStreams + slotBusyStreams);
+    const fastPollSec = rt.fast_poll_interval_seconds || 5;
 
     if (totalStreams > 0) {
       document.querySelectorAll('.js-device-count').forEach(el => {
         el.textContent = String(totalStreams);
       });
     }
+    const statStreamsEl = document.getElementById('statStreams');
+    const statStreamsSubEl = document.getElementById('statStreamsSub');
     if (unsupportedStreams > 0) {
-      document.getElementById('statStreams').textContent = connectedStreams + ' / ' + supportedStreams + ' hỗ trợ';
-      document.getElementById('statStreamsSub').textContent = '(+' + unsupportedStreams + ' máy nhận log qua Poller 60s)';
+      statStreamsEl.textContent = activeStreams + ' / ' + supportedStreams + ' Active';
+      statStreamsEl.className = 'fs-3 fw-bold ' + (activeStreams >= supportedStreams && supportedStreams > 0 ? 'text-success' : 'text-info');
+      const parts = [connectedStreams + ' AlertStream'];
+      if (slotBusyStreams > 0) parts.push(slotBusyStreams + ' Fast-Poll ' + fastPollSec + 's');
+      parts.push(unsupportedStreams + ' Poller 60s');
+      statStreamsSubEl.textContent = parts.join(' + ');
     } else {
-      document.getElementById('statStreams').textContent = connectedStreams + ' / ' + totalStreams;
+      statStreamsEl.textContent = activeStreams + ' / ' + totalStreams + ' Active';
+      statStreamsEl.className = 'fs-3 fw-bold ' + (activeStreams === totalStreams && totalStreams > 0 ? 'text-success' : (activeStreams > 0 ? 'text-info' : 'text-warning'));
       if (slotBusyStreams > 0) {
-        document.getElementById('statStreamsSub').textContent = slotBusyStreams + ' máy bận kênh (deployExceedMax) — đang dùng Poller 60s';
+        statStreamsSubEl.textContent = connectedStreams + ' AlertStream + ' + slotBusyStreams + ' Fast-Poll ' + fastPollSec + 's (chia sẻ kênh với iVMS-4200)';
       } else {
-        document.getElementById('statStreamsSub').textContent = 'Kết hợp Poller 60s chống mất log';
+        statStreamsSubEl.textContent = 'Kết hợp Poller 60s chống mất log';
       }
     }
     document.getElementById('webhookUrl').value = rt.webhook_url || '';
@@ -506,18 +515,19 @@ async function refreshStatus(){
       sRows.innerHTML = devs.map(d => {
         let cls = 'warning';
         let label = d.state;
-        if (d.state === 'connected') { cls = 'success'; label = 'connected'; }
+        if (d.state === 'connected') { cls = 'success'; label = 'AlertStream'; }
         else if (d.state === 'connecting') { cls = 'info'; label = 'connecting'; }
-        else if (d.state === 'slot_busy') { cls = 'warning text-dark'; label = 'đầy kênh (Poller 60s)'; }
+        else if (d.state === 'slot_busy') { cls = 'info text-dark'; label = 'Fast-Poll ' + (d.fast_poll_interval || fastPollSec) + 's (Shared)'; }
         else if (d.state === 'unsupported') { cls = 'secondary'; label = 'chỉ dùng Poller 60s'; }
         else if (d.state === 'auth_error') { cls = 'danger'; label = 'lỗi xác thực (401)'; }
+        const noteText = d.last_error || (d.state === 'connected' ? 'OK — Realtime AlertStream' : 'OK');
         return '<tr>' +
           '<td class="fw-semibold">' + esc(d.device_name) + '</td>' +
           '<td class="font-monospace small">' + esc(d.host) + '</td>' +
           '<td><span class="badge bg-' + cls + '">' + esc(label) + '</span></td>' +
           '<td>' + esc(d.events_received || 0) + '</td>' +
           '<td class="small">' + esc(d.last_event_at ? d.last_event_at.replace('T', ' ').slice(0, 19) : '--') + '</td>' +
-          '<td class="small text-muted">' + esc(d.last_error || 'OK') + '</td>' +
+          '<td class="small text-muted">' + esc(noteText) + '</td>' +
           '</tr>';
       }).join('');
     }
