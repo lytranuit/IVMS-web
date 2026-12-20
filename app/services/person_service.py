@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import csv
+import inspect
 import io
 import logging
 import os
@@ -525,6 +526,37 @@ async def capture_fingerprint_from_device(
     return res
 
 
+def fingerprint_device_priority(d: Device) -> tuple:
+    """Prioritize terminals exposing numOfFP (DS-K1T*) first, then DS-K1A* terminals, then controllers."""
+    model = (d.model or "").upper()
+    if "K1T" in model:
+        tier = 0
+    elif d.door_count == 0 or "K1A" in model:
+        tier = 1
+    else:
+        tier = 2
+    return (tier, d.name or "")
+
+
+def _template_fingerprint_key(template_data: str) -> str:
+    """Normalize fingerprint template for dedup: trim trailing 8 checksum bytes only on full-length templates."""
+    tpl = (template_data or "").strip()
+    return tpl[:-8] if len(tpl) > 24 else tpl
+
+
+def _adapter_accepts_expected_count(adapter) -> bool:
+    fn = getattr(adapter, "get_user_fingerprints", None)
+    if fn is None:
+        return False
+    try:
+        params = inspect.signature(fn).parameters
+        return "expected_count" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        return False
+
+
 async def pull_fingerprints_from_devices(
     db: AsyncSession,
     person_id: int,
@@ -544,17 +576,13 @@ async def pull_fingerprints_from_devices(
         all_devs = list((await db.execute(
             select(Device).where(Device.is_active.is_(True)).order_by(Device.id)
         )).scalars().all())
-        # Prioritize direct fingerprint terminals (DS-K1A802AMF-B, DS-K1T320MFWX) first
-        def _priority(d: Device) -> tuple:
-            model = (d.model or "").upper()
-            is_terminal = d.door_count == 0 or "K1A" in model or "K1T" in model
-            return (0 if is_terminal else 1, d.name or "")
         devices = sorted(
             [d for d in all_devs if (d.status or "").lower() != "auth_error"],
-            key=_priority,
+            key=fingerprint_device_priority,
         )
 
     found_by_fno: dict[int, dict] = {}
+    found_cores: set[str] = set()
     scanned_devices: list[str] = []
     source_devices: list[str] = []
     for dev in devices:
@@ -571,18 +599,26 @@ async def pull_fingerprints_from_devices(
             device_service.mark_device_auth_error(dev)
             continue
         if fps:
-            source_devices.append(dev.name)
+            added_from_dev = False
             for fp in fps:
+                tpl = (fp.get("template_data") or "").strip()
+                if not tpl:
+                    continue
                 fno = int(fp.get("finger_no") or 1)
-                if fno not in found_by_fno:
+                core = _template_fingerprint_key(tpl)
+                if fno not in found_by_fno and core not in found_cores:
                     found_by_fno[fno] = {
                         "finger_no": fno,
                         "finger_type": fp.get("finger_type") or "normalFP",
-                        "template_data": fp["template_data"],
+                        "template_data": tpl,
                         "source_device": dev.name,
                     }
-            # Stop early when scanning automatically once we found templates on a terminal
-            if device_id is None and found_by_fno:
+                    found_cores.add(core)
+                    added_from_dev = True
+            if added_from_dev and dev.name not in source_devices:
+                source_devices.append(dev.name)
+            # Stop early automatically once we already gathered 2+ distinct fingerprints
+            if device_id is None and len(found_by_fno) >= 2:
                 break
 
     existing_map = {f.finger_no: f for f in await list_fingerprints(db, person.id)}
@@ -1727,6 +1763,7 @@ async def import_persons_from_device(
     include_persons: bool = True,
     include_cards: bool = True,
     include_fingerprints: bool = False,
+    fp_synced_emps: dict[str, int] | None = None,
 ) -> dict:
     from app.services import device_service
 
@@ -1779,8 +1816,7 @@ async def import_persons_from_device(
         await _sync_log(db, device, None, "import", "failed", result["error"])
         return result
 
-    default_folder = await folder_service.ensure_default_folder(db)
-    assigned_folder_id = default_folder.id
+    assigned_folder_id: int | None = None
     if target_folder_id is not None:
         tf = await folder_service.get_folder(db, int(target_folder_id))
         if tf is not None:
@@ -1830,6 +1866,7 @@ async def import_persons_from_device(
     fp_consecutive_errors = 0
     fp_probe_empty_count = 0
     fp_any_found_on_device = False
+    adapter_takes_expected = _adapter_accepts_expected_count(adapter) if should_pull_fp else False
     emp_to_user: dict[str, dict] = {}
     for u in users:
         eno = str(u.get("employeeNo") or "").strip()[:32]
@@ -1842,6 +1879,93 @@ async def import_persons_from_device(
         if eno not in emp_to_user:
             all_emps.append(eno)
 
+    # Phase 1 (Read-only DB + HTTP): query existing persons/fingerprints and pull all needed
+    # fingerprint templates BEFORE opening any SQLite write transaction so background workers
+    # (alert_stream, poller, SQL sync, backup) never encounter 'database is locked'.
+    existing_persons_by_emp: dict[str, Person] = {}
+    existing_fps_by_pid: dict[int, list[PersonFingerprint]] = {}
+    if all_emps:
+        p_rows = (await db.execute(
+            select(Person).where(Person.employee_no.in_(all_emps))
+        )).scalars().all()
+        for p_row in p_rows:
+            existing_persons_by_emp[p_row.employee_no] = p_row
+        if should_pull_fp and existing_persons_by_emp:
+            pids = [p.id for p in existing_persons_by_emp.values()]
+            fp_rows = (await db.execute(
+                select(PersonFingerprint)
+                .where(PersonFingerprint.person_id.in_(pids))
+                .order_by(PersonFingerprint.finger_no)
+            )).scalars().all()
+            for fp_row in fp_rows:
+                existing_fps_by_pid.setdefault(fp_row.person_id, []).append(fp_row)
+
+    fetched_fps_by_emp: dict[str, list[dict]] = {}
+    expected_fp_by_emp: dict[str, int | None] = {}
+    if should_pull_fp:
+        for emp_no in all_emps:
+            if not should_pull_fp:
+                break
+            person_existing = existing_persons_by_emp.get(emp_no)
+            if not include_persons and person_existing is None:
+                continue
+            user = emp_to_user.get(emp_no) or {}
+            expected_fp: int | None = None
+            u_fp_hint = user.get("numOfFP") if "numOfFP" in user else user.get("numOfFingerPrint")
+            if u_fp_hint is not None:
+                try:
+                    expected_fp = int(u_fp_hint)
+                except (TypeError, ValueError):
+                    expected_fp = None
+            expected_fp_by_emp[emp_no] = expected_fp
+            if expected_fp is not None and expected_fp <= 0:
+                continue
+
+            existing_list = existing_fps_by_pid.get(person_existing.id, []) if person_existing else []
+            existing_count = len(existing_list)
+            if expected_fp is not None:
+                if existing_count >= expected_fp:
+                    if fp_synced_emps is not None:
+                        fp_synced_emps[emp_no] = max(fp_synced_emps.get(emp_no, 0), existing_count)
+                    continue
+            else:
+                if fp_synced_emps is not None and fp_synced_emps.get(emp_no, 0) >= 1:
+                    continue
+                if existing_count >= 2:
+                    if fp_synced_emps is not None:
+                        fp_synced_emps[emp_no] = max(fp_synced_emps.get(emp_no, 0), existing_count)
+                    continue
+
+            try:
+                if adapter_takes_expected:
+                    fps = await adapter.get_user_fingerprints(emp_no, expected_count=expected_fp)
+                else:
+                    fps = await adapter.get_user_fingerprints(emp_no)
+                if getattr(adapter, "auth_failed", False):
+                    device_service.mark_device_auth_error(device)
+                    should_pull_fp = False
+                    break
+                if getattr(adapter, "last_fp_error", False):
+                    fp_consecutive_errors += 1
+                    if fp_consecutive_errors >= 3:
+                        logger.info("Skipping remaining fingerprint queries on %s after %d errors", device.name, fp_consecutive_errors)
+                        should_pull_fp = False
+                    continue
+                fp_consecutive_errors = 0
+                if fps:
+                    fp_any_found_on_device = True
+                    fetched_fps_by_emp[emp_no] = fps
+                elif not is_terminal_dev and not fp_any_found_on_device:
+                    fp_probe_empty_count += 1
+                    if fp_probe_empty_count >= 5:
+                        should_pull_fp = False
+            except Exception as e:
+                fp_consecutive_errors += 1
+                if fp_consecutive_errors >= 3:
+                    should_pull_fp = False
+                logger.debug("Import fingerprints %s from %s skipped: %s", emp_no, device.name, e)
+
+    # Phase 2 (Fast DB write burst): persist persons, cards, and fetched fingerprints
     for emp_no in all_emps:
         user = emp_to_user.get(emp_no) or {}
         name = (user.get("name") or "").strip() or f"User {emp_no}"
@@ -1853,7 +1977,7 @@ async def import_persons_from_device(
         if gender not in ("male", "female"):
             gender = None
 
-        person = await get_by_employee_no(db, emp_no)
+        person = existing_persons_by_emp.get(emp_no)
         if include_persons:
             if person is None:
                 person = Person(
@@ -1865,6 +1989,7 @@ async def import_persons_from_device(
                 db.add(person)
                 await db.flush()
                 await db.refresh(person)
+                existing_persons_by_emp[emp_no] = person
                 result["created"] += 1
             elif user:
                 if name and person.full_name != name:
@@ -1876,7 +2001,7 @@ async def import_persons_from_device(
                 if v_end:
                     person.validity_end = v_end
                 person.status = "active" if enabled else "inactive"
-                if person.folder_id is None:
+                if assigned_folder_id is not None:
                     person.folder_id = assigned_folder_id
                 person.sync_status = "synced"
                 person.sync_message = f"Cập nhật từ {device.name}"
@@ -1904,68 +2029,47 @@ async def import_persons_from_device(
                 await db.flush()
                 result["cards_added"] += 1
 
-        if should_pull_fp:
-            # Skip individual employee if UserInfo explicitly says numOfFP == 0
-            u_fp_hint = user.get("numOfFP") if "numOfFP" in user else user.get("numOfFingerPrint")
-            if u_fp_hint is not None:
-                try:
-                    if int(u_fp_hint) <= 0:
-                        continue
-                except (TypeError, ValueError):
-                    pass
-            try:
-                fps = await adapter.get_user_fingerprints(emp_no)
-                if getattr(adapter, "auth_failed", False):
-                    device_service.mark_device_auth_error(device)
-                    should_pull_fp = False
+        fps = fetched_fps_by_emp.get(emp_no)
+        if fps:
+            existing_list = existing_fps_by_pid.get(person.id, [])
+            existing_by_fno = {f.finger_no: f for f in existing_list}
+            existing_cores = {
+                _template_fingerprint_key(f.template_data)
+                for f in existing_list
+                if f.template_data
+            }
+            for fp in fps:
+                tpl = (fp.get("template_data") or "").strip()
+                if not tpl:
                     continue
-                if getattr(adapter, "last_fp_error", False):
-                    fp_consecutive_errors += 1
-                    if fp_consecutive_errors >= 3:
-                        logger.info("Skipping remaining fingerprint queries on %s after %d errors", device.name, fp_consecutive_errors)
-                        should_pull_fp = False
+                fno = int(fp.get("finger_no") or 1)
+                tpl_key = _template_fingerprint_key(tpl)
+                # Canonical iVMS-4200 merge: deduplicate strictly by (person_id, finger_no)
+                # and ignore identical templates with differing trailing checksum bytes
+                if fno in existing_by_fno or tpl_key in existing_cores:
+                    result["fingerprints_skipped"] += 1
                     continue
-                fp_consecutive_errors = 0
-                if fps:
-                    fp_any_found_on_device = True
-                    existing_list = await list_fingerprints(db, person.id)
-                    existing_by_fno = {f.finger_no: f for f in existing_list}
-                    existing_cores = {
-                        (f.template_data or "")[:-8]
-                        for f in existing_list
-                        if f.template_data
-                    }
-                    for fp in fps:
-                        tpl = (fp.get("template_data") or "").strip()
-                        if not tpl:
-                            continue
-                        fno = int(fp.get("finger_no") or 1)
-                        # Canonical iVMS-4200 merge: deduplicate strictly by (person_id, finger_no)
-                        # and ignore identical templates with differing trailing checksum bytes
-                        if fno in existing_by_fno or tpl[:-8] in existing_cores:
-                            result["fingerprints_skipped"] += 1
-                            continue
-                        db.add(PersonFingerprint(
-                            person_id=person.id,
-                            finger_no=fno,
-                            finger_type=fp.get("finger_type") or "normalFP",
-                            template_data=tpl,
-                            source_device=device.name,
-                        ))
-                        existing_by_fno[fno] = True  # type: ignore[assignment]
-                        existing_cores.add(tpl[:-8])
-                        fp_persons_touched.add(person.id)
-                        result["fingerprints_added"] += 1
-                    await db.flush()
-                elif not is_terminal_dev and not fp_any_found_on_device:
-                    fp_probe_empty_count += 1
-                    if fp_probe_empty_count >= 5:
-                        should_pull_fp = False
-            except Exception as e:
-                fp_consecutive_errors += 1
-                if fp_consecutive_errors >= 3:
-                    should_pull_fp = False
-                logger.debug("Import fingerprints %s from %s skipped: %s", emp_no, device.name, e)
+                new_fp = PersonFingerprint(
+                    person_id=person.id,
+                    finger_no=fno,
+                    finger_type=fp.get("finger_type") or "normalFP",
+                    template_data=tpl,
+                    source_device=device.name,
+                )
+                db.add(new_fp)
+                existing_by_fno[fno] = new_fp
+                existing_cores.add(tpl_key)
+                existing_fps_by_pid.setdefault(person.id, []).append(new_fp)
+                fp_persons_touched.add(person.id)
+                result["fingerprints_added"] += 1
+            await db.flush()
+            final_fp_count = len(existing_by_fno)
+            expected_fp = expected_fp_by_emp.get(emp_no)
+            if fp_synced_emps is not None:
+                if expected_fp is not None and final_fp_count >= expected_fp:
+                    fp_synced_emps[emp_no] = max(fp_synced_emps.get(emp_no, 0), final_fp_count)
+                elif expected_fp is None and final_fp_count >= 2:
+                    fp_synced_emps[emp_no] = max(fp_synced_emps.get(emp_no, 0), final_fp_count)
 
     result["fingerprints_persons"] = len(fp_persons_touched)
     fp_note = (

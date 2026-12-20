@@ -111,7 +111,6 @@ async def _seed_initial_data():
         async with async_session_factory() as db:
             created = await device_service.seed_default_devices(db)
             await folder_service.ensure_default_folder(db)
-            await folder_service.ensure_area_folders(db)
             await access_group_service.seed_standard_access_groups(db, only_if_empty=True)
             await sql_server_service.get_or_create_config(db)
             await db.commit()

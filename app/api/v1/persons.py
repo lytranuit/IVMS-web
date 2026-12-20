@@ -421,14 +421,11 @@ async def import_persons(
     devices = list((await db.execute(query)).scalars().all())
     if not devices:
         raise HTTPException(status_code=404, detail="Không có thiết bị để nhập")
-    # Prioritize fingerprint terminals first so fingerprint templates are captured fastest
-    def _dev_priority(d: Device) -> tuple:
-        model = (d.model or "").upper()
-        is_term = d.door_count == 0 or "K1A" in model or "K1T" in model
-        return (0 if is_term else 1, d.name or "")
-    devices.sort(key=_dev_priority)
+    # Prioritize fingerprint terminals exposing numOfFP (DS-K1T*) first, then DS-K1A*, then controllers
+    devices.sort(key=person_service.fingerprint_device_priority)
 
     results = []
+    fp_synced_emps: dict[str, int] = {}
     for device in devices:
         res = await person_service.import_persons_from_device(
             db, device, actor=current_user.username,
@@ -436,8 +433,11 @@ async def import_persons(
             include_persons=body.include_persons,
             include_cards=body.include_cards,
             include_fingerprints=body.include_fingerprints,
+            fp_synced_emps=fp_synced_emps,
         )
         results.append(res)
+        # Release SQLite write lock between devices so concurrent event/backup tasks stay unblocked
+        await db.commit()
     totals = {k: sum(int(r.get(k) or 0) for r in results)
               for k in ("created", "updated", "cards_added", "cards_skipped",
                         "fingerprints_added", "fingerprints_skipped",

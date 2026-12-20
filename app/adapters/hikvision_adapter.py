@@ -343,6 +343,7 @@ class HikvisionAdapter(DeviceAdapter):
         self.last_error: str | None = None
         self.auth_failed: bool = False
         self._prefer_single_write: bool = False
+        self._fp_needs_card_reader: bool = False
 
     def __repr__(self) -> str:
         # Never expose credentials in repr/logs
@@ -1146,48 +1147,145 @@ class HikvisionAdapter(DeviceAdapter):
             logger.debug("get_fingerprint_count %s failed: %s", self.host, e)
         return None
 
+    @staticmethod
+    def _is_no_fp_response(status: int, text: str) -> bool:
+        """Detect Hikvision 'no fingerprint at this slot/user' HTTP 400 responses (e.g. DS-K1A802AMF-B)."""
+        if status != 400 or not text:
+            return False
+        low = text.lower()
+        return (
+            "fingerprintnotlinkemployeeidorcard" in low
+            or "0x6000601b" in low
+            or "1610637339" in low
+            or '"status":"nofp"' in low.replace(" ", "")
+        )
+
+    def _parse_fp_json(
+        self,
+        text: str,
+        requested_fid: int | None = None,
+    ) -> tuple[list[tuple[dict, int | None]], str]:
+        """Parse FingerPrintUpload JSON response into list of (normalized_fp, explicit_fid) and status string."""
+        data = self._safe_json(text) or {}
+        if not isinstance(data, dict):
+            return [], ""
+        info = data.get("FingerPrintInfo", data)
+        if not isinstance(info, dict):
+            return [], ""
+        status_str = str(
+            info.get("status") or info.get("responseStatusStrg") or ""
+        ).strip()
+        fp_list = info.get("FingerPrintList") or []
+        if isinstance(fp_list, dict):
+            fp_list = [fp_list]
+        parsed: list[tuple[dict, int | None]] = []
+        for item in fp_list:
+            if not isinstance(item, dict):
+                continue
+            tdata = str(item.get("fingerData") or "").strip()
+            if not tdata:
+                continue
+            raw_fno = item.get("fingerPrintID")
+            if raw_fno is None or raw_fno == "":
+                raw_fno = item.get("fingerNo")
+            explicit_fno: int | None = None
+            if raw_fno is not None and raw_fno != "":
+                try:
+                    explicit_fno = int(raw_fno)
+                except (TypeError, ValueError):
+                    explicit_fno = None
+            fno = explicit_fno if explicit_fno is not None else (requested_fid if requested_fid is not None else 1)
+            if not (1 <= fno <= 10):
+                continue
+            ftype = str(item.get("fingerType") or "normalFP").strip() or "normalFP"
+            try:
+                rno = int(item.get("cardReaderNo") or 1)
+            except (TypeError, ValueError):
+                rno = 1
+            parsed.append((
+                {
+                    "finger_no": fno,
+                    "finger_type": ftype,
+                    "template_data": tdata,
+                    "card_reader_no": rno,
+                },
+                explicit_fno,
+            ))
+        return parsed, status_str
+
     async def get_user_fingerprints(
         self,
         employee_no: str,
         card_reader_no: int | None = None,
+        expected_count: int | None = None,
     ) -> list[dict]:
-        """Read registered fingerprint templates for an employee via POST /ISAPI/AccessControl/FingerPrintUpload."""
+        """Read all registered fingerprint templates for an employee via POST /ISAPI/AccessControl/FingerPrintUpload.
+
+        Hikvision ISAPI devices (DS-K1T320MFWX, DS-K1A802AMF-B, DS-K2604T) return only the first
+        fingerprint slot when FingerPrintUpload is called without ``fingerPrintID``. In addition,
+        DS-K1A802AMF-B ignores ``fingerPrintID`` unless ``cardReaderNo`` is also supplied (and
+        returns HTTP 400 ``fingerprintNotLinkEmployeeIdOrCard`` for empty slots). This method
+        auto-detects these behaviors and retrieves every registered slot 1..10.
+        """
         self.last_fp_error = False
         emp = str(employee_no or "").strip()
         if not emp or self.auth_failed:
             return []
-        cond: dict[str, Any] = {
+        if expected_count is not None:
+            try:
+                expected_count = int(expected_count)
+            except (TypeError, ValueError):
+                expected_count = None
+            if expected_count is not None and expected_count <= 0:
+                return []
+
+        req_timeout = min(max(self.timeout, 6.0), 10.0)
+        by_fno: dict[int, dict] = {}
+        seen_templates: set[str] = set()
+
+        def _merge_parsed(parsed: list[tuple[dict, int | None]]) -> int:
+            added_here = 0
+            for fp, explicit_fno in parsed:
+                fno = fp["finger_no"]
+                tdata = fp["template_data"]
+                # If firmware omitted fingerPrintID and echoed an already-seen template, ignore duplicate
+                if explicit_fno is None and tdata in seen_templates:
+                    continue
+                if fno in by_fno:
+                    continue
+                by_fno[fno] = fp
+                seen_templates.add(tdata)
+                added_here += 1
+            return added_here
+
+        # Step 1: Initial query without fingerPrintID
+        init_cond: dict[str, Any] = {
             "searchID": "fp_" + uuid.uuid4().hex[:10],
             "employeeNo": emp,
         }
         if card_reader_no is not None and int(card_reader_no) >= 1:
-            cond["cardReaderNo"] = int(card_reader_no)
+            init_cond["cardReaderNo"] = int(card_reader_no)
 
-        raw_items: list[dict] = []
+        init_status_str = ""
         try:
             st, text = await self._request(
                 "POST",
                 "/ISAPI/AccessControl/FingerPrintUpload?format=json",
-                content={"FingerPrintCond": cond},
+                content={"FingerPrintCond": init_cond},
                 headers={"Content-Type": "application/json"},
-                timeout=min(max(self.timeout, 6.0), 10.0),
+                timeout=req_timeout,
             )
             if st == 200 and text:
-                data = self._safe_json(text) or {}
-                info = data.get("FingerPrintInfo", data)
-                if isinstance(info, dict):
-                    fp_list = info.get("FingerPrintList") or []
-                    if isinstance(fp_list, dict):
-                        fp_list = [fp_list]
-                    for item in fp_list:
-                        if isinstance(item, dict):
-                            raw_items.append(item)
+                parsed, init_status_str = self._parse_fp_json(text, requested_fid=None)
+                _merge_parsed(parsed)
+            elif self._is_no_fp_response(st, text):
+                init_status_str = "NoFP"
             elif st in (400, 403, 404, 405, 500, 501, 503):
                 # Check XML fallback once; if that also fails, flag last_fp_error
                 xml_body = (
                     '<?xml version="1.0" encoding="UTF-8"?>'
                     '<FingerPrintCond version="2.0" xmlns="http://www.isapi.org/ver20/XMLSchema">'
-                    f"<searchID>{cond['searchID']}</searchID>"
+                    f"<searchID>{init_cond['searchID']}</searchID>"
                     f"<employeeNo>{emp}</employeeNo>"
                     "</FingerPrintCond>"
                 )
@@ -1196,11 +1294,12 @@ class HikvisionAdapter(DeviceAdapter):
                     "/ISAPI/AccessControl/FingerPrintUpload",
                     content=xml_body,
                     headers={"Content-Type": "application/xml"},
-                    timeout=min(max(self.timeout, 6.0), 10.0),
+                    timeout=req_timeout,
                 )
                 if st_x == 200 and text_x and "<" in text_x:
                     try:
                         root = ET.fromstring(text_x)
+                        xml_parsed: list[tuple[dict, int | None]] = []
                         for el in root.iter():
                             tag = el.tag.split("}")[-1] if "}" in el.tag else el.tag
                             if tag in ("FingerPrint", "FingerPrintInfo"):
@@ -1208,42 +1307,144 @@ class HikvisionAdapter(DeviceAdapter):
                                 for ch in el:
                                     ct = ch.tag.split("}")[-1] if "}" in ch.tag else ch.tag
                                     row[ct] = (ch.text or "").strip()
-                                if row.get("fingerData"):
-                                    raw_items.append(row)
+                                tdata = str(row.get("fingerData") or "").strip()
+                                if not tdata:
+                                    continue
+                                raw_fno = row.get("fingerPrintID") or row.get("fingerNo")
+                                exp_fno: int | None = None
+                                if raw_fno:
+                                    try:
+                                        exp_fno = int(raw_fno)
+                                    except (TypeError, ValueError):
+                                        exp_fno = None
+                                fno = exp_fno if exp_fno is not None else 1
+                                if 1 <= fno <= 10:
+                                    try:
+                                        rno = int(row.get("cardReaderNo") or 1)
+                                    except (TypeError, ValueError):
+                                        rno = 1
+                                    xml_parsed.append((
+                                        {
+                                            "finger_no": fno,
+                                            "finger_type": str(row.get("fingerType") or "normalFP").strip() or "normalFP",
+                                            "template_data": tdata,
+                                            "card_reader_no": rno,
+                                        },
+                                        exp_fno,
+                                    ))
+                        _merge_parsed(xml_parsed)
                     except Exception:
                         pass
                 elif st_x != 200:
                     self.last_fp_error = True
+                    return []
         except Exception as e:
             self.last_fp_error = True
             logger.warning("get_user_fingerprints %s emp=%s error: %s", self.host, emp, e)
             return []
 
-        # Deduplicate by finger_no (DS-K2604T can return one entry per cardReaderNo)
-        by_fno: dict[int, dict] = {}
-        for item in raw_items:
-            tdata = str(item.get("fingerData") or "").strip()
-            if not tdata:
-                continue
-            try:
-                fno = int(item.get("fingerPrintID") or item.get("fingerNo") or 1)
-            except (TypeError, ValueError):
-                fno = 1
-            if not (1 <= fno <= 10):
-                continue
-            if fno in by_fno:
-                continue
-            ftype = str(item.get("fingerType") or "normalFP").strip() or "normalFP"
-            try:
-                rno = int(item.get("cardReaderNo") or 1)
-            except (TypeError, ValueError):
-                rno = 1
-            by_fno[fno] = {
-                "finger_no": fno,
-                "finger_type": ftype,
-                "template_data": tdata,
-                "card_reader_no": rno,
+        if self.auth_failed:
+            return [by_fno[k] for k in sorted(by_fno.keys())]
+
+        # Fast-return cases after initial call:
+        # 1) Confirmed 0 fingerprints (no expected_count overriding)
+        if not by_fno and (expected_count is None or init_status_str.lower() == "nofp"):
+            return []
+        # 2) Already satisfied expected_count
+        if expected_count is not None and len(by_fno) >= expected_count:
+            return [by_fno[k] for k in sorted(by_fno.keys())]
+        # 3) Firmware natively returned multiple distinct fingerprints in 1 response (not paginated)
+        if expected_count is None and len(by_fno) >= 2 and init_status_str.upper() != "MORE":
+            return [by_fno[k] for k in sorted(by_fno.keys())]
+
+        # Step 2: Probe individual fingerPrintID slots (1..10)
+        first_fid = min(by_fno.keys()) if by_fno else 1
+        detected_reader_no = (
+            int(card_reader_no)
+            if (card_reader_no is not None and int(card_reader_no) >= 1)
+            else (by_fno[first_fid]["card_reader_no"] if by_fno else 1)
+        )
+        candidate_fids = [fid for fid in range(first_fid + 1, 11) if fid not in by_fno]
+        if first_fid > 1:
+            candidate_fids.extend(fid for fid in range(1, first_fid) if fid not in by_fno)
+        if not by_fno:
+            candidate_fids = list(range(1, 11))
+
+        async def _query_slot(fid: int, use_reader: bool) -> tuple[int, str, list[tuple[dict, int | None]], str]:
+            cond: dict[str, Any] = {
+                "searchID": f"fp{fid}_" + uuid.uuid4().hex[:8],
+                "employeeNo": emp,
+                "fingerPrintID": fid,
             }
+            if use_reader and detected_reader_no >= 1:
+                cond["cardReaderNo"] = detected_reader_no
+            st_s, txt_s = await self._request(
+                "POST",
+                "/ISAPI/AccessControl/FingerPrintUpload?format=json",
+                content={"FingerPrintCond": cond},
+                headers={"Content-Type": "application/json"},
+                timeout=req_timeout,
+            )
+            if st_s == 200 and txt_s:
+                parsed_s, stat_s = self._parse_fp_json(txt_s, requested_fid=fid)
+                return st_s, txt_s, parsed_s, stat_s
+            return st_s, txt_s, [], ""
+
+        consecutive_misses = 0
+        for fid in candidate_fids:
+            if self.auth_failed:
+                break
+            if expected_count is not None and len(by_fno) >= expected_count:
+                break
+            use_reader = (card_reader_no is not None and int(card_reader_no) >= 1) or self._fp_needs_card_reader
+            try:
+                st_s, txt_s, parsed_s, stat_s = await _query_slot(fid, use_reader=use_reader)
+            except Exception as e:
+                logger.debug("get_user_fingerprints %s emp=%s fid=%d error: %s", self.host, emp, fid, e)
+                break
+
+            if self.auth_failed:
+                break
+
+            # Detect DS-K1A802AMF-B quirk: querying fingerPrintID without cardReaderNo ignores
+            # fingerPrintID and echoes back an earlier slot (e.g. fingerPrintID=1) or same template.
+            if not use_reader and st_s == 200 and parsed_s:
+                ignored_fid = all(
+                    (exp_fno is not None and exp_fno != fid and exp_fno in by_fno)
+                    or (exp_fno is None and fp_item["template_data"] in seen_templates)
+                    for fp_item, exp_fno in parsed_s
+                )
+                if ignored_fid:
+                    try:
+                        st_r, txt_r, parsed_r, stat_r = await _query_slot(fid, use_reader=True)
+                    except Exception:
+                        st_r, txt_r, parsed_r, stat_r = 0, "", [], ""
+                    if self.auth_failed:
+                        break
+                    # If passing cardReaderNo produced the requested slot OR a clean NoFP/400 slot-empty
+                    # response, remember that this device requires cardReaderNo with fingerPrintID.
+                    got_target = any(
+                        (exp_fno == fid) or (exp_fno is None and fp_item["template_data"] not in seen_templates)
+                        for fp_item, exp_fno in parsed_r
+                    )
+                    if got_target or self._is_no_fp_response(st_r, txt_r) or (st_r == 200 and stat_r.lower() == "nofp"):
+                        self._fp_needs_card_reader = True
+                        st_s, txt_s, parsed_s, stat_s = st_r, txt_r, parsed_r, stat_r
+
+            added = _merge_parsed(parsed_s) if st_s == 200 else 0
+            if added > 0:
+                consecutive_misses = 0
+                if expected_count is not None and len(by_fno) >= expected_count:
+                    break
+            else:
+                consecutive_misses += 1
+                # When expected_count is unknown (DS-K1A802AMF-B / DS-K2604T), stop early after
+                # consecutive empty slots while still tolerating deleted-slot gaps.
+                if expected_count is None:
+                    miss_limit = 2 if len(by_fno) >= 2 else 3
+                    if consecutive_misses >= miss_limit:
+                        break
+
         return [by_fno[k] for k in sorted(by_fno.keys())]
 
     async def push_user_fingerprint(

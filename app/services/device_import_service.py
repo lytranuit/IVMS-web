@@ -490,8 +490,6 @@ async def commit_device_import(db: AsyncSession, payload: dict[str, Any]) -> dic
     import_groups = bool(payload.get("import_groups", False))
     update_existing_groups = bool(payload.get("update_existing_groups", False))
 
-    default_folder = await folder_service.ensure_default_folder(db)
-
     persons_created = 0
     persons_updated = 0
     cards_added = 0
@@ -522,7 +520,7 @@ async def commit_device_import(db: AsyncSession, payload: dict[str, Any]) -> dic
                     employee_no=emp_no,
                     full_name=full_name,
                     gender=p.get("gender") if p.get("gender") in ("male", "female") else None,
-                    folder_id=default_folder.id,
+                    folder_id=None,
                     status=p.get("status") if p.get("status") in ("active", "inactive") else "active",
                     validity_start=v_start,
                     validity_end=v_end,
@@ -546,9 +544,6 @@ async def commit_device_import(db: AsyncSession, payload: dict[str, Any]) -> dic
                     changed = True
                 if v_end and not person.validity_end:
                     person.validity_end = v_end
-                    changed = True
-                if person.folder_id is None:
-                    person.folder_id = default_folder.id
                     changed = True
                 if changed:
                     persons_updated += 1
