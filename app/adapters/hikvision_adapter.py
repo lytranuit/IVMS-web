@@ -1,224 +1,1791 @@
+import asyncio
+import hashlib
 import json
 import logging
+import re
 import uuid
-from datetime import datetime, timezone
+import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, timezone
+from typing import Any
 
 import httpx
 
-from app.adapters.base import DeviceAdapter, DeviceEvent, SyncResult
+from app.adapters.base import DeviceAdapter, DeviceEvent
 from app.core.config import settings
+from app.core.security import decrypt_secret
 
 logger = logging.getLogger("hik-access")
 
 
+class HikvisionAuthError(RuntimeError):
+    """Raised when a Hikvision device returns HTTP 401 (bad credentials or locked account)."""
+
+    def __init__(self, message: str = "HTTP 401", status_code: int = 401):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _parse_device_attr(device: Any, name: str, default: Any = None) -> Any:
+    if device is None:
+        return default
+    if isinstance(device, dict):
+        return device.get(name, default)
+    return getattr(device, name, default)
+
+
+def _parse_xml_info(text: str) -> dict:
+    info: dict = {}
+    try:
+        root = ET.fromstring(text)
+        for child in root:
+            tag = child.tag.split("}")[-1] if "}" in child.tag else child.tag
+            info[tag] = (child.text or "").strip()
+    except Exception:
+        pass
+    return info
+
+
+def _extract_max_results(text: str, default: int) -> int:
+    """Extract maxResults @max from Hikvision capabilities JSON or XML."""
+    if not text:
+        return default
+    m = re.search(r'"maxResults"\s*:\s*\{[^{}]*?"@max"\s*:\s*(\d+)', text, re.S)
+    if m:
+        try:
+            return max(1, int(m.group(1)))
+        except ValueError:
+            pass
+    m = re.search(r'maxResults[^>]*\bmax="(\d+)"', text)
+    if m:
+        try:
+            return max(1, int(m.group(1)))
+        except ValueError:
+            pass
+    return default
+
+
+def _is_ok_response(status: int, text: str) -> bool:
+    if status != 200:
+        return False
+    if re.search(r'"statusCode"\s*:\s*["\']?[2-9]', text):
+        return False
+    if re.search(r"<statusCode>\s*[2-9]", text):
+        return False
+    if "notSupport" in text:
+        return False
+    return True
+
+
+_LOCK_STATUS_MAP: dict[int, tuple[str, str]] = {
+    0: ("locked", "Đang khóa"),
+    1: ("unlocked", "Đang mở khóa"),
+    2: ("alarm", "Cảnh báo khóa (ngắn mạch)"),
+    3: ("alarm", "Cảnh báo khóa (đứt mạch)"),
+    4: ("alarm", "Cảnh báo khóa (bất thường)"),
+}
+
+_MAGNETIC_STATUS_MAP: dict[int, tuple[str, str]] = {
+    0: ("closed", "Cánh đóng"),
+    1: ("open", "Cánh mở"),
+    2: ("alarm", "Cảnh báo từ (ngắn mạch)"),
+    3: ("alarm", "Cảnh báo từ (đứt mạch)"),
+    4: ("alarm", "Cảnh báo từ (bất thường)"),
+}
+
+_DOOR_MODE_MAP: dict[int, tuple[str, str]] = {
+    0: ("normal", "Bình thường"),
+    1: ("sleep", "Ngủ"),
+    2: ("remain_open", "Luôn mở"),
+    3: ("remain_closed", "Luôn đóng"),
+    4: ("normal", "Bình thường"),
+}
+
+
+def _coerce_status_array(raw: Any) -> list[int | bool]:
+    """Normalize a JSON array or comma-separated string of numeric/bool statuses."""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        items = [s.strip() for s in raw.split(",") if s.strip()]
+    elif isinstance(raw, (list, tuple)):
+        items = list(raw)
+    else:
+        items = [raw]
+    out: list[int | bool] = []
+    for item in items:
+        if isinstance(item, bool):
+            out.append(item)
+        elif isinstance(item, int):
+            out.append(item)
+        elif isinstance(item, str):
+            low = item.strip().lower()
+            if low in ("true", "online"):
+                out.append(True)
+            elif low in ("false", "offline"):
+                out.append(False)
+            else:
+                try:
+                    out.append(int(low))
+                except ValueError:
+                    continue
+    return out
+
+
+def _parse_acs_work_status_xml(text: str) -> dict | None:
+    """Parse XML AcsWorkStatus fallback payload into a dict matching JSON keys."""
+    if not text or "<" not in text:
+        return None
+    try:
+        root = ET.fromstring(text)
+    except Exception:
+        return None
+    root_tag = root.tag.split("}")[-1] if "}" in root.tag else root.tag
+    if root_tag != "AcsWorkStatus":
+        found = None
+        for el in root.iter():
+            t = el.tag.split("}")[-1] if "}" in el.tag else el.tag
+            if t == "AcsWorkStatus":
+                found = el
+                break
+        if found is None:
+            return None
+        root = found
+
+    array_tags = {
+        "doorLockStatus",
+        "magneticStatus",
+        "doorStatus",
+        "cardReaderOnlineStatus",
+    }
+    parsed: dict[str, Any] = {}
+    for child in root:
+        tag = child.tag.split("}")[-1] if "}" in child.tag else child.tag
+        if tag in array_tags:
+            if list(child):
+                vals = []
+                for sub in child:
+                    vals.extend(_coerce_status_array((sub.text or "").strip()))
+            else:
+                vals = _coerce_status_array((child.text or "").strip())
+            parsed.setdefault(tag, []).extend(vals)
+        elif tag.endswith("List") and tag[:-4] in array_tags:
+            base = tag[:-4]
+            vals = []
+            for sub in child:
+                vals.extend(_coerce_status_array((sub.text or "").strip()))
+            parsed.setdefault(base, []).extend(vals)
+        else:
+            txt = (child.text or "").strip()
+            if txt:
+                parsed[tag] = txt
+    return {"AcsWorkStatus": parsed} if parsed else None
+
+
+def _resolve_reader_online(raw_readers: Any, door_no: int, door_count: int) -> tuple[bool | None, list[int]]:
+    """Determine if a door's card reader(s) are online from cardReaderOnlineStatus.
+
+    Supports both real Hikvision ISAPI formats:
+      1) 1-based online reader ID list (verified on DS-K2604T [1,3,5,7] & DS-K1T320MFWX [1]):
+         Door n uses reader pair {2*n - 1, 2*n} (Door 1 -> {1,2}, Door 2 -> {3,4}, ...).
+      2) 0/1 or boolean bitmap of length 2*door_count (8 elements for 4 doors: indices
+         2*n-2 and 2*n-1) or length door_count.
+    """
+    if raw_readers is None:
+        return None, []
+    vals = _coerce_status_array(raw_readers)
+    if not vals:
+        return False, []
+
+    is_bitmap = (
+        any(isinstance(x, bool) for x in vals)
+        or any(x == 0 for x in vals)
+        or (
+            len(vals) > 1
+            and len(set(vals)) < len(vals)
+            and all(x in (0, 1) for x in vals)
+        )
+    )
+    if is_bitmap:
+        if door_count > 0 and len(vals) >= 2 * door_count:
+            i1, i2 = 2 * door_no - 2, 2 * door_no - 1
+            online_readers: list[int] = []
+            if i1 < len(vals) and bool(vals[i1]):
+                online_readers.append(2 * door_no - 1)
+            if i2 < len(vals) and bool(vals[i2]):
+                online_readers.append(2 * door_no)
+            return bool(online_readers), online_readers
+        idx = door_no - 1
+        if idx < len(vals):
+            ok = bool(vals[idx])
+            return ok, ([door_no] if ok else [])
+        return False, []
+
+    # 1-based online reader IDs (DS-K2604T / DS-K1T320MFWX native JSON format)
+    online_ids = {int(x) for x in vals if int(x) >= 1}
+    pair = (2 * door_no - 1, 2 * door_no)
+    matched = [r for r in pair if r in online_ids]
+    return bool(matched), matched
+
+
+def parse_acs_work_status(payload: dict | None, door_count: int | None = None) -> dict:
+    """Normalize Hikvision AcsWorkStatus JSON/XML dict into per-door status records."""
+    if not isinstance(payload, dict):
+        return {
+            "supported": False,
+            "doors": [],
+            "message": "Dữ liệu AcsWorkStatus không hợp lệ",
+            "meta": {},
+        }
+    node = payload.get("AcsWorkStatus") if isinstance(payload.get("AcsWorkStatus"), dict) else payload
+    lock_arr = _coerce_status_array(node.get("doorLockStatus"))
+    mag_arr = _coerce_status_array(node.get("magneticStatus"))
+    mode_arr = _coerce_status_array(node.get("doorStatus"))
+    has_readers = "cardReaderOnlineStatus" in node
+    raw_readers = node.get("cardReaderOnlineStatus") if has_readers else None
+
+    array_len = max(len(lock_arr), len(mag_arr), len(mode_arr))
+    meta = {
+        "power_supply_status": node.get("powerSupplyStatus"),
+        "battery_low_voltage": node.get("batteryLowVoltage"),
+        "card_num": node.get("cardNum"),
+        "net_status": node.get("netStatus"),
+        "host_anti_dismantle_status": node.get("hostAntiDismantleStatus"),
+    }
+    meta = {k: v for k, v in meta.items() if v is not None}
+
+    if array_len == 0:
+        return {
+            "supported": False,
+            "doors": [],
+            "message": "Máy chấm công (không có relay cửa)",
+            "meta": meta,
+        }
+
+    if door_count is not None and int(door_count) > 0:
+        count = min(int(door_count), array_len)
+    else:
+        count = array_len
+
+    doors: list[dict] = []
+    for door_no in range(1, count + 1):
+        idx = door_no - 1
+        raw_lock = int(lock_arr[idx]) if idx < len(lock_arr) and not isinstance(lock_arr[idx], bool) else (
+            int(lock_arr[idx]) if idx < len(lock_arr) else None
+        )
+        raw_mag = int(mag_arr[idx]) if idx < len(mag_arr) else None
+        raw_mode = int(mode_arr[idx]) if idx < len(mode_arr) else None
+
+        lock_state, lock_label = _LOCK_STATUS_MAP.get(raw_lock, ("unknown", "Không rõ"))
+        mag_state, mag_label = _MAGNETIC_STATUS_MAP.get(raw_mag, ("unknown", "Không rõ"))
+        mode_state, mode_label = _DOOR_MODE_MAP.get(raw_mode, ("unknown", "Không rõ"))
+        reader_online, online_readers = _resolve_reader_online(raw_readers, door_no, count)
+
+        doors.append({
+            "door_no": door_no,
+            "lock_state": lock_state,
+            "lock_label": lock_label,
+            "lock_raw": raw_lock,
+            "magnetic_state": mag_state,
+            "magnetic_label": mag_label,
+            "magnetic_raw": raw_mag,
+            "mode_state": mode_state,
+            "mode_label": mode_label,
+            "mode_raw": raw_mode,
+            "reader_online": reader_online,
+            "online_readers": online_readers,
+            "is_alarm": lock_state == "alarm" or mag_state == "alarm",
+        })
+
+    return {
+        "supported": True,
+        "doors": doors,
+        "message": "OK",
+        "meta": meta,
+    }
+
+
 class HikvisionAdapter(DeviceAdapter):
-    def __init__(self):
-        scheme = "https" if settings.device_use_https else "http"
-        self.base = f"{scheme}://{settings.device_host}:{settings.device_port}"
-        self._device_username = settings.device_username
-        self._device_password = settings.device_password
-        self.serial = settings.device_serial
+    """Per-device Hikvision ISAPI adapter.
+
+    ``device`` can be a Device ORM object/dict with host, port, username, password,
+    use_https and serial attributes. When omitted, legacy ``settings.device_*`` values
+    are used so existing single-device code paths keep working.
+    """
+
+    def __init__(self, device: Any = None, transport: httpx.AsyncBaseTransport | None = None,
+                 timeout: float = 5.0):
+        if device is not None:
+            host = _parse_device_attr(device, "host", "") or ""
+            port = int(_parse_device_attr(device, "port", 80) or 80)
+            username = _parse_device_attr(device, "username", "admin") or "admin"
+            password = decrypt_secret(_parse_device_attr(device, "password", "") or "")
+            use_https = bool(_parse_device_attr(device, "use_https", False))
+            serial = _parse_device_attr(device, "serial", "") or ""
+        else:
+            host = settings.device_host
+            port = int(settings.device_port or 80)
+            username = settings.device_username
+            password = settings.device_password
+            use_https = settings.device_use_https
+            serial = settings.device_serial
+        scheme = "https" if use_https else "http"
+        self.host = host
+        self.port = port
+        self.base = f"{scheme}://{host}:{port}"
+        self._device_username = username
+        self._device_password = password
+        self.use_https = use_https
+        self.serial = serial or ""
+        self.transport = transport
+        self.timeout = timeout
+        self._caps_cache: dict[str, Any] = {}
+        self.last_status_code: int | None = None
+        self.last_error: str | None = None
+        self.auth_failed: bool = False
+        self._prefer_single_write: bool = False
+
+    def __repr__(self) -> str:
+        # Never expose credentials in repr/logs
+        return f"HikvisionAdapter(host={self.host!r}, port={self.port!r})"
+
+    @staticmethod
+    def _parse_digest_challenge(header_val: str) -> dict[str, str]:
+        """Parse key=value pairs from a WWW-Authenticate: Digest header."""
+        val = (header_val or "").strip()
+        if not val.lower().startswith("digest "):
+            return {}
+        params: dict[str, str] = {}
+        for m in re.finditer(r'([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|([^,\s]+))', val[7:]):
+            params[m.group(1).lower()] = m.group(2) if m.group(2) is not None else m.group(3)
+        return params
+
+    def _build_digest_header(self, method: str, uri: str, challenge: dict[str, str]) -> str:
+        """Build an RFC 2617 MD5 Digest Authorization header."""
+        realm = challenge.get("realm", "")
+        nonce = challenge.get("nonce", "")
+        qop_raw = challenge.get("qop", "")
+        opaque = challenge.get("opaque", "")
+        algorithm = (challenge.get("algorithm") or "MD5").upper()
+
+        def _h(s: str) -> str:
+            if algorithm.startswith("SHA-256"):
+                return hashlib.sha256(s.encode("utf-8")).hexdigest()
+            return hashlib.md5(s.encode("utf-8")).hexdigest()
+
+        ha1 = _h(f"{self._device_username}:{realm}:{self._device_password}")
+        ha2 = _h(f"{method.upper()}:{uri}")
+        qops = [q.strip() for q in qop_raw.split(",") if q.strip()]
+        if "auth" in qops:
+            nc = "00000001"
+            cnonce = uuid.uuid4().hex[:16]
+            resp = _h(f"{ha1}:{nonce}:{nc}:{cnonce}:auth:{ha2}")
+            parts = [
+                f'username="{self._device_username}"',
+                f'realm="{realm}"',
+                f'nonce="{nonce}"',
+                f'uri="{uri}"',
+                f'qop=auth',
+                f'nc={nc}',
+                f'cnonce="{cnonce}"',
+                f'response="{resp}"',
+            ]
+        else:
+            resp = _h(f"{ha1}:{nonce}:{ha2}")
+            parts = [
+                f'username="{self._device_username}"',
+                f'realm="{realm}"',
+                f'nonce="{nonce}"',
+                f'uri="{uri}"',
+                f'response="{resp}"',
+            ]
+        if opaque:
+            parts.append(f'opaque="{opaque}"')
+        return "Digest " + ", ".join(parts)
+
+    async def _raw_http_exchange(
+        self,
+        method: str,
+        path: str,
+        body_bytes: bytes,
+        headers: dict[str, str],
+        timeout: float,
+    ) -> tuple[int, dict[str, str], bytes]:
+        """Send an HTTP/1.1 request in a single TCP write so uIP/0.9 controllers never drop/reset the body."""
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(self.host, self.port),
+            timeout=timeout,
+        )
+        try:
+            host_hdr = self.host if self.port == 80 else f"{self.host}:{self.port}"
+            req_lines = [
+                f"{method.upper()} {path} HTTP/1.1",
+                f"Host: {host_hdr}",
+                "Accept: */*",
+                "Connection: close",
+            ]
+            seen_lower = {"host", "accept", "connection", "content-length"}
+            for k, v in (headers or {}).items():
+                if k.lower() in seen_lower:
+                    continue
+                req_lines.append(f"{k}: {v}")
+                seen_lower.add(k.lower())
+            if body_bytes or method.upper() in ("POST", "PUT", "PATCH"):
+                req_lines.append(f"Content-Length: {len(body_bytes)}")
+            raw_req = ("\r\n".join(req_lines) + "\r\n\r\n").encode("latin-1") + body_bytes
+            writer.write(raw_req)
+            await asyncio.wait_for(writer.drain(), timeout=timeout)
+
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = await asyncio.wait_for(reader.read(4096), timeout=timeout)
+                if not chunk:
+                    break
+                buf += chunk
+                if len(buf) > 65536:
+                    break
+            head_raw, _, body_buf = buf.partition(b"\r\n\r\n")
+            lines = head_raw.decode("latin-1", errors="replace").split("\r\n")
+            status_code = 0
+            if lines:
+                m_st = re.match(r"HTTP/\d+\.\d+\s+(\d+)", lines[0])
+                if m_st:
+                    status_code = int(m_st.group(1))
+            resp_headers: dict[str, str] = {}
+            for line in lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    resp_headers[k.strip().lower()] = v.strip()
+
+            cl_raw = resp_headers.get("content-length")
+            if cl_raw is not None and cl_raw.isdigit():
+                target_len = int(cl_raw)
+                while len(body_buf) < target_len:
+                    need = target_len - len(body_buf)
+                    chunk = await asyncio.wait_for(reader.read(min(need, 16384)), timeout=timeout)
+                    if not chunk:
+                        break
+                    body_buf += chunk
+                body_buf = body_buf[:target_len]
+            elif "chunked" in (resp_headers.get("transfer-encoding") or "").lower():
+                while b"\r\n0\r\n\r\n" not in body_buf:
+                    chunk = await asyncio.wait_for(reader.read(8192), timeout=timeout)
+                    if not chunk:
+                        break
+                    body_buf += chunk
+                decoded = bytearray()
+                pos = 0
+                while pos < len(body_buf):
+                    rn = body_buf.find(b"\r\n", pos)
+                    if rn < 0:
+                        break
+                    size_hex = body_buf[pos:rn].split(b";", 1)[0].strip()
+                    try:
+                        csize = int(size_hex, 16)
+                    except ValueError:
+                        break
+                    pos = rn + 2
+                    if csize == 0:
+                        break
+                    decoded.extend(body_buf[pos:pos + csize])
+                    pos += csize + 2
+                body_buf = bytes(decoded)
+            else:
+                while True:
+                    chunk = await asyncio.wait_for(reader.read(8192), timeout=timeout)
+                    if not chunk:
+                        break
+                    body_buf += chunk
+
+            return status_code, resp_headers, body_buf
+        finally:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    async def _request_single_write(
+        self,
+        method: str,
+        path: str,
+        body_bytes: bytes,
+        headers: dict[str, str],
+        timeout: float,
+    ) -> tuple[int, str]:
+        """Digest-authenticated HTTP/1.1 request sending headers+body in a single TCP write."""
+        # Step 1: empty-body challenge probe (like curl --digest) to get a fresh Digest nonce
+        probe_headers = dict(headers or {})
+        st1, hdrs1, resp1 = await self._raw_http_exchange(method, path, b"", probe_headers, timeout)
+        if st1 != 401:
+            self.last_status_code = st1
+            return st1, resp1.decode("utf-8", errors="replace")
+
+        challenge = self._parse_digest_challenge(hdrs1.get("www-authenticate", ""))
+        if not challenge:
+            self.auth_failed = True
+            self.last_status_code = 401
+            return 401, resp1.decode("utf-8", errors="replace")
+
+        # Step 2: authenticated request with full body in a single TCP write
+        auth_headers = dict(headers or {})
+        auth_headers["Authorization"] = self._build_digest_header(method, path, challenge)
+        st2, _, resp2 = await self._raw_http_exchange(method, path, body_bytes, auth_headers, timeout)
+        text2 = resp2.decode("utf-8", errors="replace")
+        if st2 == 401:
+            self.auth_failed = True
+            self.last_status_code = 401
+            return 401, text2
+        self.last_status_code = st2
+        return st2, text2
 
     async def _request(self, method: str, path: str, **kwargs) -> tuple[int, str]:
+        # Circuit breaker: once HTTP 401 is observed on this adapter, refuse further calls
+        # so we never trigger DS-K2604T 30-minute account lockouts.
+        if self.auth_failed:
+            self.last_status_code = 401
+            return 401, "HTTP 401 (circuit breaker active)"
         body = kwargs.pop("content", None)
-        headers = kwargs.pop("headers", {})
-        url = f"{self.base}{path}"
-        timeout = kwargs.pop("timeout", 10)
-        auth = httpx.DigestAuth(self._device_username, self._device_password)
-        async with httpx.AsyncClient(verify=False, timeout=timeout) as client:
-            if isinstance(body, dict):
-                r = await client.request(method, url, json=body, headers=headers, auth=auth)
-            else:
-                r = await client.request(method, url, content=body, headers=headers, auth=auth)
-            if "badJsonContent" in r.text and "no message body" in r.text:
-                auth = httpx.DigestAuth(self._device_username, self._device_password)
-                if isinstance(body, dict):
-                    r = await client.request(method, url, json=body, headers=headers, auth=auth)
-                else:
-                    r = await client.request(method, url, content=body, headers=headers, auth=auth)
-            return r.status_code, r.text
+        headers = dict(kwargs.pop("headers", {}) or {})
+        json_body = kwargs.pop("json", None)
+        files = kwargs.pop("files", None)
+        data = kwargs.pop("data", None)
+        timeout = kwargs.pop("timeout", self.timeout)
 
+        can_single_write = (
+            self.transport is None
+            and not self.use_https
+            and files is None
+            and data is None
+            and bool(self.host)
+        )
+
+        def _serialize_body() -> tuple[bytes, dict[str, str]]:
+            h = dict(headers)
+            if json_body is not None:
+                h.setdefault("Content-Type", "application/json")
+                return json.dumps(json_body).encode("utf-8"), h
+            if isinstance(body, dict):
+                h.setdefault("Content-Type", "application/json")
+                return json.dumps(body).encode("utf-8"), h
+            if isinstance(body, str):
+                return body.encode("utf-8"), h
+            if isinstance(body, (bytes, bytearray)):
+                return bytes(body), h
+            return b"", h
+
+        if can_single_write and self._prefer_single_write and (json_body is not None or body is not None):
+            b_bytes, b_hdrs = _serialize_body()
+            return await self._request_single_write(method, path, b_bytes, b_hdrs, timeout)
+
+        url = f"{self.base}{path}"
+        auth = httpx.DigestAuth(self._device_username, self._device_password)
+        client_kwargs: dict = {"verify": False, "timeout": timeout}
+        if self.transport is not None:
+            client_kwargs["transport"] = self.transport
+        try:
+            async with httpx.AsyncClient(**client_kwargs) as client:
+                async def send():
+                    if files is not None:
+                        return await client.request(method, url, files=files, data=data, headers=headers, auth=auth)
+                    if json_body is not None:
+                        return await client.request(method, url, json=json_body, headers=headers, auth=auth)
+                    if isinstance(body, dict):
+                        return await client.request(method, url, json=body, headers=headers, auth=auth)
+                    return await client.request(method, url, content=body, headers=headers, auth=auth)
+
+                r = await send()
+                if r.status_code == 401:
+                    self.auth_failed = True
+                    self.last_status_code = 401
+                    return 401, r.text
+                if r.status_code != 401 and "badJsonContent" in r.text and "no message body" in r.text:
+                    if can_single_write and (json_body is not None or body is not None):
+                        self._prefer_single_write = True
+                        b_bytes, b_hdrs = _serialize_body()
+                        return await self._request_single_write(method, path, b_bytes, b_hdrs, timeout)
+                    r = await send()
+                    if r.status_code == 401:
+                        self.auth_failed = True
+                self.last_status_code = r.status_code
+                return r.status_code, r.text
+        except (httpx.ReadError, httpx.RemoteProtocolError):
+            if can_single_write and (json_body is not None or body is not None):
+                logger.info("Falling back to single-write HTTP for %s %s %s", self.host, method, path)
+                self._prefer_single_write = True
+                b_bytes, b_hdrs = _serialize_body()
+                return await self._request_single_write(method, path, b_bytes, b_hdrs, timeout)
+            raise
+
+    # Backwards-compatible helper used by older callers
     def _user_info_body(self, employee_number: str, full_name: str = "",
                         card_number: str | None = None,
                         validity_start: str | None = None,
-                        validity_end: str | None = None) -> dict:
+                        validity_end: str | None = None,
+                        door_rights: list[int] | None = None,
+                        right_plan: dict[int, str] | None = None,
+                        plan_template_no: str = "1",
+                        pin: str | None = None,
+                        gender: str | None = None,
+                        user_type: str = "normal") -> dict:
+        rights = sorted({int(d) for d in (door_rights or [1]) if int(d) >= 1}) or [1]
         info = {
-            "employeeNo": employee_number,
-            "name": full_name or employee_number,
-            "userType": "normal",
-            "doorRight": "1",
-            "RightPlan": [{"doorNo": 1, "planTemplateNo": "1"}],
+            "employeeNo": str(employee_number)[:32],
+            "name": (full_name or str(employee_number))[:128],
+            "userType": user_type or "normal",
+            "doorRight": ",".join(str(d) for d in rights),
+            "RightPlan": [
+                {"doorNo": d, "planTemplateNo": str((right_plan or {}).get(d, plan_template_no) or "1")}
+                for d in rights
+            ],
             "Valid": {
                 "enable": True,
-                "beginTime": validity_start or datetime.now(timezone.utc).strftime("%Y-%m-%dT00:00:00"),
+                "beginTime": validity_start or "2024-01-01T00:00:00",
                 "endTime": validity_end or "2036-12-31T23:59:59",
                 "timeType": "local",
-            }
+            },
         }
         if card_number:
-            info["cardNo"] = card_number
+            info["cardNo"] = str(card_number)
+        if pin:
+            info["password"] = str(pin)
+        if gender in ("male", "female"):
+            info["gender"] = gender
         return {"UserInfo": info}
 
+    async def get_device_info(self) -> dict:
+        status, text = await self._request("GET", "/ISAPI/System/deviceInfo")
+        if status != 200:
+            return {
+                "online": False,
+                "status_code": status,
+                "auth_error": status == 401,
+                "message": f"HTTP {status}",
+                "raw": text[:300],
+            }
+        info = _parse_xml_info(text)
+        return {"online": True, "status_code": 200, "auth_error": False, "message": "OK", "info": info, "raw": text}
+
     async def get_health(self) -> dict:
-        if not settings.device_host:
-            return {"online": False, "message": "Device not configured"}
+        if not self.host:
+            return {"online": False, "status_code": None, "auth_error": False, "message": "Device not configured"}
         try:
-            status, text = await self._request("GET", "/ISAPI/System/deviceInfo")
-            return {"online": status == 200, "message": "OK" if status == 200 else f"HTTP {status}"}
+            res = await self.get_device_info()
+            if res.get("online"):
+                info = res.get("info", {})
+                return {
+                    "online": True,
+                    "status_code": 200,
+                    "auth_error": False,
+                    "message": "OK",
+                    "model": info.get("model") or "",
+                    "serial": info.get("serialNumber") or "",
+                    "firmware": info.get("firmwareVersion") or "",
+                    "device_type": info.get("deviceType") or "",
+                }
+            return {
+                "online": False,
+                "status_code": res.get("status_code"),
+                "auth_error": bool(res.get("auth_error")),
+                "message": res.get("message", "Offline"),
+            }
         except Exception as e:
-            return {"online": False, "message": str(e)}
+            return {"online": False, "status_code": None, "auth_error": False, "message": str(e)}
 
-    async def fetch_events(self, last_event_id: str | None = None) -> list[DeviceEvent]:
-        events = []
+    async def get_door_params(self, door_count: int = 4) -> dict[int, dict[str, str]]:
+        """Read-only GET of configured door names via ISAPI (/ISAPI/AccessControl/Door/param/{n})."""
+        doors: dict[int, dict[str, str]] = {}
+        count = max(1, min(int(door_count or 4), 16))
+        for n in range(1, count + 1):
+            if self.auth_failed:
+                break
+            try:
+                status, text = await self._request("GET", f"/ISAPI/AccessControl/Door/param/{n}")
+                if status == 401:
+                    break
+                if status == 200 and text:
+                    name = ""
+                    data = self._safe_json(text)
+                    if isinstance(data, dict):
+                        node = data.get("DoorParam", data)
+                        name = str(node.get("doorName") or "").strip()
+                    else:
+                        info = _parse_xml_info(text)
+                        name = str(info.get("doorName") or "").strip()
+                    if name:
+                        doors[n] = {"door_name": name}
+            except Exception as e:
+                logger.debug("get_door_params %s door %d error: %s", self.host, n, e)
+        return doors
+
+    async def get_door_statuses(self, door_count: int | None = None, timeout: float = 4.0) -> dict:
+        """Read-only GET of live door statuses via /ISAPI/AccessControl/AcsWorkStatus.
+
+        Tries JSON (?format=json) first, with XML fallback for firmwares that return XML.
+        Respects the 401 circuit breaker and never writes to the device.
+        """
+        if self.auth_failed:
+            return {
+                "ok": False,
+                "supported": False,
+                "auth_error": True,
+                "doors": [],
+                "message": "HTTP 401",
+                "meta": {},
+            }
         try:
-            search_id = "poll_" + uuid.uuid4().hex[:8]
-            page_size = 100
-            status, text = await self._request("POST", "/ISAPI/AccessControl/AcsEvent?format=json",
-                content={"AcsEventCond": {"searchID": search_id, "searchResultPosition": 0, "maxResults": 1,
-                    "major": 0, "minor": 0, "startTime": "2024-01-01T00:00:00Z", "endTime": "2030-12-31T23:59:59Z"}},
-                headers={"Content-Type": "application/json"})
-            total = json.loads(text).get("AcsEvent", {}).get("totalMatches", 0) if status == 200 else 0
-            if total == 0:
-                return events
-            position = max(0, total - page_size)
-            while position < total:
-                body = {"AcsEventCond": {"searchID": search_id, "searchResultPosition": position,
-                    "maxResults": page_size, "major": 0, "minor": 0,
-                    "startTime": "2024-01-01T00:00:00Z", "endTime": "2030-12-31T23:59:59Z"}}
-                status, text = await self._request("POST", "/ISAPI/AccessControl/AcsEvent?format=json",
-                                                   content=body, headers={"Content-Type": "application/json"})
-                if status != 200:
+            status, text = await self._request(
+                "GET", "/ISAPI/AccessControl/AcsWorkStatus?format=json", timeout=timeout
+            )
+        except Exception as e:
+            return {
+                "ok": False,
+                "supported": False,
+                "auth_error": bool(self.auth_failed),
+                "doors": [],
+                "message": str(e) or type(e).__name__,
+                "meta": {},
+            }
+
+        if status == 401 or self.auth_failed:
+            return {
+                "ok": False,
+                "supported": False,
+                "auth_error": True,
+                "doors": [],
+                "message": "HTTP 401",
+                "meta": {},
+            }
+
+        payload: dict | None = None
+        if status == 200 and text:
+            data = self._safe_json(text)
+            if isinstance(data, dict):
+                payload = data
+            else:
+                payload = _parse_acs_work_status_xml(text)
+
+        # XML fallback if ?format=json failed or returned unparseable non-JSON
+        if payload is None and status != 401 and not self.auth_failed:
+            try:
+                st_xml, txt_xml = await self._request(
+                    "GET", "/ISAPI/AccessControl/AcsWorkStatus", timeout=timeout
+                )
+            except Exception as e:
+                return {
+                    "ok": False,
+                    "supported": False,
+                    "auth_error": bool(self.auth_failed),
+                    "doors": [],
+                    "message": str(e) or type(e).__name__,
+                    "meta": {},
+                }
+            if st_xml == 401 or self.auth_failed:
+                return {
+                    "ok": False,
+                    "supported": False,
+                    "auth_error": True,
+                    "doors": [],
+                    "message": "HTTP 401",
+                    "meta": {},
+                }
+            if st_xml == 200 and txt_xml:
+                data = self._safe_json(txt_xml)
+                payload = data if isinstance(data, dict) else _parse_acs_work_status_xml(txt_xml)
+            else:
+                unsupported = st_xml in (400, 404, 405, 501) or "notSupport" in (txt_xml or "") or "notSupport" in (text or "")
+                if unsupported and door_count == 0:
+                    return {
+                        "ok": True,
+                        "supported": False,
+                        "auth_error": False,
+                        "doors": [],
+                        "message": "Máy chấm công (không có relay cửa)",
+                        "meta": {},
+                    }
+                return {
+                    "ok": False,
+                    "supported": False,
+                    "auth_error": False,
+                    "doors": [],
+                    "message": "Thiết bị không hỗ trợ AcsWorkStatus" if unsupported else f"HTTP {status}",
+                    "meta": {},
+                }
+
+        if payload is None:
+            return {
+                "ok": False,
+                "supported": False,
+                "auth_error": False,
+                "doors": [],
+                "message": f"HTTP {status}",
+                "meta": {},
+            }
+
+        parsed = parse_acs_work_status(payload, door_count=door_count)
+        return {
+            "ok": True,
+            "supported": parsed["supported"],
+            "auth_error": False,
+            "doors": parsed["doors"],
+            "message": parsed["message"],
+            "meta": parsed.get("meta", {}),
+        }
+
+    # ---------- Capabilities ----------
+    async def _get_capabilities(self, key: str, path: str) -> dict:
+        if key in self._caps_cache:
+            return self._caps_cache[key]
+        result: dict = {"supported": False, "raw": None, "text": ""}
+        for attempt in range(2):
+            if self.auth_failed:
+                break
+            try:
+                status, text = await self._request("GET", path, timeout=max(self.timeout, 10.0))
+                if status == 401:
                     break
-                info_list = json.loads(text).get("AcsEvent", {}).get("InfoList", [])
-                if not info_list:
-                    break
-                for item in info_list:
-                    emp_no = item.get("employeeNoString") or item.get("employeeNo", "")
-                    if not emp_no:
-                        continue
-                    minor = item.get("minor", 0)
-                    if minor not in (38, 75):
-                        continue
-                    major = item.get("major", 0)
-                    verify_mode = item.get("currentVerifyMode", "unknown")
-                    events.append(DeviceEvent(
-                        employee_number=emp_no,
-                        event_type=f"access_{major}_{minor}",
-                        method=verify_mode,
-                        timestamp=item.get("time", datetime.utcnow().isoformat()),
-                        device_serial=self.serial,
-                        event_id=f"{self.serial}:{item.get('serialNo', 0)}",
-                    ))
-                position += len(info_list)
+                if status == 200:
+                    result = {"supported": True, "raw": self._safe_json(text), "text": text}
+                    self._caps_cache[key] = result
+                    return result
+                break
+            except Exception as e:
+                logger.debug("Capabilities %s attempt %d error: %s", path, attempt + 1, e)
+                if attempt == 0:
+                    await asyncio.sleep(0.25)
+        return result
+
+    @staticmethod
+    def _safe_json(text: str):
+        try:
+            return json.loads(text)
         except Exception:
-            pass
-        return events
+            return None
 
-    async def create_person(self, employee_number: str, full_name: str) -> bool:
+    async def get_remote_door_capabilities(self) -> dict:
+        caps = await self._get_capabilities(
+            "remote_door", "/ISAPI/AccessControl/RemoteControl/door/capabilities"
+        )
+        door_min, door_max = 1, 0
+        cmds: list[str] = []
+        text = caps.get("text", "")
+        if caps["supported"] and text:
+            m = re.search(r"<doorNo\b([^>]*)>", text)
+            if m:
+                attrs = dict(re.findall(r'(\w+)="([^"]*)"', m.group(1)))
+                try:
+                    door_min = int(attrs.get("min", 1))
+                    door_max = int(attrs.get("max", 0))
+                except ValueError:
+                    door_max = 0
+            else:
+                raw = caps.get("raw") or {}
+                try:
+                    door_node = raw.get("RemoteControlDoor", {}).get("doorNo", {})
+                    door_min = int(door_node.get("@min", 1))
+                    door_max = int(door_node.get("@max", 0))
+                except Exception:
+                    pass
+            mc = re.search(r'<cmd\b[^>]*opt="([^"]*)"', text)
+            if mc:
+                cmds = [c.strip() for c in mc.group(1).split(",") if c.strip()]
+        return {
+            "supported": bool(caps["supported"] and door_max >= door_min and door_max > 0),
+            "door_min": door_min,
+            "door_max": door_max,
+            "commands": cmds or ["open", "close", "alwaysOpen", "alwaysClose"],
+        }
+
+    async def get_user_capabilities(self) -> dict:
+        caps = await self._get_capabilities(
+            "user", "/ISAPI/AccessControl/UserInfo/capabilities?format=json"
+        )
+        return {
+            "supported": caps["supported"],
+            "max_results": _extract_max_results(caps.get("text", ""), 10),
+        }
+
+    async def get_card_capabilities(self) -> dict:
+        caps = await self._get_capabilities(
+            "card", "/ISAPI/AccessControl/CardInfo/capabilities?format=json"
+        )
+        return {
+            "supported": caps["supported"],
+            "max_results": _extract_max_results(caps.get("text", ""), 5),
+        }
+
+    async def get_event_capabilities(self) -> dict:
+        caps = await self._get_capabilities(
+            "event", "/ISAPI/AccessControl/AcsEvent/capabilities?format=json"
+        )
+        return {
+            "supported": caps["supported"],
+            "max_results": _extract_max_results(caps.get("text", ""), 5),
+        }
+
+    async def get_fdlib_capabilities(self) -> dict:
+        caps = await self._get_capabilities(
+            "fdlib", "/ISAPI/Intelligent/FDLib/capabilities?format=json"
+        )
+        raw = caps.get("raw") or {}
+        not_supported = isinstance(raw, dict) and raw.get("subStatusCode") == "notSupport"
+        supported = bool(caps["supported"] and not not_supported)
+        return {
+            "supported": supported,
+            "fd_max_num": raw.get("FDMaxNum") if isinstance(raw, dict) else None,
+            "fd_record_max": raw.get("FDRecordDataMaxNum") if isinstance(raw, dict) else None,
+        }
+
+    async def get_right_plan_capabilities(self) -> dict:
+        caps = await self._get_capabilities(
+            "right_plan", "/ISAPI/AccessControl/UserRightPlanTemplate/capabilities?format=json"
+        )
+        raw = caps.get("raw") or {}
+        not_supported = isinstance(raw, dict) and raw.get("subStatusCode") == "notSupport"
+        return {"supported": bool(caps["supported"] and not not_supported)}
+
+    async def get_fingerprint_capabilities(self) -> dict:
+        caps = await self._get_capabilities(
+            "fingerprint_cfg", "/ISAPI/AccessControl/FingerPrintCfg/capabilities?format=json"
+        )
+        raw = caps.get("raw") or {}
+        node = raw.get("FingerPrintCfg") if isinstance(raw, dict) and isinstance(raw.get("FingerPrintCfg"), dict) else (raw if isinstance(raw, dict) else {})
+        not_supported = isinstance(raw, dict) and raw.get("subStatusCode") == "notSupport"
+        supported = bool(caps["supported"] and not not_supported and bool(node))
+        max_reader = 1
+        max_finger_id = 10
+        finger_types: list[str] = ["normalFP"]
+        if isinstance(node, dict):
+            try:
+                max_reader = int((node.get("enableCardReader") or {}).get("@max") or 1)
+            except (TypeError, ValueError):
+                max_reader = 1
+            try:
+                max_finger_id = int((node.get("fingerPrintID") or {}).get("@max") or 10)
+            except (TypeError, ValueError):
+                max_finger_id = 10
+            opt = str((node.get("fingerType") or {}).get("@opt") or "").strip()
+            if opt:
+                finger_types = [t.strip() for t in opt.split(",") if t.strip()]
+        return {
+            "supported": supported,
+            "max_reader": max(1, max_reader),
+            "max_finger_id": max(1, max_finger_id),
+            "finger_types": finger_types,
+            "is_support_setup": bool(node.get("isSupportSetUp", True)) if isinstance(node, dict) else True,
+        }
+
+    async def get_capture_fingerprint_capabilities(self) -> dict:
+        caps = await self._get_capabilities(
+            "capture_fp", "/ISAPI/AccessControl/CaptureFingerPrint/capabilities"
+        )
+        text = caps.get("text", "") or ""
+        raw = caps.get("raw") or {}
+        not_supported = (
+            "notSupport" in text
+            or (isinstance(raw, dict) and raw.get("subStatusCode") == "notSupport")
+        )
+        supported = bool(caps["supported"] and not not_supported and ("CaptureFingerPrint" in text or bool(raw)))
+        max_finger_no = 10
+        m = re.search(r'<fingerNo[^>]*\bmax="(\d+)"', text)
+        if m:
+            try:
+                max_finger_no = int(m.group(1))
+            except ValueError:
+                pass
+        return {"supported": supported, "max_finger_no": max_finger_no}
+
+    # ---------- Fingerprints ----------
+    async def capture_fingerprint(
+        self,
+        reader_no: int = 1,
+        finger_no: int = 1,
+        timeout: float = 20.0,
+    ) -> dict:
+        """Activate device fingerprint sensor via POST /ISAPI/AccessControl/CaptureFingerPrint.
+
+        Supports both XML (DS-K1A802AMF-B / DS-K1T320MFWX) and JSON responses.
+        """
+        fno = max(1, min(int(finger_no or 1), 10))
+        rno = max(1, min(int(reader_no or 1), 8))
+        req_timeout = max(5.0, min(float(timeout or 20.0), 60.0))
+
+        cap = await self.get_capture_fingerprint_capabilities()
+        if self.auth_failed:
+            return {"ok": False, "supported": False, "message": "HTTP 401: Lỗi xác thực thiết bị"}
+        if not cap["supported"]:
+            return {
+                "ok": False,
+                "supported": False,
+                "message": (
+                    "Thiết bị này không hỗ trợ thu vân tay trực tuyến qua ISAPI CaptureFingerPrint. "
+                    "Hãy chọn máy chấm công / terminal có mắt đọc trực tiếp (A.CC.HC, A.CC.QA, A.CC.Xuong, A.CT.1)."
+                ),
+            }
+
+        xml_body = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<CaptureFingerPrintCond version="2.0" xmlns="http://www.isapi.org/ver20/XMLSchema">'
+            f"<fingerNo>{fno}</fingerNo>"
+            "</CaptureFingerPrintCond>"
+        )
         try:
-            body = self._user_info_body(employee_number, full_name)
-            status, text = await self._request("POST", "/ISAPI/AccessControl/UserInfo/Record?format=json",
-                                               content=body, headers={"Content-Type": "application/json"})
-            if status == 200:
-                logger.info("Created person %s on device", employee_number)
-                return True
-            logger.warning("Create person %s: HTTP %s - %s", employee_number, status, text[:300])
+            st, text = await self._request(
+                "POST",
+                "/ISAPI/AccessControl/CaptureFingerPrint",
+                content=xml_body,
+                headers={"Content-Type": "application/xml"},
+                timeout=req_timeout,
+            )
+        except httpx.TimeoutException:
+            return {
+                "ok": False,
+                "supported": True,
+                "message": f"Hết thời gian chờ ({int(req_timeout)}s) đặt ngón tay lên mắt đọc. Vui lòng thử lại.",
+            }
         except Exception as e:
-            logger.warning("Create person %s error: %s", employee_number, e)
+            return {"ok": False, "supported": True, "message": f"Lỗi kết nối khi thu vân tay: {e}"}
+
+        # JSON fallback if XML returned 400/404 and not 401
+        if st in (400, 404, 415) and not self.auth_failed and "notSupport" not in (text or ""):
+            try:
+                st_j, text_j = await self._request(
+                    "POST",
+                    "/ISAPI/AccessControl/CaptureFingerPrint?format=json",
+                    content={"CaptureFingerPrintCond": {"fingerNo": fno, "cardReaderNo": rno}},
+                    headers={"Content-Type": "application/json"},
+                    timeout=req_timeout,
+                )
+                if st_j == 200:
+                    st, text = st_j, text_j
+            except Exception:
+                pass
+
+        if st == 401 or self.auth_failed:
+            return {"ok": False, "supported": True, "message": "HTTP 401: Lỗi xác thực thiết bị"}
+        if st != 200 or not text:
+            return {"ok": False, "supported": True, "message": f"Thu vân tay thất bại (HTTP {st}): {(text or '')[:160]}"}
+
+        template_data = ""
+        quality: int | None = None
+        returned_fno = fno
+
+        data = self._safe_json(text)
+        if isinstance(data, dict):
+            node = data.get("CaptureFingerPrint", data)
+            if isinstance(node, dict):
+                template_data = str(node.get("fingerData") or "").strip()
+                q_raw = node.get("fingerPrintQuality")
+                if q_raw is not None and str(q_raw).strip().isdigit():
+                    quality = int(str(q_raw).strip())
+                if node.get("fingerNo") is not None:
+                    try:
+                        returned_fno = int(node.get("fingerNo"))
+                    except (TypeError, ValueError):
+                        pass
+        else:
+            info = _parse_xml_info(text)
+            template_data = str(info.get("fingerData") or "").strip()
+            q_raw = info.get("fingerPrintQuality")
+            if q_raw and str(q_raw).strip().isdigit():
+                quality = int(str(q_raw).strip())
+            if info.get("fingerNo") and str(info.get("fingerNo")).isdigit():
+                returned_fno = int(info["fingerNo"])
+
+        if not template_data:
+            return {
+                "ok": False,
+                "supported": True,
+                "message": "Thiết bị không trả về mẫu vân tay (có thể người dùng chưa đặt tay hoặc chất lượng chưa đạt).",
+            }
+
+        return {
+            "ok": True,
+            "supported": True,
+            "finger_no": max(1, min(returned_fno, 10)),
+            "template_data": template_data,
+            "quality": quality,
+            "message": "Thu mẫu vân tay thành công",
+        }
+
+    async def get_fingerprint_count(self) -> int | None:
+        """Return total fingerprint count stored on device, or None if endpoint unsupported."""
+        if self.auth_failed:
+            return None
+        try:
+            st, text = await self._request(
+                "GET",
+                "/ISAPI/AccessControl/FingerPrint/Count?format=json",
+                timeout=min(self.timeout, 8.0),
+            )
+            if st == 200 and text:
+                data = self._safe_json(text) or {}
+                node = data.get("FingerPrintCount", data) if isinstance(data, dict) else {}
+                if isinstance(node, dict):
+                    for k in ("fingerPrintNumber", "fpNumber", "count", "total"):
+                        if k in node:
+                            try:
+                                return int(node[k])
+                            except (TypeError, ValueError):
+                                pass
+            if st != 401 and not self.auth_failed:
+                st_x, text_x = await self._request(
+                    "GET",
+                    "/ISAPI/AccessControl/FingerPrint/Count",
+                    timeout=min(self.timeout, 8.0),
+                )
+                if st_x == 200 and text_x and "<" in text_x:
+                    try:
+                        root = ET.fromstring(text_x)
+                        for el in root.iter():
+                            tag = el.tag.split("}")[-1] if "}" in el.tag else el.tag
+                            if tag in ("fingerPrintNumber", "fpNumber", "count") and el.text:
+                                return int(el.text.strip())
+                    except Exception:
+                        pass
+        except Exception as e:
+            logger.debug("get_fingerprint_count %s failed: %s", self.host, e)
+        return None
+
+    async def get_user_fingerprints(
+        self,
+        employee_no: str,
+        card_reader_no: int | None = None,
+    ) -> list[dict]:
+        """Read registered fingerprint templates for an employee via POST /ISAPI/AccessControl/FingerPrintUpload."""
+        self.last_fp_error = False
+        emp = str(employee_no or "").strip()
+        if not emp or self.auth_failed:
+            return []
+        cond: dict[str, Any] = {
+            "searchID": "fp_" + uuid.uuid4().hex[:10],
+            "employeeNo": emp,
+        }
+        if card_reader_no is not None and int(card_reader_no) >= 1:
+            cond["cardReaderNo"] = int(card_reader_no)
+
+        raw_items: list[dict] = []
+        try:
+            st, text = await self._request(
+                "POST",
+                "/ISAPI/AccessControl/FingerPrintUpload?format=json",
+                content={"FingerPrintCond": cond},
+                headers={"Content-Type": "application/json"},
+                timeout=min(max(self.timeout, 6.0), 10.0),
+            )
+            if st == 200 and text:
+                data = self._safe_json(text) or {}
+                info = data.get("FingerPrintInfo", data)
+                if isinstance(info, dict):
+                    fp_list = info.get("FingerPrintList") or []
+                    if isinstance(fp_list, dict):
+                        fp_list = [fp_list]
+                    for item in fp_list:
+                        if isinstance(item, dict):
+                            raw_items.append(item)
+            elif st in (400, 403, 404, 405, 500, 501, 503):
+                # Check XML fallback once; if that also fails, flag last_fp_error
+                xml_body = (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<FingerPrintCond version="2.0" xmlns="http://www.isapi.org/ver20/XMLSchema">'
+                    f"<searchID>{cond['searchID']}</searchID>"
+                    f"<employeeNo>{emp}</employeeNo>"
+                    "</FingerPrintCond>"
+                )
+                st_x, text_x = await self._request(
+                    "POST",
+                    "/ISAPI/AccessControl/FingerPrintUpload",
+                    content=xml_body,
+                    headers={"Content-Type": "application/xml"},
+                    timeout=min(max(self.timeout, 6.0), 10.0),
+                )
+                if st_x == 200 and text_x and "<" in text_x:
+                    try:
+                        root = ET.fromstring(text_x)
+                        for el in root.iter():
+                            tag = el.tag.split("}")[-1] if "}" in el.tag else el.tag
+                            if tag in ("FingerPrint", "FingerPrintInfo"):
+                                row = {}
+                                for ch in el:
+                                    ct = ch.tag.split("}")[-1] if "}" in ch.tag else ch.tag
+                                    row[ct] = (ch.text or "").strip()
+                                if row.get("fingerData"):
+                                    raw_items.append(row)
+                    except Exception:
+                        pass
+                elif st_x != 200:
+                    self.last_fp_error = True
+        except Exception as e:
+            self.last_fp_error = True
+            logger.warning("get_user_fingerprints %s emp=%s error: %s", self.host, emp, e)
+            return []
+
+        # Deduplicate by finger_no (DS-K2604T can return one entry per cardReaderNo)
+        by_fno: dict[int, dict] = {}
+        for item in raw_items:
+            tdata = str(item.get("fingerData") or "").strip()
+            if not tdata:
+                continue
+            try:
+                fno = int(item.get("fingerPrintID") or item.get("fingerNo") or 1)
+            except (TypeError, ValueError):
+                fno = 1
+            if not (1 <= fno <= 10):
+                continue
+            if fno in by_fno:
+                continue
+            ftype = str(item.get("fingerType") or "normalFP").strip() or "normalFP"
+            try:
+                rno = int(item.get("cardReaderNo") or 1)
+            except (TypeError, ValueError):
+                rno = 1
+            by_fno[fno] = {
+                "finger_no": fno,
+                "finger_type": ftype,
+                "template_data": tdata,
+                "card_reader_no": rno,
+            }
+        return [by_fno[k] for k in sorted(by_fno.keys())]
+
+    async def push_user_fingerprint(
+        self,
+        employee_no: str,
+        finger_no: int,
+        template_data: str,
+        card_reader_nos: list[int] | None = None,
+        finger_type: str = "normalFP",
+    ) -> dict:
+        """Push a fingerprint template to device via FingerPrint/SetUp (with FingerPrintDownload fallback).
+
+        Skips gracefully without error if the target device does not support fingerprints.
+        """
+        emp = str(employee_no or "").strip()[:32]
+        tdata = str(template_data or "").strip()
+        if not emp or not tdata:
+            return {"ok": False, "skipped": True, "message": "Thiếu mã nhân viên hoặc dữ liệu mẫu vân tay"}
+        caps = await self.get_fingerprint_capabilities()
+        if self.auth_failed:
+            return {"ok": False, "skipped": False, "message": "HTTP 401: Lỗi xác thực thiết bị"}
+        if not caps["supported"]:
+            return {"ok": False, "skipped": True, "message": "Thiết bị không hỗ trợ FingerPrintCfg"}
+
+        fno = max(1, min(int(finger_no or 1), int(caps.get("max_finger_id") or 10)))
+        max_reader = int(caps.get("max_reader") or 1)
+        if card_reader_nos:
+            readers = sorted({int(r) for r in card_reader_nos if 1 <= int(r) <= max_reader})
+        else:
+            readers = [1]
+        if not readers:
+            readers = [1]
+
+        allowed_types = caps.get("finger_types") or ["normalFP"]
+        ftype = str(finger_type or "normalFP").strip()
+        if ftype == "duressFP" and "hijackFP" in allowed_types:
+            ftype = "hijackFP"
+        if ftype not in allowed_types:
+            ftype = "normalFP" if "normalFP" in allowed_types else allowed_types[0]
+
+        payload = {
+            "FingerPrintCfg": {
+                "employeeNo": emp,
+                "enableCardReader": readers,
+                "fingerPrintID": fno,
+                "fingerType": ftype,
+                "fingerData": tdata,
+            }
+        }
+
+        endpoints = [
+            "/ISAPI/AccessControl/FingerPrint/SetUp?format=json",
+            "/ISAPI/AccessControl/FingerPrintDownload?format=json",
+        ]
+        last_msg = "Không đẩy được vân tay"
+        for ep in endpoints:
+            if self.auth_failed:
+                return {"ok": False, "skipped": False, "message": "HTTP 401"}
+            try:
+                st, text = await self._request(
+                    "POST",
+                    ep,
+                    content=payload,
+                    headers={"Content-Type": "application/json"},
+                    timeout=max(self.timeout, 12.0),
+                )
+            except Exception as e:
+                last_msg = str(e)
+                continue
+
+            if st == 404 or "notSupport" in (text or ""):
+                last_msg = f"HTTP {st}: notSupport"
+                continue
+            if _is_ok_response(st, text):
+                data = self._safe_json(text) or {}
+                fp_st = data.get("FingerPrintStatus", data) if isinstance(data, dict) else {}
+                total_st = fp_st.get("totalStatus") if isinstance(fp_st, dict) else None
+                status_list = fp_st.get("StatusList") if isinstance(fp_st, dict) else None
+                if isinstance(status_list, list) and status_list:
+                    ok_readers = [s for s in status_list if int(s.get("cardReaderRecvStatus", 0) or 0) == 1]
+                    if ok_readers or total_st == 1:
+                        return {"ok": True, "skipped": False, "message": f"Đã đẩy vân tay #{fno} (readers={readers})"}
+                    err_msgs = ", ".join(
+                        f"R{s.get('id')}:{s.get('errorMsg') or s.get('cardReaderRecvStatus')}"
+                        for s in status_list
+                    )
+                    last_msg = f"Reader status: {err_msgs}"
+                    continue
+                return {"ok": True, "skipped": False, "message": f"Đã đẩy vân tay #{fno}"}
+            last_msg = f"HTTP {st}: {(text or '')[:160]}"
+
+        return {"ok": False, "skipped": False, "message": last_msg}
+
+    async def get_right_plan_template(self, template_no: int) -> dict | None:
+        try:
+            status, text = await self._request(
+                "GET", f"/ISAPI/AccessControl/UserRightPlanTemplate/{int(template_no)}?format=json"
+            )
+            if status != 200:
+                return None
+            data = json.loads(text)
+            return data.get("UserRightPlanTemplate", data)
+        except Exception:
+            return None
+
+    # ---------- Users ----------
+    async def fetch_persons(self) -> list[dict]:
+        users: list[dict] = []
+        self.last_error = None
+        try:
+            caps = await self.get_user_capabilities()
+            if self.auth_failed:
+                return []
+            if not caps["supported"]:
+                logger.info("UserInfo/capabilities not supported on %s", self.host)
+                return []
+            page_size = max(1, min(int(caps["max_results"] or 10), 30))
+            search_id = "search_" + uuid.uuid4().hex[:12]
+            position = 0
+            page_timeout = max(self.timeout, 10.0)
+            for _ in range(2000):
+                body = {
+                    "UserInfoSearchCond": {
+                        "searchID": search_id,
+                        "searchResultPosition": position,
+                        "maxResults": page_size,
+                    }
+                }
+                status, text = 0, ""
+                last_exc: Exception | None = None
+                for attempt in range(3):
+                    if self.auth_failed:
+                        break
+                    try:
+                        status, text = await self._request(
+                            "POST", "/ISAPI/AccessControl/UserInfo/Search?format=json",
+                            content=body, headers={"Content-Type": "application/json"},
+                            timeout=page_timeout,
+                        )
+                        last_exc = None
+                        if status == 200 or status == 401 or (400 <= status < 500):
+                            break
+                    except Exception as e:
+                        last_exc = e
+                    if attempt < 2 and not self.auth_failed:
+                        await asyncio.sleep(0.25 * (attempt + 1))
+                if last_exc is not None:
+                    self.last_error = f"{type(last_exc).__name__}: {last_exc}" if str(last_exc) else type(last_exc).__name__
+                    logger.warning("Fetch persons %s page %d error: %s", self.host, position, self.last_error)
+                    break
+                if status != 200:
+                    self.last_error = f"HTTP {status}: {text[:120]}"
+                    logger.warning("Fetch persons %s: HTTP %s - %s", self.host, status, text[:200])
+                    break
+                data = self._safe_json(text) or {}
+                search = data.get("UserInfoSearch", data)
+                page = search.get("UserInfo", []) or []
+                if isinstance(page, dict):
+                    page = [page]
+                users.extend(page)
+                total = int(search.get("totalMatches") or 0)
+                state = search.get("responseStatusStrg", "")
+                position += len(page)
+                if not page or state == "OK" or (total and position >= total) or len(page) < page_size:
+                    break
+            logger.info("Fetched %d users from %s", len(users), self.host)
+        except Exception as e:
+            self.last_error = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+            logger.warning("Fetch persons %s error: %s", self.host, self.last_error)
+        return users
+
+    async def fetch_cards(self) -> list[dict]:
+        cards: list[dict] = []
+        try:
+            caps = await self.get_card_capabilities()
+            if self.auth_failed or not caps["supported"]:
+                return []
+            page_size = max(1, min(int(caps["max_results"] or 5), 30))
+            search_id = "card_" + uuid.uuid4().hex[:12]
+            position = 0
+            page_timeout = max(self.timeout, 10.0)
+            for _ in range(2000):
+                body = {
+                    "CardInfoSearchCond": {
+                        "searchID": search_id,
+                        "searchResultPosition": position,
+                        "maxResults": page_size,
+                    }
+                }
+                status, text = 0, ""
+                last_exc: Exception | None = None
+                for attempt in range(3):
+                    if self.auth_failed:
+                        break
+                    try:
+                        status, text = await self._request(
+                            "POST", "/ISAPI/AccessControl/CardInfo/Search?format=json",
+                            content=body, headers={"Content-Type": "application/json"},
+                            timeout=page_timeout,
+                        )
+                        last_exc = None
+                        if status == 200 or status == 401 or (400 <= status < 500):
+                            break
+                    except Exception as e:
+                        last_exc = e
+                    if attempt < 2 and not self.auth_failed:
+                        await asyncio.sleep(0.25 * (attempt + 1))
+                if last_exc is not None:
+                    logger.warning("Fetch cards %s page %d error: %s", self.host, position, repr(last_exc))
+                    break
+                if status != 200:
+                    logger.warning("Fetch cards %s: HTTP %s - %s", self.host, status, text[:200])
+                    break
+                data = self._safe_json(text) or {}
+                search = data.get("CardInfoSearch", data)
+                page = search.get("CardInfo", []) or []
+                if isinstance(page, dict):
+                    page = [page]
+                cards.extend(page)
+                total = int(search.get("totalMatches") or 0)
+                state = search.get("responseStatusStrg", "")
+                position += len(page)
+                if not page or state == "OK" or (total and position >= total) or len(page) < page_size:
+                    break
+        except Exception as e:
+            logger.warning("Fetch cards %s error: %s", self.host, e)
+        return cards
+
+    async def create_person(self, employee_number: str, full_name: str, **kwargs) -> bool:
+        try:
+            body = self._user_info_body(employee_number, full_name, **kwargs)
+            status, text = await self._request(
+                "POST", "/ISAPI/AccessControl/UserInfo/Record?format=json",
+                content=body, headers={"Content-Type": "application/json"},
+            )
+            if _is_ok_response(status, text):
+                logger.info("Created person %s on %s", employee_number, self.host)
+                return True
+            logger.warning("Create person %s on %s: HTTP %s - %s", employee_number, self.host, status, text[:300])
+        except Exception as e:
+            logger.warning("Create person %s on %s error: %s", employee_number, self.host, e)
         return False
 
-    async def update_person(self, employee_number: str, full_name: str, card_number: str | None = None,
-                             validity_start: str | None = None, validity_end: str | None = None) -> bool:
+    async def update_person(self, employee_number: str, full_name: str,
+                            card_number: str | None = None,
+                            validity_start: str | None = None,
+                            validity_end: str | None = None, **kwargs) -> bool:
         try:
-            body = self._user_info_body(employee_number, full_name, card_number, validity_start, validity_end)
-            status, text = await self._request("PUT", "/ISAPI/AccessControl/UserInfo/Modify?format=json",
-                                               content=body, headers={"Content-Type": "application/json"})
-            if status == 200:
-                logger.info("Updated person %s on device", employee_number)
+            body = self._user_info_body(employee_number, full_name, card_number, validity_start, validity_end, **kwargs)
+            status, text = await self._request(
+                "PUT", "/ISAPI/AccessControl/UserInfo/Modify?format=json",
+                content=body, headers={"Content-Type": "application/json"},
+            )
+            if _is_ok_response(status, text):
+                logger.info("Updated person %s on %s", employee_number, self.host)
                 return True
-            logger.warning("Update person %s: HTTP %s - %s", employee_number, status, text[:300])
+            logger.warning("Update person %s on %s: HTTP %s - %s", employee_number, self.host, status, text[:300])
         except Exception as e:
-            logger.warning("Update person %s error: %s", employee_number, e)
+            logger.warning("Update person %s on %s error: %s", employee_number, self.host, e)
         return False
 
     async def delete_person(self, employee_number: str) -> bool:
         try:
             body = {"UserInfoDelCond": {"EmployeeNoList": [{"employeeNo": employee_number}]}}
-            status, text = await self._request("PUT", "/ISAPI/AccessControl/UserInfo/Delete?format=json",
-                                               content=body, headers={"Content-Type": "application/json"})
-            if status == 200:
-                logger.info("Deleted person %s from device", employee_number)
+            status, text = await self._request(
+                "PUT", "/ISAPI/AccessControl/UserInfo/Delete?format=json",
+                content=body, headers={"Content-Type": "application/json"},
+            )
+            if _is_ok_response(status, text):
+                logger.info("Deleted person %s on %s", employee_number, self.host)
                 return True
-            logger.warning("Delete person %s: HTTP %s - %s", employee_number, status, text[:300])
+            logger.warning("Delete person %s on %s: HTTP %s - %s", employee_number, self.host, status, text[:300])
         except Exception as e:
-            logger.warning("Delete person %s error: %s", employee_number, e)
+            logger.warning("Delete person %s on %s error: %s", employee_number, self.host, e)
         return False
 
-    async def set_card(self, employee_number: str, card_number: str) -> bool:
-        body = self._user_info_body(employee_number, card_number=card_number)
-        status, text = await self._request("PUT", "/ISAPI/AccessControl/UserInfo/Modify?format=json",
-                                           content=body, headers={"Content-Type": "application/json"})
-        if status == 200:
-            logger.info("Set card %s for %s", card_number, employee_number)
-            return True
-        logger.warning("Set card %s for %s: HTTP %s - %s", card_number, employee_number, status, text[:300])
-        return False
-
-    async def upload_face(self, employee_number: str, image_bytes: bytes = b"", face_url: str | None = None) -> bool:
+    async def set_card(self, employee_number: str, card_number: str, card_type: str = "normalCard",
+                       full_name: str | None = None, validity_start: str | None = None,
+                       validity_end: str | None = None) -> bool:
         try:
-            body = {
-                "faceURL": face_url or f"http://{settings.device_face_url_host}/uploads/faces/{employee_number}.jpg",
+            caps = await self.get_card_capabilities()
+            if caps["supported"]:
+                body = {"CardInfo": {
+                    "employeeNo": str(employee_number)[:32],
+                    "cardNo": str(card_number),
+                    "cardType": card_type or "normalCard",
+                }}
+                status, text = await self._request(
+                    "POST", "/ISAPI/AccessControl/CardInfo/Record?format=json",
+                    content=body, headers={"Content-Type": "application/json"},
+                )
+                if _is_ok_response(status, text):
+                    logger.info("Set card %s for %s on %s", card_number, employee_number, self.host)
+                    return True
+                logger.warning("CardInfo/Record %s for %s on %s: HTTP %s - %s",
+                               card_number, employee_number, self.host, status, text[:300])
+            # Fallback: firmware that only accepts cardNo inside UserInfo
+            body = self._user_info_body(
+                employee_number, full_name or employee_number, card_number=card_number,
+                validity_start=validity_start, validity_end=validity_end,
+            )
+            status, text = await self._request(
+                "PUT", "/ISAPI/AccessControl/UserInfo/Modify?format=json",
+                content=body, headers={"Content-Type": "application/json"},
+            )
+            if _is_ok_response(status, text):
+                logger.info("Set card %s (UserInfo fallback) for %s on %s", card_number, employee_number, self.host)
+                return True
+            logger.warning("Set card %s for %s on %s failed: HTTP %s - %s",
+                           card_number, employee_number, self.host, status, text[:300])
+        except Exception as e:
+            logger.warning("Set card %s for %s on %s error: %s", card_number, employee_number, self.host, e)
+        return False
+
+    async def delete_card(self, employee_number: str, card_number: str | None = None) -> bool:
+        try:
+            cond: dict = {}
+            if card_number:
+                cond["CardNoList"] = [{"cardNo": str(card_number)}]
+            else:
+                cond["EmployeeNoList"] = [{"employeeNo": str(employee_number)}]
+            status, text = await self._request(
+                "PUT", "/ISAPI/AccessControl/CardInfo/Delete?format=json",
+                content={"CardInfoDelCond": cond}, headers={"Content-Type": "application/json"},
+            )
+            if _is_ok_response(status, text):
+                logger.info("Deleted card %s for %s on %s", card_number, employee_number, self.host)
+                return True
+            logger.warning("Delete card %s for %s on %s: HTTP %s - %s",
+                           card_number, employee_number, self.host, status, text[:300])
+        except Exception as e:
+            logger.warning("Delete card %s for %s on %s error: %s", card_number, employee_number, self.host, e)
+        return False
+
+    async def upload_face_detailed(self, employee_number: str, image_bytes: bytes = b"",
+                                   face_url: str | None = None, filename: str = "face.jpg",
+                                   content_type: str = "image/jpeg") -> dict:
+        caps = await self.get_fdlib_capabilities()
+        if not caps["supported"]:
+            return {"ok": False, "skipped": True, "message": "FDLib not supported on device"}
+        if not image_bytes and not face_url:
+            return {"ok": False, "skipped": True, "message": "No face image data"}
+        try:
+            record: dict = {
                 "faceLibType": "blackFD",
                 "FDID": "1",
-                "FPID": employee_number,
+                "FPID": str(employee_number)[:32],
             }
-            status, text = await self._request("POST", "/ISAPI/Intelligent/FDLib/FaceDataRecord?format=json",
-                                               content=body, headers={"Content-Type": "application/json"})
-            if status == 200:
-                logger.info("Uploaded face for %s", employee_number)
-                return True
-            logger.warning("Upload face %s: HTTP %s - %s", employee_number, status, text[:300])
+            if face_url:
+                record["faceURL"] = face_url
+            files = {
+                "FaceDataRecord": (None, json.dumps(record), "application/json"),
+            }
+            if image_bytes:
+                files["img"] = (filename, image_bytes, content_type)
+            status, text = await self._request(
+                "POST", "/ISAPI/Intelligent/FDLib/FDSetUp?format=json",
+                files=files,
+            )
+            if _is_ok_response(status, text):
+                logger.info("Uploaded face for %s on %s", employee_number, self.host)
+                return {"ok": True, "skipped": False, "message": "Face uploaded"}
+            logger.warning("Upload face %s on %s: HTTP %s - %s", employee_number, self.host, status, text[:300])
+            return {"ok": False, "skipped": False, "message": f"HTTP {status}: {text[:200]}"}
         except Exception as e:
-            logger.warning("Upload face %s error: %s", employee_number, e)
-        return False
+            logger.warning("Upload face %s on %s error: %s", employee_number, self.host, e)
+            return {"ok": False, "skipped": False, "message": str(e)}
+
+    async def upload_face(self, employee_number: str, image_bytes: bytes = b"", face_url: str | None = None) -> bool:
+        res = await self.upload_face_detailed(employee_number, image_bytes, face_url)
+        return bool(res.get("ok"))
 
     async def delete_face(self, employee_number: str) -> bool:
         try:
+            caps = await self.get_fdlib_capabilities()
+            if not caps["supported"]:
+                return False
             body = {"FaceDataDelCond": {"employeeNo": employee_number}}
-            status, text = await self._request("POST", "/ISAPI/Intelligent/FDLib/FaceDataDelete?format=json",
-                                               content=body, headers={"Content-Type": "application/json"})
-            if status == 200:
-                logger.info("Deleted face for %s", employee_number)
+            status, text = await self._request(
+                "POST", "/ISAPI/Intelligent/FDLib/FaceDataRecord?format=json",
+                content=body, headers={"Content-Type": "application/json"},
+            )
+            if _is_ok_response(status, text):
+                logger.info("Deleted face for %s on %s", employee_number, self.host)
                 return True
-            logger.warning("Delete face %s: HTTP %s - %s", employee_number, status, text[:300])
+            logger.warning("Delete face %s on %s: HTTP %s - %s", employee_number, self.host, status, text[:300])
         except Exception as e:
-            logger.warning("Delete face %s error: %s", employee_number, e)
+            logger.warning("Delete face %s on %s error: %s", employee_number, self.host, e)
         return False
 
     async def set_validity(self, employee_number: str, start: str | None, end: str | None) -> bool:
         return await self.update_person(employee_number, "", validity_start=start, validity_end=end)
 
-    async def fetch_persons(self) -> list[dict]:
+    # ---------- Door control ----------
+    async def remote_door_control(self, door_no: int = 1, cmd: str = "open") -> dict:
+        caps = await self.get_remote_door_capabilities()
+        if not caps["supported"]:
+            return {"ok": False, "supported": False, "message": "RemoteControlDoor not supported on device"}
+        door_no = int(door_no)
+        if door_no < caps["door_min"] or door_no > caps["door_max"]:
+            return {"ok": False, "supported": True,
+                    "message": f"Door {door_no} out of range {caps['door_min']}..{caps['door_max']}"}
+        if cmd not in caps["commands"]:
+            return {"ok": False, "supported": True, "message": f"Command {cmd} not supported (allowed: {', '.join(caps['commands'])})"}
+        bodies = [
+            ('application/xml',
+             '<?xml version="1.0" encoding="UTF-8"?><RemoteControlDoor version="2.0" xmlns="http://www.isapi.org/ver20/XMLSchema"><cmd>%s</cmd></RemoteControlDoor>' % cmd),
+            ('application/xml',
+             '<?xml version="1.0" encoding="UTF-8"?><RemoteControlDoor xmlns="http://www.isapi.org/ver20/XMLSchema"><cmd>%s</cmd></RemoteControlDoor>' % cmd),
+        ]
+        last_error = ""
+        for ctype, body in bodies:
+            try:
+                status, text = await self._request(
+                    "PUT", f"/ISAPI/AccessControl/RemoteControl/door/{door_no}",
+                    content=body, headers={"Content-Type": ctype}, timeout=max(self.timeout, 8.0),
+                )
+                if status == 200:
+                    logger.info("Door control %s cmd=%s door=%s", self.host, cmd, door_no)
+                    return {"ok": True, "supported": True, "message": f"Door {door_no}: {cmd} OK"}
+                last_error = f"HTTP {status}: {text[:200]}"
+                logger.warning("Door control %s door %s: %s", self.host, door_no, last_error)
+            except Exception as e:
+                last_error = str(e)
+                logger.warning("Door control %s door %s error: %s", self.host, door_no, e)
+        return {"ok": False, "supported": True, "message": last_error or "Door control failed"}
+
+    async def unlock_door(self, door_no: int = 1) -> dict:
+        return await self.remote_door_control(door_no, "open")
+
+    # ---------- Events ----------
+    async def fetch_events_raw(self, start_time: datetime | None = None,
+                               end_time: datetime | None = None,
+                               max_events: int = 5000) -> list[dict]:
+        events: list[dict] = []
         try:
-            search_id = "search_" + uuid.uuid4().hex[:8]
-            body = {
-                "UserInfoSearchCond": {
-                    "searchID": search_id,
-                    "searchResultPosition": 0,
-                    "maxResults": 1000,
+            caps = await self.get_event_capabilities()
+            if not caps["supported"]:
+                return []
+            page_size = max(1, min(int(caps["max_results"] or 5), 30))
+            if end_time is None:
+                end_time = datetime.now(timezone.utc) + timedelta(minutes=5)
+            if start_time is None:
+                start_time = end_time - timedelta(days=1)
+            start_s = self._format_event_time(start_time)
+            end_s = self._format_event_time(end_time)
+            search_id = "evt_" + uuid.uuid4().hex[:12]
+            position = 0
+            for _ in range(max_events):
+                body = {
+                    "AcsEventCond": {
+                        "searchID": search_id,
+                        "searchResultPosition": position,
+                        "maxResults": page_size,
+                        "major": 0,
+                        "minor": 0,
+                        "startTime": start_s,
+                        "endTime": end_s,
+                    }
                 }
-            }
-            status, text = await self._request("POST", "/ISAPI/AccessControl/UserInfo/Search?format=json",
-                                               content=body, headers={"Content-Type": "application/json"})
-            if status == 200:
-                data = json.loads(text)
-                search = data.get("UserInfoSearch", data)
-                users = search.get("UserInfo", [])
-                if isinstance(users, dict):
-                    users = [users]
-                logger.info("Fetched %d users from device", len(users))
-                return users
-            logger.warning("Fetch persons: HTTP %s - %s", status, text[:300])
+                status, text = await self._request(
+                    "POST", "/ISAPI/AccessControl/AcsEvent?format=json",
+                    content=body, headers={"Content-Type": "application/json"},
+                )
+                if status != 200:
+                    logger.warning("Fetch events %s: HTTP %s - %s", self.host, status, text[:200])
+                    break
+                data = self._safe_json(text) or {}
+                search = data.get("AcsEvent", data)
+                page = search.get("InfoList", []) or []
+                if isinstance(page, dict):
+                    page = [page]
+                events.extend(page)
+                total = int(search.get("totalMatches") or 0)
+                state = search.get("responseStatusStrg", "")
+                position += len(page)
+                if not page or state == "OK" or (total and position >= total) or len(page) < page_size:
+                    break
         except Exception as e:
-            logger.warning("Fetch persons error: %s", e)
-        return []
+            logger.warning("Fetch events %s error: %s", self.host, e)
+        return events
+
+    @staticmethod
+    def _format_event_time(dt: datetime) -> str:
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.isoformat(timespec="seconds")
+
+    async def fetch_events(self, last_event_id: str | None = None) -> list[DeviceEvent]:
+        """Legacy adapter method: returns access-granted events (minor 38/75) as DeviceEvent."""
+        events: list[DeviceEvent] = []
+        try:
+            search_id = "poll_" + uuid.uuid4().hex[:8]
+            caps = await self.get_event_capabilities()
+            page_size = max(1, min(int(caps["max_results"] or 5), 30))
+            end = datetime.now(timezone.utc) + timedelta(minutes=5)
+            start = end - timedelta(days=7)
+            status, text = await self._request(
+                "POST", "/ISAPI/AccessControl/AcsEvent?format=json",
+                content={"AcsEventCond": {
+                    "searchID": search_id, "searchResultPosition": 0, "maxResults": page_size,
+                    "major": 0, "minor": 0,
+                    "startTime": self._format_event_time(start),
+                    "endTime": self._format_event_time(end)}},
+                headers={"Content-Type": "application/json"},
+            )
+            if status != 200:
+                return events
+            data = self._safe_json(text) or {}
+            total = int(data.get("AcsEvent", {}).get("totalMatches", 0) or 0)
+            position = max(0, total - page_size)
+            while position < total:
+                body = {"AcsEventCond": {
+                    "searchID": search_id, "searchResultPosition": position, "maxResults": page_size,
+                    "major": 0, "minor": 0,
+                    "startTime": self._format_event_time(start),
+                    "endTime": self._format_event_time(end)}}
+                status, text = await self._request(
+                    "POST", "/ISAPI/AccessControl/AcsEvent?format=json",
+                    content=body, headers={"Content-Type": "application/json"},
+                )
+                if status != 200:
+                    break
+                page_data = self._safe_json(text) or {}
+                info_list = page_data.get("AcsEvent", {}).get("InfoList", []) or []
+                if not info_list:
+                    break
+                for item in info_list:
+                    emp_no = item.get("employeeNoString") or item.get("employeeNo", "")
+                    minor = int(item.get("minor", 0) or 0)
+                    if not emp_no or minor not in (38, 75):
+                        continue
+                    major = int(item.get("major", 0) or 0)
+                    events.append(DeviceEvent(
+                        employee_number=str(emp_no),
+                        event_type=f"access_{major}_{minor}",
+                        method=item.get("currentVerifyMode", "unknown"),
+                        timestamp=item.get("time", datetime.now(timezone.utc).isoformat()),
+                        device_serial=self.serial,
+                        event_id=f"{self.serial}:{item.get('serialNo', 0)}",
+                    ))
+                position += len(info_list)
+        except Exception as e:
+            logger.warning("Legacy fetch_events %s error: %s", self.host, e)
+        return events

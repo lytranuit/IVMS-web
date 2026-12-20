@@ -5,6 +5,20 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
 from app.core.security import decode_access_token
 from app.models.user import User
+from app.services import api_key_service
+
+
+def extract_api_key(request: Request) -> str | None:
+    """Return raw API key from X-API-Key header or Authorization: Bearer hik_..."""
+    header_key = request.headers.get("X-API-Key") or request.headers.get("x-api-key")
+    if header_key and header_key.strip():
+        return header_key.strip()
+    auth = request.headers.get("Authorization", "")
+    if auth.startswith("Bearer "):
+        token = auth[7:].strip()
+        if token.startswith(api_key_service.API_KEY_PREFIX):
+            return token
+    return None
 
 
 async def _resolve_user(token: str | None, db: AsyncSession) -> User:
@@ -27,6 +41,22 @@ async def get_current_user(
     request: Request,
     db: AsyncSession = Depends(get_db),
 ) -> User:
+    raw_api_key = extract_api_key(request)
+    if raw_api_key is not None:
+        key_obj = await api_key_service.verify_api_key(db, raw_api_key)
+        if key_obj is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or revoked API key",
+            )
+        request.state.api_key = key_obj
+        return User(
+            id=0,
+            username=f"apikey:{key_obj.name}",
+            password_hash="",
+            role=key_obj.role,
+            is_active=True,
+        )
     auth = request.headers.get("Authorization", "")
     token = None
     if auth.startswith("Bearer "):

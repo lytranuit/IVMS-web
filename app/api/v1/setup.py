@@ -3,6 +3,7 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
+from app.core.csrf import require_csrf
 from app.core.database import get_db
 from app.core.deps import require_role
 from app.models.system_settings import SystemSettings
@@ -37,7 +38,7 @@ class SetupCompleteRequest(BaseModel):
     device_password: str = ""
 
 
-@router.post("/complete")
+@router.post("/complete", dependencies=[Depends(require_csrf)])
 async def complete_setup(
     body: SetupCompleteRequest,
     db: AsyncSession = Depends(get_db),

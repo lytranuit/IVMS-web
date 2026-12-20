@@ -11,19 +11,22 @@
 </head>
 <body>
 {% set nav_items = [
-  ('/dashboard', 'bi-speedometer2', 'Dashboard'),
-  ('/employees', 'bi-people', 'Employees'),
-  ('/attendance', 'bi-calendar-check', 'Attendance'),
-  ('/reports', 'bi-file-earmark-bar-graph', 'Reports'),
-  ('/holidays', 'bi-calendar-heart', 'Holidays'),
-  ('/ai/settings', 'bi-robot', 'AI Management'),
-  ('/device/config', 'bi-hdd-rack', 'Device'),
-  ('/camera/live', 'bi-camera-video', 'Camera'),
-  ('/settings', 'bi-gear', 'Settings'),
-  ('/health', 'bi-heart-pulse', 'Health'),
+  ('/dashboard', 'bi-speedometer2', 'Dashboard', None),
+  ('/persons', 'bi-people', 'Persons', None),
+  ('/access-groups', 'bi-diagram-3', 'Access Groups', None),
+  ('/devices', 'bi-hdd-rack', 'Devices', None),
+  ('/events', 'bi-door-open', 'Events', None),
+  ('/doors', 'bi-unlock', 'Doors / Control', None),
+  ('/sql-server', 'bi-database-up', 'SQL Server', None),
+  ('/settings', 'bi-gear', 'Settings', None),
+  ('/health', 'bi-heart-pulse', 'Health', None),
 ] %}
 {% if user_role == 'ADMIN' %}
-{% set nav_items = nav_items + [('/audit-logs', 'bi-journal-text', 'Audit Logs')] %}
+{% set nav_items = nav_items + [
+  ('/backup', 'bi-cloud-download', 'Backup & Restore', ('ADMIN',)),
+  ('/api-integration', 'bi-plug', 'LAN & API', ('ADMIN',)),
+  ('/audit-logs', 'bi-journal-text', 'Audit Logs', ('ADMIN',)),
+] %}
 {% endif %}
 
 <aside class="sidebar" id="sidebar">
@@ -36,13 +39,15 @@
   </div>
   <nav class="sidebar-nav">
     <div class="nav-section">Main</div>
-    {% for href, icon, label in nav_items %}
+    {% for href, icon, label, roles in nav_items %}
+    {% if roles is none or user_role in roles %}
     <div class="nav-item">
-      <a href="{{ href }}" class="nav-link{% if request.path.startswith(href) and (href != '/' or request.path == '/') %} active{% endif %}">
+      <a href="{{ href }}" class="nav-link{% if request.path == href or (href != '/dashboard' and request.path.startswith(href)) %} active{% endif %}">
         <i class="bi {{ icon }}"></i>
         <span class="nav-label">{{ label }}</span>
       </a>
     </div>
+    {% endif %}
     {% endfor %}
   </nav>
   <div class="sidebar-user">
@@ -155,13 +160,84 @@
   }
 
   var overlay = document.getElementById('loadingOverlay');
+  var overlayTimer = null;
+
+  function hideLoadingOverlay() {
+    if (overlayTimer) { clearTimeout(overlayTimer); overlayTimer = null; }
+    if (overlay) { overlay.classList.remove('active'); }
+  }
+
+  function showLoadingOverlay() {
+    if (!overlay) return;
+    overlay.classList.add('active');
+    if (overlayTimer) clearTimeout(overlayTimer);
+    overlayTimer = setTimeout(hideLoadingOverlay, 7000);
+  }
+
   if (overlay) {
-    overlay.classList.remove('active');
-    window.addEventListener('pageshow', function() { overlay.classList.remove('active'); });
-    document.querySelectorAll('.nav-link').forEach(function(link) {
-      link.addEventListener('click', function() { overlay.classList.add('active'); });
+    hideLoadingOverlay();
+    document.addEventListener('DOMContentLoaded', hideLoadingOverlay);
+    window.addEventListener('pageshow', hideLoadingOverlay);
+    window.addEventListener('hashchange', hideLoadingOverlay);
+    document.addEventListener('shown.bs.tab', hideLoadingOverlay);
+    document.addEventListener('keydown', function(e) {
+      if (e.key === 'Escape') hideLoadingOverlay();
     });
-    setTimeout(function() { overlay.classList.remove('active'); }, 10000);
+
+    // Only activate loading overlay on genuine full-page sidebar navigations
+    document.querySelectorAll('#sidebar a[href]').forEach(function(link) {
+      link.addEventListener('click', function(e) {
+        if (e.defaultPrevented || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) {
+          return;
+        }
+        if (link.hasAttribute('data-bs-toggle') || link.hasAttribute('download')) {
+          return;
+        }
+        var targetAttr = (link.getAttribute('target') || '').trim().toLowerCase();
+        if (targetAttr && targetAttr !== '_self') {
+          return;
+        }
+        var rawHref = (link.getAttribute('href') || '').trim();
+        if (!rawHref || !rawHref.startsWith('/') || rawHref.startsWith('//')) {
+          return;
+        }
+        try {
+          var dest = new URL(link.href, window.location.href);
+          if (dest.origin !== window.location.origin) return;
+          if (dest.pathname === window.location.pathname && dest.search === window.location.search) {
+            return;
+          }
+        } catch (err) {
+          return;
+        }
+        showLoadingOverlay();
+      });
+    });
+  }
+
+  // Automatically attach X-CSRF-Token cookie header on same-origin state-changing fetch() requests
+  if (typeof window.fetch === 'function') {
+    var _origFetch = window.fetch.bind(window);
+    window.fetch = function(input, init) {
+      var opts = init ? Object.assign({}, init) : {};
+      var method = ((opts.method || (input && input.method) || 'GET') + '').toUpperCase();
+      if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+        var urlStr = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+        var sameOrigin = !urlStr || urlStr.startsWith('/') || urlStr.startsWith(window.location.origin);
+        if (sameOrigin) {
+          var m = document.cookie.match(/(?:^|;\s*)csrf_token=([^;]+)/);
+          var csrfVal = m ? decodeURIComponent(m[1]) : '';
+          if (csrfVal) {
+            var hdrs = new Headers(opts.headers || (input && input.headers) || {});
+            if (!hdrs.has('X-CSRF-Token') && !hdrs.has('x-csrf-token')) {
+              hdrs.set('X-CSRF-Token', csrfVal);
+            }
+            opts.headers = hdrs;
+          }
+        }
+      }
+      return _origFetch(input, opts);
+    };
   }
 })();
 </script>

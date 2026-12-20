@@ -1,0 +1,152 @@
+{% extends "base.html" %}
+{% block title %}Devices - Hik Access System{% endblock %}
+{% block page_title %}Devices{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-3">
+  <h2 class="mb-0"><i class="bi bi-hdd-rack"></i> Thiết bị <span class="text-muted fs-6">({{ devices|length }})</span></h2>
+  <div class="d-flex gap-2">
+    {% if user_role == 'ADMIN' %}
+    <button class="btn btn-outline-primary btn-sm" id="btnTestAll" onclick="testAll()"><i class="bi bi-arrow-repeat"></i> Kiểm tra tất cả</button>
+    <a href="/devices/new" class="btn btn-primary btn-sm"><i class="bi bi-plus-lg"></i> Thêm thiết bị</a>
+    {% endif %}
+  </div>
+</div>
+<div class="d-flex flex-wrap gap-2 mb-3 small align-items-center">
+  <span class="badge bg-primary">Tổng: {{ stats.total }}</span>
+  <span class="badge bg-success">Online: {{ stats.online }}</span>
+  <span class="badge bg-danger">Offline: {{ stats.offline }}</span>
+  {% if stats.auth_error %}
+  <span class="badge bg-warning text-dark"><i class="bi bi-shield-exclamation"></i> Lỗi xác thực (401): {{ stats.auth_error }}</span>
+  {% endif %}
+  <span class="badge bg-secondary">Đang bật: {{ stats.active }}</span>
+  <div class="ms-auto d-flex align-items-center gap-2">
+    <label class="text-muted mb-0" for="areaFilter"><i class="bi bi-funnel"></i> Khu vực:</label>
+    <select id="areaFilter" class="form-select form-select-sm" style="width:auto;min-width:240px" onchange="filterArea(this.value)">
+      <option value="">Tất cả khu vực ({{ devices|length }})</option>
+      {% for a in areas %}
+      <option value="{{ a }}" {% if selected_area == a %}selected{% endif %}>{{ a }}</option>
+      {% endfor %}
+    </select>
+  </div>
+</div>
+{% if stats.auth_error %}
+<div class="alert alert-warning py-2 small">
+  <i class="bi bi-shield-lock"></i>
+  <strong>Circuit Breaker 401 đang bật</strong> cho {{ stats.auth_error }} thiết bị: hệ thống đã tự động tạm dừng <code>poller</code> và <code>alertStream</code> để tránh khóa tài khoản 30 phút trên <code>DS-K2604T</code>. Vui lòng sửa mật khẩu rồi bấm <strong>Kiểm tra kết nối</strong> từng thiết bị để mở lại.
+</div>
+{% endif %}
+<div id="pageAlert" class="alert d-none"></div>
+{% for grp in devices_by_area %}
+<div class="card mb-3">
+  <div class="card-header d-flex justify-content-between align-items-center py-2">
+    <strong><i class="bi bi-geo-alt"></i> {{ grp.area_name }}</strong>
+    <span class="badge bg-secondary">{{ grp.devices|length }} thiết bị</span>
+  </div>
+  <div class="card-body p-0">
+    <div class="table-responsive">
+      <table class="table table-striped table-sm align-middle mb-0">
+        <thead><tr><th>Tên</th><th>IP:Port</th><th>Model / Serial</th><th>Danh sách cửa</th><th>Trạng thái</th><th>Lần cuối</th><th></th></tr></thead>
+        <tbody>
+        {% for d in grp.devices %}
+        <tr class="{% if d.is_auth_error %}table-warning{% endif %}">
+          <td class="text-nowrap">
+            <strong>{{ d.name }}</strong>
+            {% if not d.is_active %} <span class="badge bg-secondary">tắt</span>{% endif %}
+            <div class="small text-muted">{{ d.device_type or '--' }}</div>
+          </td>
+          <td class="text-nowrap"><code>{{ d.host }}:{{ d.port }}</code></td>
+          <td class="small">
+            {{ d.model or '--' }}
+            <br><span class="text-muted">{{ d.serial or '' }}</span>
+          </td>
+          <td class="small">
+            {% if d.door_label_list %}
+              {% for dl in d.door_label_list %}
+              <div>
+                {{ dl.display }}
+                {% if dl.isapi_door_name %}<span class="badge bg-light text-secondary border fw-normal ms-1" title="Tên cửa gốc ISAPI">ISAPI: {{ dl.isapi_door_name }}</span>{% endif %}
+              </div>
+              {% endfor %}
+            {% else %}
+              <span class="text-muted">{{ d.door_count }} cửa</span>
+            {% endif %}
+          </td>
+          <td>
+            {% if d.is_auth_error %}
+              <span class="badge bg-warning text-dark" title="{{ d.last_error or '' }}"><i class="bi bi-shield-exclamation"></i> Lỗi 401 (Tạm dừng)</span>
+              <div class="small text-danger" style="max-width:220px">{{ d.last_error or 'HTTP 401' }}</div>
+            {% elif d.is_online %}
+              <span class="badge bg-success">Online</span>
+            {% else %}
+              <span class="badge bg-danger" title="{{ d.last_error or '' }}">Offline</span>
+              {% if d.last_error %}<div class="small text-muted text-truncate" style="max-width:180px" title="{{ d.last_error }}">{{ d.last_error }}</div>{% endif %}
+            {% endif %}
+          </td>
+          <td class="small text-nowrap">{{ d.last_seen[:19].replace('T', ' ') if d.last_seen else '--' }}</td>
+          <td class="text-nowrap">
+            <a href="/devices/{{ d.id }}/users" class="btn btn-sm btn-outline-info" title="Xem người dùng trên thiết bị"><i class="bi bi-people"></i></a>
+            {% if user_role == 'ADMIN' %}
+            <button class="btn btn-sm btn-outline-primary" onclick="testOne({{ d.id }}, '{{ d.name|e }}')" title="Kiểm tra kết nối"><i class="bi bi-plug"></i></button>
+            <a href="/devices/{{ d.id }}/edit" class="btn btn-sm btn-outline-secondary" title="Sửa"><i class="bi bi-pencil"></i></a>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+{% else %}
+<div class="card"><div class="card-body text-center text-muted py-4">Chưa có thiết bị</div></div>
+{% endfor %}
+<div class="form-text mt-2"><i class="bi bi-info-circle"></i> Trang này chỉ đọc thông tin thiết bị (deviceInfo, capabilities). Không ghi cấu hình.</div>
+{% endblock %}
+{% block scripts %}
+<script>
+function filterArea(val){
+  const u=new URL(location.href);
+  if(val) u.searchParams.set('area', val); else u.searchParams.delete('area');
+  location.href=u.toString();
+}
+function esc(s){if(s==null)return '';return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+function getCsrfToken(){
+  const m=document.cookie.match(/(?:^|;\s*)csrf_token=([^;]+)/);
+  return m?decodeURIComponent(m[1]):'';
+}
+function showAlert(msg,type){
+  const el=document.getElementById('pageAlert');
+  el.className='alert alert-'+type+' alert-dismissible fade show';
+  el.innerHTML=esc(msg)+'<button type="button" class="btn-close" data-bs-dismiss="alert"></button>';
+  window.scrollTo({top:0,behavior:'smooth'});
+}
+async function api(url,opts={}){
+  const headers=Object.assign({},opts.headers||{});
+  if(opts.method && opts.method!=='GET') headers['X-CSRF-Token']=getCsrfToken();
+  const r=await fetch(url,Object.assign({},opts,{headers})); let data=null; try{data=await r.json();}catch(e){}
+  if(!r.ok) throw new Error((data&&data.detail)||('HTTP '+r.status)); return data;
+}
+async function testOne(id,name){
+  try{
+    const res=await api('/api/v1/devices/'+id+'/test',{method:'POST'});
+    const label=res.auth_error?'Lỗi 401 (Circuit Breaker)':(res.online?'Online':'Offline');
+    showAlert(name+': '+label+(res.message?' — '+res.message:''), res.online?'success':(res.auth_error?'warning':'danger'));
+    setTimeout(()=>location.reload(),1200);
+  }catch(e){showAlert('Lỗi: '+e.message,'danger');}
+}
+async function testAll(){
+  const btn=document.getElementById('btnTestAll');
+  btn.disabled=true; btn.innerHTML='<span class="spinner-border spinner-border-sm"></span> Đang kiểm tra...';
+  try{
+    const data=await api('/api/v1/devices/test-all',{method:'POST'});
+    const rows=data.results||[];
+    const online=rows.filter(x=>x.online).length;
+    const skipped=rows.filter(x=>x.skipped).length;
+    const extra=skipped?(' (bỏ qua '+skipped+' máy đang auth_error để tránh khóa 30p)'):'';
+    showAlert('Đã kiểm tra '+rows.length+' thiết bị: '+online+' online, '+(rows.length-online)+' chưa online'+extra, online===rows.length?'success':'warning');
+    setTimeout(()=>location.reload(),1500);
+  }catch(e){showAlert('Lỗi: '+e.message,'danger');}
+  btn.disabled=false; btn.innerHTML='<i class="bi bi-arrow-repeat"></i> Kiểm tra tất cả';
+}
+</script>
+{% endblock %}

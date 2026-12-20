@@ -1,35 +1,570 @@
+import asyncio
+import logging
+import time
 from datetime import datetime, timezone
 
-import httpx
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.adapters.hikvision_adapter import HikvisionAdapter
 from app.core.config import settings
+from app.core.security import encrypt_secret
+from app.models.device import Device
 from app.models.device_sync_log import DeviceSyncLog
+from app.services.factory_catalog import (
+    AREA_NAMES,
+    AUTH_ERROR_MESSAGE,
+    DEFAULT_DEVICES,
+    DISMANTLED_HOSTS,
+    dump_door_labels,
+    format_door_label,
+    parse_door_labels,
+)
+
+logger = logging.getLogger("hik-access")
 
 
-def _device_base_url() -> str | None:
-    if not settings.device_host:
+def _effective_status(device: Device) -> str:
+    st = (getattr(device, "status", None) or "").strip().lower()
+    if st == "auth_error":
+        return "auth_error"
+    if device.is_online or st == "online":
+        return "online"
+    return "offline"
+
+
+def mark_device_auth_error(device: Device, message: str | None = None) -> None:
+    """Trip the 401 circuit breaker on a Device ORM instance."""
+    device.status = "auth_error"
+    device.is_online = False
+    device.last_error = (message or AUTH_ERROR_MESSAGE)[:500]
+
+
+def _is_spare_door_label(entry: dict | None) -> bool:
+    """Return True when a door label represents an unwired/spare channel."""
+    if not entry:
+        return True
+    code = (entry.get("code") or "").strip()
+    if code:
+        return False
+    name = (entry.get("name") or "").strip().lower()
+    area = (entry.get("area") or "").strip().lower()
+    return (not name) or name.startswith("dự phòng") or name.startswith("du phong") or area in ("dự phòng", "du phong")
+
+
+async def seed_default_devices(db: AsyncSession) -> int:
+    """Idempotently upsert configured site devices from the local catalog by host+port.
+
+    - Inserts missing catalog devices with encrypted passwords, area_name and door_labels.
+    - Enriches existing rows with area_name and door_labels if missing,
+      without overwriting admin-edited credentials or live-probed door labels.
+    - Deactivates dismantled hosts listed in the local catalog if present.
+    """
+    created = 0
+    updated = 0
+    for item in DEFAULT_DEVICES:
+        result = await db.execute(
+            select(Device).where(Device.host == item["host"], Device.port == item["port"])
+        )
+        existing = result.scalar_one_or_none()
+        labels_json = dump_door_labels(item.get("door_labels"))
+        if existing is not None:
+            changed = False
+            if not existing.area_name and item.get("area_name"):
+                existing.area_name = item["area_name"]
+                changed = True
+            if not existing.door_labels and labels_json:
+                existing.door_labels = labels_json
+                changed = True
+            if not existing.model and item.get("model"):
+                existing.model = item["model"]
+                changed = True
+            if not existing.serial and item.get("serial"):
+                existing.serial = item["serial"]
+                changed = True
+            if not existing.device_type and item.get("device_type"):
+                existing.device_type = item["device_type"]
+                changed = True
+            if existing.door_count == 0 and int(item.get("door_count") or 0) > 0:
+                existing.door_count = int(item["door_count"])
+                changed = True
+            # Normalize legacy status field if blank
+            if not getattr(existing, "status", None):
+                if existing.last_error and "401" in existing.last_error:
+                    mark_device_auth_error(existing)
+                else:
+                    existing.status = "online" if existing.is_online else "offline"
+                changed = True
+            if changed:
+                updated += 1
+            continue
+        device = Device(
+            name=item["name"],
+            host=item["host"],
+            port=item["port"],
+            username=item["username"],
+            password=encrypt_secret(item.get("password") or ""),
+            use_https=bool(item.get("use_https", False)),
+            serial=item.get("serial"),
+            model=item.get("model"),
+            device_type=item.get("device_type"),
+            area_name=item.get("area_name"),
+            door_labels=labels_json,
+            door_count=int(item.get("door_count") or 0),
+            is_active=True,
+            is_online=False,
+            status="offline",
+        )
+        db.add(device)
+        created += 1
+
+    # Deactivate dismantled devices (never delete historical events)
+    if DISMANTLED_HOSTS:
+        stale_rows = list((await db.execute(
+            select(Device).where(Device.host.in_(list(DISMANTLED_HOSTS)), Device.is_active.is_(True))
+        )).scalars().all())
+        for stale in stale_rows:
+            stale.is_active = False
+            stale.is_online = False
+            stale.status = "offline"
+            stale.last_error = "Thiết bị đã tháo dỡ (vô hiệu hóa)"
+            updated += 1
+
+    if created or updated:
+        await db.flush()
+        logger.info("Device seed: created=%d updated=%d", created, updated)
+    return created
+
+
+def serialize_device(device: Device) -> dict:
+    """Public device representation (never includes password)."""
+    labels = parse_door_labels(getattr(device, "door_labels", None))
+    st = _effective_status(device)
+    door_label_list: list[dict] = []
+    max_ch = device.door_count if device.door_count > 0 else (1 if "1" in labels else 0)
+    for n in range(1, max_ch + 1):
+        entry = labels.get(str(n), {})
+        door_label_list.append({
+            "door_no": n,
+            "code": entry.get("code", ""),
+            "name": entry.get("name", ""),
+            "room_no": entry.get("room_no", ""),
+            "area": entry.get("area", ""),
+            "isapi_door_name": entry.get("isapi_door_name", ""),
+            "display": format_door_label(entry, n),
+        })
+    return {
+        "id": device.id,
+        "name": device.name,
+        "host": device.host,
+        "port": device.port,
+        "username": device.username,
+        "use_https": device.use_https,
+        "serial": device.serial,
+        "model": device.model,
+        "firmware": device.firmware,
+        "device_type": device.device_type,
+        "area_name": getattr(device, "area_name", None) or "",
+        "door_labels": labels,
+        "door_label_list": door_label_list,
+        "door_count": device.door_count,
+        "is_active": device.is_active,
+        "is_online": device.is_online and st != "auth_error",
+        "status": st,
+        "is_auth_error": st == "auth_error",
+        "last_seen": device.last_seen.isoformat() if device.last_seen else None,
+        "last_error": device.last_error,
+        "supports_remote_door": device.supports_remote_door,
+        "supports_face": device.supports_face,
+        "has_password": bool(device.password),
+        "created_at": device.created_at.isoformat() if device.created_at else None,
+        "updated_at": device.updated_at.isoformat() if device.updated_at else None,
+    }
+
+
+def adapter_for_device(device: Device) -> HikvisionAdapter:
+    return HikvisionAdapter(device)
+
+
+async def get_devices(db: AsyncSession, active_only: bool = False,
+                      area_name: str | None = None) -> list[Device]:
+    query = select(Device).order_by(Device.area_name, Device.name)
+    if active_only:
+        query = query.where(Device.is_active.is_(True))
+    if area_name:
+        query = query.where(Device.area_name == area_name)
+    result = await db.execute(query)
+    return list(result.scalars().all())
+
+
+async def get_device(db: AsyncSession, device_id: int) -> Device | None:
+    return await db.get(Device, device_id)
+
+
+async def create_device(db: AsyncSession, data: dict) -> Device:
+    device = Device(
+        name=(data.get("name") or "").strip(),
+        host=(data.get("host") or "").strip(),
+        port=int(data.get("port") or 80),
+        username=(data.get("username") or "admin").strip(),
+        password=encrypt_secret(data.get("password") or ""),
+        use_https=bool(data.get("use_https", False)),
+        serial=(data.get("serial") or "").strip() or None,
+        model=(data.get("model") or "").strip() or None,
+        firmware=(data.get("firmware") or "").strip() or None,
+        device_type=(data.get("device_type") or "").strip() or None,
+        area_name=(data.get("area_name") or "").strip() or None,
+        door_labels=dump_door_labels(data.get("door_labels")) if "door_labels" in data else None,
+        door_count=int(data.get("door_count") or 0),
+        is_active=bool(data.get("is_active", True)),
+        status="offline",
+    )
+    if not device.name or not device.host:
+        raise ValueError("Tên và địa chỉ IP là bắt buộc")
+    existing = await db.execute(
+        select(Device).where(Device.host == device.host, Device.port == device.port)
+    )
+    if existing.scalar_one_or_none() is not None:
+        raise ValueError("Thiết bị với IP và cổng này đã tồn tại")
+    db.add(device)
+    await db.flush()
+    await db.refresh(device)
+    return device
+
+
+async def update_device(db: AsyncSession, device_id: int, data: dict) -> Device | None:
+    device = await db.get(Device, device_id)
+    if device is None:
         return None
-    scheme = "https" if settings.device_use_https else "http"
-    return f"{scheme}://{settings.device_host}:{settings.device_port}"
+    new_host = (data.get("host") or device.host).strip()
+    new_port = int(data.get("port") or device.port)
+    conflict = await db.execute(
+        select(Device).where(Device.host == new_host, Device.port == new_port, Device.id != device_id)
+    )
+    if conflict.scalar_one_or_none() is not None:
+        raise ValueError("Thiết bị với IP và cổng này đã tồn tại")
+    creds_changed = False
+    if new_host != device.host or new_port != device.port:
+        creds_changed = True
+    device.name = (data.get("name") or device.name).strip()
+    device.host = new_host
+    device.port = new_port
+    if data.get("username") is not None:
+        new_user = (data.get("username") or "admin").strip()
+        if new_user != device.username:
+            creds_changed = True
+        device.username = new_user
+    if data.get("password") not in (None, ""):
+        # Empty password on edit means keep existing password
+        device.password = encrypt_secret(str(data["password"]))
+        creds_changed = True
+    if "use_https" in data:
+        device.use_https = bool(data.get("use_https"))
+    for key in ("serial", "model", "firmware", "device_type", "area_name"):
+        if key in data:
+            setattr(device, key, (data.get(key) or "").strip() or None)
+    if "door_labels" in data:
+        device.door_labels = dump_door_labels(data.get("door_labels"))
+    if "door_count" in data:
+        try:
+            device.door_count = max(0, int(data.get("door_count") or 0))
+        except (TypeError, ValueError):
+            pass
+    if "is_active" in data:
+        device.is_active = bool(data.get("is_active"))
+    # Clear 401 circuit breaker once ADMIN updates credentials/host
+    if creds_changed and _effective_status(device) == "auth_error":
+        device.status = "offline"
+        device.last_error = None
+    await db.flush()
+    await db.refresh(device)
+    return device
+
+
+async def delete_device(db: AsyncSession, device_id: int) -> bool:
+    device = await db.get(Device, device_id)
+    if device is None:
+        return False
+    await db.delete(device)
+    await db.flush()
+    return True
+
+
+async def test_device_connection(device: Device, update: bool = True,
+                                 db: AsyncSession | None = None) -> dict:
+    """Probe one device (read-only: deviceInfo + capabilities) and persist status.
+
+    Respects the 401 circuit breaker: on HTTP 401, stops immediately after 1 Digest attempt,
+    marks status='auth_error', and does not issue further capability requests.
+    """
+    adapter = adapter_for_device(device)
+    res: dict = {
+        "device_id": device.id,
+        "name": device.name,
+        "host": device.host,
+        "port": device.port,
+        "online": False,
+        "status": "offline",
+        "auth_error": False,
+        "message": "",
+    }
+    try:
+        health = await adapter.get_health()
+        res["online"] = bool(health.get("online"))
+        res["auth_error"] = bool(health.get("auth_error") or getattr(adapter, "auth_failed", False))
+        res["message"] = health.get("message", "")
+        if res["auth_error"]:
+            res["online"] = False
+            res["status"] = "auth_error"
+            res["message"] = AUTH_ERROR_MESSAGE
+        elif res["online"]:
+            res["status"] = "online"
+            if health.get("model"):
+                device.model = health.get("model")
+            if health.get("serial"):
+                device.serial = health.get("serial")
+            if health.get("firmware"):
+                device.firmware = health.get("firmware")
+            if health.get("device_type"):
+                device.device_type = health.get("device_type")
+            door_caps = await adapter.get_remote_door_capabilities()
+            face_caps = await adapter.get_fdlib_capabilities()
+            res["supports_remote_door"] = bool(door_caps.get("supported"))
+            res["supports_face"] = bool(face_caps.get("supported"))
+            res["door_count"] = int(door_caps.get("door_max") or 0) if door_caps.get("supported") else 0
+            res["door_min"] = door_caps.get("door_min", 1)
+            res["commands"] = door_caps.get("commands", [])
+            res["fd_max_num"] = face_caps.get("fd_max_num")
+            device.door_count = res["door_count"]
+            device.supports_remote_door = res["supports_remote_door"]
+            device.supports_face = res["supports_face"]
+            info = await adapter.get_device_info()
+            res["info"] = info.get("info", {})
+    except Exception as e:
+        res["online"] = False
+        res["status"] = "offline"
+        res["message"] = str(e)
+    now = datetime.now(timezone.utc)
+    if res["auth_error"]:
+        mark_device_auth_error(device, res["message"])
+    elif res["online"]:
+        device.status = "online"
+        device.is_online = True
+        device.last_error = None
+        device.last_seen = now
+    else:
+        device.status = "offline"
+        device.is_online = False
+        device.last_error = (res["message"] or "Offline")[:500]
+    if update and db is not None:
+        db.add(device)
+        await db.flush()
+    return res
+
+
+async def read_isapi_door_names(db: AsyncSession, device: Device) -> dict:
+    """Read-only GET of ISAPI doorName for each door channel on a device and persist to DB door_labels.
+
+    NEVER writes anything to the Hikvision device; respects the 401 circuit breaker.
+    """
+    if _effective_status(device) == "auth_error":
+        return {
+            "ok": False,
+            "auth_error": True,
+            "device_id": device.id,
+            "device_name": device.name,
+            "doors": {},
+            "message": device.last_error or AUTH_ERROR_MESSAGE,
+        }
+    count = device.door_count if device.door_count > 0 else 1
+    adapter = adapter_for_device(device)
+    try:
+        params = await asyncio.wait_for(adapter.get_door_params(count), timeout=20.0)
+    except Exception as e:
+        if getattr(adapter, "auth_failed", False):
+            mark_device_auth_error(device)
+            await db.flush()
+            return {
+                "ok": False,
+                "auth_error": True,
+                "device_id": device.id,
+                "device_name": device.name,
+                "doors": {},
+                "message": device.last_error or AUTH_ERROR_MESSAGE,
+            }
+        return {
+            "ok": False,
+            "auth_error": False,
+            "device_id": device.id,
+            "device_name": device.name,
+            "doors": {},
+            "message": str(e),
+        }
+
+    if getattr(adapter, "auth_failed", False):
+        mark_device_auth_error(device)
+        await db.flush()
+        return {
+            "ok": False,
+            "auth_error": True,
+            "device_id": device.id,
+            "device_name": device.name,
+            "doors": {},
+            "message": device.last_error or AUTH_ERROR_MESSAGE,
+        }
+
+    labels = parse_door_labels(getattr(device, "door_labels", None))
+    fetched: dict[str, str] = {}
+    for ch, info in params.items():
+        raw_name = (info.get("door_name") or "").strip()
+        if not raw_name:
+            continue
+        key = str(ch)
+        entry = dict(labels.get(key) or {"code": "", "name": "", "room_no": "", "area": "", "isapi_door_name": ""})
+        entry["isapi_door_name"] = raw_name
+        labels[key] = entry
+        fetched[key] = raw_name
+
+    if fetched:
+        device.door_labels = dump_door_labels(labels)
+        db.add(device)
+        await db.flush()
+        await db.refresh(device)
+
+    ser = serialize_device(device)
+    return {
+        "ok": True,
+        "auth_error": False,
+        "device_id": device.id,
+        "device_name": device.name,
+        "doors_read": len(fetched),
+        "doors": fetched,
+        "door_labels": ser["door_labels"],
+        "door_label_list": ser["door_label_list"],
+        "message": (
+            f"Đã đọc tên {len(fetched)}/{count} cửa từ ISAPI (chỉ đọc)"
+            if fetched
+            else "Thiết bị không trả về doorName qua ISAPI"
+        ),
+    }
 
 
 async def check_device_health() -> dict:
-    base = _device_base_url()
-    if base is None:
+    """Legacy single-device health check based on .env settings (kept for API compatibility)."""
+    if not settings.device_host:
         return {"online": False, "message": "Device not configured"}
+    adapter = HikvisionAdapter()
     try:
-        async with httpx.AsyncClient(verify=False, timeout=5) as client:
-            auth = httpx.DigestAuth(settings.device_username, settings.device_password)
-            resp = await client.get(f"{base}/ISAPI/System/deviceInfo", auth=auth)
-            if resp.is_success:
-                return {"online": True, "message": "OK", "model": resp.text or ""}
-            return {"online": False, "message": f"HTTP {resp.status_code}"}
+        return await adapter.get_health()
     except Exception as e:
         return {"online": False, "message": str(e)}
 
 
-async def sync_events_log(db: AsyncSession, status: str, synced: int, skipped: int, error: str | None = None) -> DeviceSyncLog:
+async def check_all_devices(db: AsyncSession, update: bool = True,
+                            include_auth_error: bool = False) -> list[dict]:
+    """Probe active devices while respecting the 401 circuit breaker.
+
+    Devices in status='auth_error' are skipped automatically unless include_auth_error=True
+    so background polling never triggers DS-K2604T 30-minute lockouts.
+    """
+    devices = await get_devices(db, active_only=True)
+    if not devices:
+        return []
+
+    to_probe: list[Device] = []
+    skipped_results: list[dict] = []
+    for dev in devices:
+        if not include_auth_error and _effective_status(dev) == "auth_error":
+            skipped_results.append({
+                "id": dev.id,
+                "name": dev.name,
+                "host": dev.host,
+                "port": dev.port,
+                "online": False,
+                "status": "auth_error",
+                "auth_error": True,
+                "skipped": True,
+                "message": dev.last_error or AUTH_ERROR_MESSAGE,
+            })
+        else:
+            to_probe.append(dev)
+
+    async def probe(dev: Device) -> dict:
+        adapter = adapter_for_device(dev)
+        try:
+            health = await asyncio.wait_for(adapter.get_health(), timeout=6)
+            return {
+                "id": dev.id,
+                "online": bool(health.get("online")),
+                "auth_error": bool(health.get("auth_error") or getattr(adapter, "auth_failed", False)),
+                "health": health,
+            }
+        except Exception as e:
+            return {
+                "id": dev.id,
+                "online": False,
+                "auth_error": bool(getattr(adapter, "auth_failed", False)),
+                "health": {"online": False, "message": str(e)},
+            }
+
+    probes = await asyncio.gather(*(probe(d) for d in to_probe), return_exceptions=True)
+    now = datetime.now(timezone.utc)
+    by_id = {d.id: d for d in to_probe}
+    results: list[dict] = list(skipped_results)
+    for item in probes:
+        if isinstance(item, Exception):
+            continue
+        dev = by_id.get(item["id"])
+        if dev is None:
+            continue
+        health = item["health"]
+        auth_err = bool(item.get("auth_error"))
+        online = bool(item.get("online")) and not auth_err
+        if auth_err:
+            mark_device_auth_error(dev)
+            status_val = "auth_error"
+            msg = dev.last_error or AUTH_ERROR_MESSAGE
+            logger.warning("401 Circuit Breaker tripped for %s (%s): pausing poller/alertStream", dev.name, dev.host)
+        elif online:
+            dev.status = "online"
+            dev.is_online = True
+            dev.last_error = None
+            dev.last_seen = now
+            if health.get("model"):
+                dev.model = health["model"]
+            if health.get("serial"):
+                dev.serial = health["serial"]
+            if health.get("firmware"):
+                dev.firmware = health["firmware"]
+            if health.get("device_type"):
+                dev.device_type = health["device_type"]
+            status_val = "online"
+            msg = health.get("message", "OK")
+        else:
+            dev.status = "offline"
+            dev.is_online = False
+            dev.last_error = (health.get("message") or "Offline")[:500]
+            status_val = "offline"
+            msg = dev.last_error
+        results.append({
+            "id": dev.id,
+            "name": dev.name,
+            "host": dev.host,
+            "port": dev.port,
+            "online": online,
+            "status": status_val,
+            "auth_error": auth_err,
+            "skipped": False,
+            "message": msg,
+        })
+    if update:
+        await db.flush()
+    results.sort(key=lambda r: r["name"])
+    return results
+
+
+async def sync_events_log(db: AsyncSession, status: str, synced: int, skipped: int,
+                          error: str | None = None) -> DeviceSyncLog:
     log_entry = DeviceSyncLog(
         status=status,
         events_synced=synced,
@@ -41,3 +576,289 @@ async def sync_events_log(db: AsyncSession, status: str, synced: int, skipped: i
     await db.flush()
     await db.refresh(log_entry)
     return log_entry
+
+
+async def get_device_door_statuses(
+    device: Device,
+    db: AsyncSession | None = None,
+    timeout: float = 3.5,
+) -> dict:
+    """Read live physical/logical door status for one device via AcsWorkStatus (GET only).
+
+    Strictly respects the 401 circuit breaker and skips offline devices without calling ISAPI.
+    Attendance-only terminals (door_count == 0) return a clean non-error status.
+    """
+    st = _effective_status(device)
+    checked_at = datetime.now(timezone.utc).isoformat()
+    base: dict = {
+        "device_id": device.id,
+        "device_name": device.name,
+        "host": device.host,
+        "port": device.port,
+        "model": device.model or "",
+        "area_name": getattr(device, "area_name", None) or "",
+        "door_count": int(device.door_count or 0),
+        "status": st,
+        "is_online": bool(device.is_online and st != "auth_error"),
+        "is_auth_error": st == "auth_error",
+        "is_attendance_only": int(device.door_count or 0) <= 0,
+        "checked_at": checked_at,
+        "tripped_auth_error": False,
+    }
+
+    # 1) 401 Circuit Breaker: never call ISAPI on auth_error devices
+    if st == "auth_error":
+        return {
+            **base,
+            "ok": False,
+            "supported": False,
+            "skipped": True,
+            "auth_error": True,
+            "doors": [],
+            "message": device.last_error or AUTH_ERROR_MESSAGE,
+        }
+
+    # 2) Offline / inactive devices: skip ISAPI
+    if not device.is_active or not device.is_online:
+        return {
+            **base,
+            "ok": False,
+            "supported": False,
+            "skipped": True,
+            "auth_error": False,
+            "doors": [],
+            "message": "Thiết bị đang Offline",
+        }
+
+    # 3) Attendance-only terminal (e.g. DS-K1A802AMF-B with door_count=0)
+    if int(device.door_count or 0) <= 0:
+        return {
+            **base,
+            "ok": True,
+            "supported": False,
+            "skipped": False,
+            "auth_error": False,
+            "doors": [],
+            "message": "Máy chấm công (không có relay cửa)",
+        }
+
+    adapter = adapter_for_device(device)
+    try:
+        res = await asyncio.wait_for(
+            adapter.get_door_statuses(door_count=device.door_count, timeout=timeout),
+            timeout=timeout + 1.0,
+        )
+    except Exception as e:
+        auth_err = bool(getattr(adapter, "auth_failed", False))
+        if auth_err:
+            mark_device_auth_error(device)
+            if db is not None:
+                db.add(device)
+                await db.flush()
+            return {
+                **base,
+                "status": "auth_error",
+                "is_online": False,
+                "is_auth_error": True,
+                "tripped_auth_error": True,
+                "ok": False,
+                "supported": False,
+                "skipped": False,
+                "auth_error": True,
+                "doors": [],
+                "message": device.last_error or AUTH_ERROR_MESSAGE,
+            }
+        return {
+            **base,
+            "ok": False,
+            "supported": False,
+            "skipped": False,
+            "auth_error": False,
+            "doors": [],
+            "message": str(e) or type(e).__name__,
+        }
+
+    if res.get("auth_error") or getattr(adapter, "auth_failed", False):
+        mark_device_auth_error(device)
+        if db is not None:
+            db.add(device)
+            await db.flush()
+        return {
+            **base,
+            "status": "auth_error",
+            "is_online": False,
+            "is_auth_error": True,
+            "tripped_auth_error": True,
+            "ok": False,
+            "supported": False,
+            "skipped": False,
+            "auth_error": True,
+            "doors": [],
+            "message": device.last_error or AUTH_ERROR_MESSAGE,
+        }
+
+    labels = parse_door_labels(getattr(device, "door_labels", None))
+    enriched_doors: list[dict] = []
+    for d in res.get("doors", []):
+        door_no = int(d["door_no"])
+        entry = labels.get(str(door_no), {})
+        label_spare = _is_spare_door_label(entry)
+        enriched_doors.append({
+            **d,
+            "code": entry.get("code", ""),
+            "name": entry.get("name", ""),
+            "room_no": entry.get("room_no", ""),
+            "area": entry.get("area", ""),
+            "isapi_door_name": entry.get("isapi_door_name", ""),
+            "display": format_door_label(entry, door_no),
+            "label_is_spare": label_spare,
+            "is_spare": (d.get("reader_online") is False) and label_spare,
+        })
+
+    return {
+        **base,
+        "ok": bool(res.get("ok")),
+        "supported": bool(res.get("supported")),
+        "skipped": False,
+        "auth_error": False,
+        "doors": enriched_doors,
+        "message": res.get("message", "OK"),
+        "meta": res.get("meta", {}),
+    }
+
+
+async def get_all_doors_status(
+    db: AsyncSession,
+    area_name: str | None = None,
+    timeout: float = 3.5,
+    max_concurrency: int = 16,
+) -> dict:
+    """Concurrently read live door status across all active devices (GET only)."""
+    t0 = time.perf_counter()
+    devices = await get_devices(db, active_only=True, area_name=area_name)
+    sem = asyncio.Semaphore(max(1, int(max_concurrency)))
+
+    async def _fetch_one(dev: Device) -> dict:
+        async with sem:
+            # Never touch shared AsyncSession concurrently inside gather
+            return await get_device_door_statuses(dev, db=None, timeout=timeout)
+
+    raw_results = await asyncio.gather(*(_fetch_one(d) for d in devices), return_exceptions=True)
+
+    device_results: list[dict] = []
+    tripped_any = False
+    for dev, item in zip(devices, raw_results):
+        if isinstance(item, Exception):
+            device_results.append({
+                "device_id": dev.id,
+                "device_name": dev.name,
+                "host": dev.host,
+                "port": dev.port,
+                "model": dev.model or "",
+                "area_name": getattr(dev, "area_name", None) or "",
+                "door_count": int(dev.door_count or 0),
+                "status": _effective_status(dev),
+                "is_online": bool(dev.is_online and _effective_status(dev) != "auth_error"),
+                "is_auth_error": _effective_status(dev) == "auth_error",
+                "is_attendance_only": int(dev.door_count or 0) <= 0,
+                "ok": False,
+                "supported": False,
+                "skipped": False,
+                "auth_error": False,
+                "doors": [],
+                "message": str(item),
+                "checked_at": datetime.now(timezone.utc).isoformat(),
+            })
+            continue
+        if item.get("tripped_auth_error"):
+            tripped_any = True
+            db.add(dev)
+        item.pop("tripped_auth_error", None)
+        device_results.append(item)
+
+    if tripped_any:
+        await db.flush()
+
+    summary = {
+        "total_devices": len(device_results),
+        "online_devices": sum(1 for r in device_results if r["is_online"]),
+        "door_controllers": sum(1 for r in device_results if not r["is_attendance_only"]),
+        "attendance_devices": sum(1 for r in device_results if r["is_attendance_only"]),
+        "auth_error_devices": sum(1 for r in device_results if r["is_auth_error"]),
+        "offline_devices": sum(1 for r in device_results if not r["is_online"] and not r["is_auth_error"]),
+        "queried_ok": sum(1 for r in device_results if r["ok"] and r["supported"]),
+        "total_channels": 0,
+        "active_doors": 0,
+        "spare_channels": 0,
+        "locked": 0,
+        "lock_locked": 0,
+        "unlocked": 0,
+        "magnetic_open": 0,
+        "open_any": 0,
+        "remain_open": 0,
+        "remain_closed": 0,
+        "special_mode": 0,
+        "alarm": 0,
+    }
+
+    for dev_res in device_results:
+        for d in dev_res.get("doors", []):
+            summary["total_channels"] += 1
+            reader_on = d.get("reader_online")
+            is_active_door = (reader_on is True) or (reader_on is None and not d.get("label_is_spare"))
+            if is_active_door:
+                summary["active_doors"] += 1
+            else:
+                summary["spare_channels"] += 1
+
+            lock_st = d.get("lock_state")
+            mag_st = d.get("magnetic_state")
+            mode_st = d.get("mode_state")
+            if d.get("is_alarm"):
+                summary["alarm"] += 1
+            if mode_st == "remain_open":
+                summary["remain_open"] += 1
+                summary["special_mode"] += 1
+            elif mode_st == "remain_closed":
+                summary["remain_closed"] += 1
+                summary["special_mode"] += 1
+
+            is_open_now = (lock_st == "unlocked") or (mag_st == "open")
+            if lock_st == "unlocked":
+                summary["unlocked"] += 1
+            if mag_st == "open":
+                summary["magnetic_open"] += 1
+            if is_open_now:
+                summary["open_any"] += 1
+            elif is_active_door and lock_st == "locked":
+                summary["locked"] += 1
+
+            if is_active_door and lock_st == "locked":
+                summary["lock_locked"] += 1
+
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    return {
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "elapsed_ms": elapsed_ms,
+        "tripped_auth_error": tripped_any,
+        "summary": summary,
+        "devices": device_results,
+    }
+
+
+async def get_device_count(db: AsyncSession) -> dict:
+    total = (await db.execute(select(func.count(Device.id)))).scalar() or 0
+    online = (await db.execute(
+        select(func.count(Device.id)).where(Device.is_online.is_(True), Device.status != "auth_error")
+    )).scalar() or 0
+    auth_error = (await db.execute(
+        select(func.count(Device.id)).where(Device.status == "auth_error")
+    )).scalar() or 0
+    active = (await db.execute(select(func.count(Device.id)).where(Device.is_active.is_(True)))).scalar() or 0
+    return {
+        "total": total,
+        "online": online,
+        "offline": max(0, total - online - auth_error),
+        "auth_error": auth_error,
+        "active": active,
+    }

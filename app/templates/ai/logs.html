@@ -23,8 +23,8 @@ async function loadLogs() {
     tbody.innerHTML += `<tr>
       <td>${row.id}</td>
       <td><code>${escapeHtml(row.conversation_id)}</code></td>
-      <td>${row.provider}</td>
-      <td>${row.model}</td>
+      <td>${escapeHtml(String(row.provider || ''))}</td>
+      <td>${escapeHtml(String(row.model || ''))}</td>
       <td title="${escapeHtml(row.user_query)}">${escapeHtml(row.user_query.substring(0, 40))}</td>
       <td>${row.tokens_in}+${row.tokens_out}</td>
       <td>${row.duration_ms}ms</td>
@@ -40,7 +40,7 @@ function renderPagination() {
     ul.innerHTML += `<li class="page-item${i===page?' active':''}"><a class="page-link" href="#" onclick="page=${i};loadLogs();return false">${i}</a></li>`;
   }
 }
-function escapeHtml(s) { return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+function escapeHtml(s) { return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
 loadLogs();
 </script>
 {% endblock %}

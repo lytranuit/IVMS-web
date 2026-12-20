@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.csrf import require_csrf
 from app.core.database import get_db
 from app.core.deps import get_current_user, require_role
 from app.models.user import User
@@ -31,7 +32,7 @@ async def get_employee(
     return emp
 
 
-@router.post("", response_model=EmployeeResponse, status_code=status.HTTP_201_CREATED)
+@router.post("", response_model=EmployeeResponse, status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_csrf)])
 async def create_employee(
     body: EmployeeCreate,
     request: Request,
@@ -46,7 +47,7 @@ async def create_employee(
     return emp
 
 
-@router.put("/{employee_id}", response_model=EmployeeResponse)
+@router.put("/{employee_id}", response_model=EmployeeResponse, dependencies=[Depends(require_csrf)])
 async def update_employee(
     employee_id: int,
     body: EmployeeUpdate,
@@ -61,7 +62,7 @@ async def update_employee(
     return emp
 
 
-@router.delete("/{employee_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/{employee_id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require_csrf)])
 async def deactivate_employee(
     employee_id: int,
     request: Request,

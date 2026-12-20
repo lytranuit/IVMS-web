@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 logger = logging.getLogger("hik-access")
 
 from app.core.config import settings
+from app.core.csrf import require_csrf
 from app.core.database import get_db
 from app.core.deps import require_role
 from app.models.user import User
@@ -27,7 +28,7 @@ async def device_health(
     return await check_device_health()
 
 
-@router.post("/sync", response_model=SyncResult)
+@router.post("/sync", response_model=SyncResult, dependencies=[Depends(require_csrf)])
 async def sync_device(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_role("ADMIN")),
@@ -35,7 +36,7 @@ async def sync_device(
     return await run_reconciliation(db)
 
 
-@router.post("/sync-users")
+@router.post("/sync-users", dependencies=[Depends(require_csrf)])
 async def sync_device_users(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_role("ADMIN")),
@@ -44,7 +45,7 @@ async def sync_device_users(
     return {"status": "ok", **result}
 
 
-@router.post("/unlock")
+@router.post("/unlock", dependencies=[Depends(require_csrf)])
 async def device_unlock(current_user: User = Depends(require_role("ADMIN", "HR"))):
     base = f"{'https' if settings.device_use_https else 'http'}://{settings.device_host}:{settings.device_port}"
     auth = httpx.DigestAuth(settings.device_username, settings.device_password)
@@ -82,7 +83,9 @@ async def device_snapshot(current_user: User = Depends(require_role("ADMIN", "HR
 
 
 @router.get("/network-interfaces")
-async def get_network_interfaces():
+async def get_network_interfaces(
+    current_user: User = Depends(require_role("ADMIN", "HR")),
+):
     import socket
     interfaces = []
     try:

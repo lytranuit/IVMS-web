@@ -1,0 +1,605 @@
+import asyncio
+import json
+import logging
+import re
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from typing import Any
+
+import httpx
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.database import async_session_factory
+from app.core.security import decrypt_secret
+from app.models.device import Device
+
+logger = logging.getLogger("hik-access")
+
+HEARTBEAT_EVENT_TYPES = {"heartbeat", "videoloss", "keepalive"}
+MAX_STREAM_BUFFER_BYTES = 4 * 1024 * 1024
+
+
+def _strip_ns(tag: str) -> str:
+    return tag.split("}", 1)[-1] if "}" in tag else tag
+
+
+def _to_int(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _normalize_alert_dict(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Normalize a parsed Hikvision alert JSON/XML dict into AcsEvent-compatible dict.
+
+    Returns None for heartbeats or non-access-control empty notifications.
+    """
+    if not isinstance(payload, dict):
+        return None
+
+    event_type = str(payload.get("eventType") or "").strip()
+    if event_type.lower() in HEARTBEAT_EVENT_TYPES:
+        return None
+    if "heartbeat" in payload and not payload.get("AccessControllerEvent"):
+        return None
+
+    ace = payload.get("AccessControllerEvent")
+    if isinstance(ace, dict):
+        src = ace
+    else:
+        src = payload
+
+    # Skip pure non-access-control payloads that have no AC fields
+    has_ac_fields = any(
+        src.get(k) not in (None, "")
+        for k in (
+            "majorEventType", "major", "subEventType", "minor",
+            "employeeNoString", "employeeNo", "cardNo", "serialNo",
+            "currentVerifyMode", "verifyMode", "doorNo",
+        )
+    )
+    if not has_ac_fields and event_type.lower() != "accesscontrollerevent":
+        return None
+
+    major = _to_int(src.get("majorEventType") if src.get("majorEventType") is not None else src.get("major"))
+    minor = _to_int(src.get("subEventType") if src.get("subEventType") is not None else src.get("minor"))
+    if major is None and (isinstance(ace, dict) or event_type.lower() == "accesscontrollerevent"):
+        major = 5
+
+    serial_no = src.get("serialNo")
+    if serial_no is None:
+        serial_no = payload.get("serialNo")
+
+    time_val = (
+        src.get("time")
+        or src.get("eventTime")
+        or payload.get("dateTime")
+        or payload.get("time")
+        or datetime.now(timezone.utc).isoformat()
+    )
+
+    emp_no = src.get("employeeNoString") or src.get("employeeNo") or payload.get("employeeNoString") or ""
+    emp_no = str(emp_no).strip()
+    card_no = src.get("cardNo") or payload.get("cardNo") or ""
+    card_no = str(card_no).strip()
+    name = src.get("name") or src.get("personName") or payload.get("name") or ""
+    name = str(name).strip()
+
+    door_no = _to_int(
+        src.get("doorNo")
+        if src.get("doorNo") is not None
+        else (src.get("cardReaderNo") if src.get("cardReaderNo") is not None else payload.get("channelID"))
+    )
+    verify_mode = (
+        src.get("currentVerifyMode")
+        or src.get("verifyMode")
+        or src.get("mask")
+        or payload.get("currentVerifyMode")
+    )
+    attendance_status = src.get("attendanceStatus") or payload.get("attendanceStatus")
+
+    normalized: dict[str, Any] = {
+        "serialNo": _to_int(serial_no) if _to_int(serial_no) is not None else serial_no,
+        "time": str(time_val),
+        "major": major,
+        "minor": minor,
+        "employeeNoString": emp_no or None,
+        "name": name or None,
+        "cardNo": card_no or None,
+        "doorNo": door_no,
+        "currentVerifyMode": str(verify_mode).strip() if verify_mode else None,
+        "attendanceStatus": str(attendance_status).strip() if attendance_status else None,
+        "ipAddress": str(payload.get("ipAddress") or src.get("ipAddress") or "").strip() or None,
+        "macAddress": str(payload.get("macAddress") or src.get("macAddress") or "").strip() or None,
+        "serialNumber": str(
+            payload.get("serialNumber")
+            or payload.get("deviceID")
+            or src.get("serialNumber")
+            or ""
+        ).strip() or None,
+        "eventType": event_type or "AccessControllerEvent",
+    }
+    return normalized
+
+
+def _parse_xml_alert(text: str) -> dict[str, Any] | None:
+    try:
+        root = ET.fromstring(text.strip())
+    except Exception:
+        return None
+    data: dict[str, Any] = {}
+    for child in root:
+        tag = _strip_ns(child.tag)
+        if len(child):
+            nested: dict[str, Any] = {}
+            for sub in child:
+                nested[_strip_ns(sub.tag)] = (sub.text or "").strip()
+            data[tag] = nested
+        else:
+            data[tag] = (child.text or "").strip()
+    return _normalize_alert_dict(data)
+
+
+def _parse_single_part(raw_part: bytes, part_content_type: str = "") -> dict[str, Any] | None:
+    ct = (part_content_type or "").lower()
+    if ct.startswith("image/") or ct.startswith("application/octet-stream"):
+        return None
+    text = raw_part.decode("utf-8", errors="replace").strip()
+    if not text:
+        return None
+    if text.startswith("{"):
+        try:
+            obj = json.loads(text)
+        except Exception:
+            return None
+        return _normalize_alert_dict(obj)
+    if text.startswith("<"):
+        return _parse_xml_alert(text)
+    # Fallback: try to locate embedded JSON or XML alert in text
+    xml_idx = text.find("<EventNotificationAlert")
+    if xml_idx >= 0:
+        end_idx = text.find("</EventNotificationAlert>", xml_idx)
+        if end_idx >= 0:
+            return _parse_xml_alert(text[xml_idx:end_idx + len("</EventNotificationAlert>")])
+    json_idx = text.find("{")
+    if json_idx >= 0:
+        try:
+            obj = json.loads(text[json_idx:])
+            return _normalize_alert_dict(obj)
+        except Exception:
+            return None
+    return None
+
+
+def _extract_boundary(content_type: str) -> bytes | None:
+    if not content_type:
+        return None
+    m = re.search(r'boundary\s*=\s*"?([^";\r\n]+)"?', content_type, re.IGNORECASE)
+    if not m:
+        return None
+    b = m.group(1).strip()
+    if not b:
+        return None
+    if not b.startswith("--"):
+        b = "--" + b
+    return b.encode("ascii", errors="ignore")
+
+
+def _split_mime_part(chunk: bytes) -> tuple[str, bytes]:
+    """Split a MIME part into (content_type, body)."""
+    sep = b"\r\n\r\n"
+    idx = chunk.find(sep)
+    if idx < 0:
+        sep = b"\n\n"
+        idx = chunk.find(sep)
+    if idx < 0:
+        return "", chunk.strip()
+    header_bytes = chunk[:idx]
+    body = chunk[idx + len(sep):]
+    ct = ""
+    for line in header_bytes.decode("latin1", errors="replace").splitlines():
+        if line.lower().startswith("content-type:"):
+            ct = line.split(":", 1)[1].strip()
+            break
+    return ct, body.strip()
+
+
+def parse_hikvision_alert_payload(raw_bytes: bytes, content_type: str = "") -> list[dict[str, Any]]:
+    """Parse Hikvision alertStream / httpHosts payload (multipart, JSON, or XML).
+
+    Returns a list of normalized AcsEvent-compatible event dicts (heartbeats excluded).
+    """
+    if not raw_bytes or not raw_bytes.strip():
+        return []
+
+    events: list[dict[str, Any]] = []
+    boundary = _extract_boundary(content_type)
+    if boundary is None and b"--" in raw_bytes[:128]:
+        first_line = raw_bytes.lstrip(b"\r\n").split(b"\n", 1)[0].strip()
+        if first_line.startswith(b"--") and len(first_line) <= 80:
+            boundary = first_line
+
+    if boundary and boundary in raw_bytes:
+        parts = raw_bytes.split(boundary)
+        for part in parts:
+            stripped = part.strip()
+            if not stripped or stripped == b"--":
+                continue
+            if stripped.endswith(b"--"):
+                stripped = stripped[:-2].strip()
+            part_ct, part_body = _split_mime_part(stripped)
+            ev = _parse_single_part(part_body, part_ct)
+            if ev is not None:
+                events.append(ev)
+        return events
+
+    ev = _parse_single_part(raw_bytes, content_type)
+    if ev is not None:
+        events.append(ev)
+    return events
+
+
+def extract_stream_frames(buffer: bytes, boundary: bytes | None = None) -> tuple[list[tuple[bytes, str]], bytes]:
+    """Extract complete frames from an incremental alertStream byte buffer.
+
+    Returns (frames, remaining_buffer) where each frame is (body_bytes, content_type).
+    """
+    frames: list[tuple[bytes, str]] = []
+    if not buffer:
+        return frames, b""
+
+    effective_boundary = boundary
+    if effective_boundary is None:
+        m = re.search(rb"(?:^|\r?\n)(--[A-Za-z0-9_.'()+,-/:=?]{2,70})\r?\n", buffer)
+        if m:
+            effective_boundary = m.group(1)
+
+    if effective_boundary and effective_boundary in buffer:
+        parts = buffer.split(effective_boundary)
+        # First segment before initial boundary is preamble; last segment may be incomplete
+        for segment in parts[1:-1]:
+            stripped = segment.strip()
+            if not stripped or stripped == b"--":
+                continue
+            ct, body = _split_mime_part(stripped)
+            if body:
+                frames.append((body, ct))
+        remainder = effective_boundary + parts[-1]
+        if len(remainder) > MAX_STREAM_BUFFER_BYTES:
+            remainder = b""
+        return frames, remainder
+
+    # Fallback: XML EventNotificationAlert frames without multipart boundary
+    end_tag = b"</EventNotificationAlert>"
+    while end_tag in buffer:
+        end_idx = buffer.find(end_tag) + len(end_tag)
+        start_idx = buffer.find(b"<EventNotificationAlert")
+        if start_idx >= 0 and start_idx < end_idx:
+            frames.append((buffer[start_idx:end_idx], "application/xml"))
+        buffer = buffer[end_idx:]
+
+    if len(buffer) > MAX_STREAM_BUFFER_BYTES:
+        buffer = b""
+    return frames, buffer
+
+
+async def resolve_device_for_push(
+    db: AsyncSession,
+    item: dict[str, Any],
+    client_ip: str | None = None,
+) -> Device | None:
+    """Match an incoming Hikvision HTTP push event to a configured Device."""
+    serial = (item.get("serialNumber") or "").strip()
+    if serial:
+        dev = (await db.execute(
+            select(Device).where(Device.serial == serial)
+        )).scalar_one_or_none()
+        if dev is not None:
+            return dev
+
+    payload_ip = (item.get("ipAddress") or "").strip()
+    for candidate_ip in (payload_ip, (client_ip or "").strip()):
+        if not candidate_ip:
+            continue
+        dev = (await db.execute(
+            select(Device).where(Device.host == candidate_ip)
+        )).scalars().first()
+        if dev is not None:
+            return dev
+
+    mac = (item.get("macAddress") or "").strip().lower().replace("-", ":")
+    if mac:
+        devices = list((await db.execute(select(Device))).scalars().all())
+        for dev in devices:
+            if dev.serial and mac.replace(":", "") in dev.serial.lower():
+                return dev
+    return None
+
+
+def _parse_alert_error_body(raw_body: bytes) -> tuple[str, str]:
+    """Extract (subStatusCode, statusString) from Hikvision ISAPI XML or JSON error body."""
+    if not raw_body:
+        return "", ""
+    text = raw_body.decode("utf-8", errors="replace").strip()
+    if not text:
+        return "", ""
+    if text.startswith("{"):
+        try:
+            obj = json.loads(text)
+            if isinstance(obj, dict):
+                return (
+                    str(obj.get("subStatusCode") or "").strip(),
+                    str(obj.get("statusString") or "").strip(),
+                )
+        except Exception:
+            pass
+    if "<" in text:
+        try:
+            root = ET.fromstring(text)
+            sub_code = ""
+            status_str = ""
+            for elem in root.iter():
+                tag = _strip_ns(elem.tag)
+                if tag == "subStatusCode" and elem.text:
+                    sub_code = elem.text.strip()
+                elif tag == "statusString" and elem.text:
+                    status_str = elem.text.strip()
+            return sub_code, status_str
+        except Exception:
+            pass
+    m_sub = re.search(r"<subStatusCode>\s*([^<]+?)\s*</subStatusCode>", text, re.IGNORECASE)
+    m_str = re.search(r"<statusString>\s*([^<]+?)\s*</statusString>", text, re.IGNORECASE)
+    return (m_sub.group(1).strip() if m_sub else ""), (m_str.group(1).strip() if m_str else "")
+
+
+class AlertStreamManager:
+    """Manages read-only GET /ISAPI/Event/notification/alertStream connections to active devices."""
+
+    def __init__(self):
+        self._tasks: dict[int, asyncio.Task] = {}
+        self._status: dict[int, dict[str, Any]] = {}
+        self._running = False
+        self._db_write_lock = asyncio.Lock()
+
+    def get_status(self) -> dict[str, Any]:
+        items = sorted(self._status.values(), key=lambda x: x.get("device_name", ""))
+        connected = sum(1 for x in items if x.get("state") == "connected")
+        unsupported = sum(1 for x in items if x.get("state") == "unsupported")
+        slot_busy = sum(1 for x in items if x.get("state") == "slot_busy")
+        supported = len(items) - unsupported
+        return {
+            "running": self._running,
+            "total_streams": len(items),
+            "supported_streams": supported,
+            "connected_streams": connected,
+            "slot_busy_streams": slot_busy,
+            "unsupported_streams": unsupported,
+            "devices": items,
+        }
+
+    async def _ingest_stream_event(self, device_id: int, item: dict[str, Any]) -> bool:
+        from app.services import event_service, sql_server_service
+
+        async with self._db_write_lock:
+            async with async_session_factory() as db:
+                try:
+                    device = await db.get(Device, device_id)
+                    if device is None:
+                        return False
+                    ev = await event_service.ingest_raw_event_record(db, device, item)
+                    if ev is None:
+                        return False
+                    await db.commit()
+                    sql_server_service.notify_new_events()
+                    return True
+                except Exception as e:
+                    await db.rollback()
+                    logger.warning("AlertStream ingest failed for device #%s: %s", device_id, e)
+                    return False
+
+    async def _trip_auth_error(self, device_id: int) -> None:
+        from app.services.device_service import mark_device_auth_error
+
+        async with self._db_write_lock:
+            async with async_session_factory() as db:
+                try:
+                    device = await db.get(Device, device_id)
+                    if device is not None:
+                        mark_device_auth_error(device)
+                        await db.commit()
+                except Exception as e:
+                    await db.rollback()
+                    logger.warning("AlertStream failed to mark auth_error for device #%s: %s", device_id, e)
+
+    async def _stream_device(self, device_info: dict[str, Any], stop_event: asyncio.Event):
+        from app.services.factory_catalog import AUTH_ERROR_MESSAGE
+
+        device_id = device_info["id"]
+        device_name = device_info["name"]
+        scheme = "https" if device_info["use_https"] else "http"
+        url = f"{scheme}://{device_info['host']}:{device_info['port']}/ISAPI/Event/notification/alertStream"
+        auth = httpx.DigestAuth(device_info["username"], device_info["password"])
+
+        st = self._status.setdefault(device_id, {
+            "device_id": device_id,
+            "device_name": device_name,
+            "host": device_info["host"],
+            "state": "connecting",
+            "events_received": 0,
+            "last_event_at": None,
+            "last_error": None,
+            "sub_status_code": None,
+            "reconnects": 0,
+        })
+        backoff = 3.0
+
+        while not stop_event.is_set():
+            if st.get("state") != "slot_busy":
+                st["state"] = "connecting"
+            try:
+                # Longer read timeout (300s) prevents needless reconnect churn on quiet uIP/0.9 controllers
+                timeout = httpx.Timeout(connect=10.0, read=300.0, write=10.0, pool=10.0)
+                async with httpx.AsyncClient(verify=False, timeout=timeout) as client:
+                    # Strictly READ-ONLY GET request
+                    async with client.stream("GET", url, auth=auth) as resp:
+                        if resp.status_code == 401:
+                            # 401 Circuit Breaker: stop immediately, NEVER retry
+                            st["state"] = "auth_error"
+                            st["sub_status_code"] = "unauthorized"
+                            st["last_error"] = AUTH_ERROR_MESSAGE
+                            logger.warning(
+                                "AlertStream 401 Circuit Breaker tripped for %s (%s): stopping stream",
+                                device_name,
+                                device_info["host"],
+                            )
+                            await self._trip_auth_error(device_id)
+                            return
+                        if resp.status_code != 200:
+                            err_body = await resp.aread()
+                            sub_code, status_str = _parse_alert_error_body(err_body)
+                            st["sub_status_code"] = sub_code or None
+                            if sub_code.lower() == "deployexceedmax":
+                                st["state"] = "slot_busy"
+                                st["last_error"] = (
+                                    "HTTP 400 (deployExceedMax): Thiết bị đã đầy kênh AlertStream đồng thời "
+                                    "(iVMS-4200 hoặc phiên cũ đang giữ) — đang nhận log qua Poller 60s"
+                                )
+                                st["reconnects"] = int(st.get("reconnects") or 0) + 1
+                                backoff = max(backoff, 15.0)
+                                logger.info(
+                                    "AlertStream %s (%s) deployExceedMax (slot busy); will retry in %.0fs",
+                                    device_name,
+                                    device_info["host"],
+                                    backoff,
+                                )
+                            elif resp.status_code == 404 or sub_code.lower() == "notsupport":
+                                st["state"] = "unsupported"
+                                st["last_error"] = (
+                                    f"HTTP {resp.status_code} ({sub_code or 'notSupport'}): "
+                                    "Thiết bị không hỗ trợ alertStream — dùng Poller 60s"
+                                )
+                                logger.info(
+                                    "AlertStream %s (%s) unsupported (%s); relying on Poller 60s",
+                                    device_name,
+                                    device_info["host"],
+                                    sub_code or resp.status_code,
+                                )
+                                return
+                            else:
+                                detail = f"HTTP {resp.status_code}"
+                                if sub_code:
+                                    detail += f" ({sub_code})"
+                                elif status_str:
+                                    detail += f" ({status_str})"
+                                st["state"] = "error"
+                                st["last_error"] = detail
+                                raise RuntimeError(detail)
+                        else:
+                            st["state"] = "connected"
+                            st["last_error"] = None
+                            st["sub_status_code"] = None
+                            backoff = 3.0
+                            boundary = _extract_boundary(resp.headers.get("content-type", ""))
+                            buf = b""
+
+                            async for chunk in resp.aiter_bytes():
+                                if stop_event.is_set():
+                                    break
+                                if not chunk:
+                                    continue
+                                buf += chunk
+                                frames, buf = extract_stream_frames(buf, boundary=boundary)
+                                for body_bytes, part_ct in frames:
+                                    parsed = parse_hikvision_alert_payload(body_bytes, part_ct)
+                                    for item in parsed:
+                                        inserted = await self._ingest_stream_event(device_id, item)
+                                        if inserted:
+                                            st["events_received"] = int(st.get("events_received") or 0) + 1
+                                            st["last_event_at"] = datetime.now(timezone.utc).isoformat()
+            except asyncio.CancelledError:
+                st["state"] = "stopped"
+                raise
+            except Exception as e:
+                st["state"] = "reconnecting"
+                st["last_error"] = str(e)[:200]
+                st["reconnects"] = int(st.get("reconnects") or 0) + 1
+                logger.debug("AlertStream %s disconnected: %s (retry in %.0fs)", device_name, e, backoff)
+
+            if stop_event.is_set():
+                break
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=backoff)
+                break
+            except asyncio.TimeoutError:
+                backoff = min(backoff * 2.0, 60.0)
+
+        st["state"] = "stopped"
+
+    async def _sync_device_tasks(self, stop_event: asyncio.Event):
+        async with async_session_factory() as db:
+            all_active = list((await db.execute(
+                select(Device).where(Device.is_active.is_(True)).order_by(Device.name)
+            )).scalars().all())
+
+        eligible = [d for d in all_active if (d.status or "").lower() != "auth_error"]
+        auth_err_ids = {d.id for d in all_active if (d.status or "").lower() == "auth_error"}
+        eligible_ids = {d.id for d in eligible}
+
+        # Cancel removed/deactivated/auth_error devices
+        for did in list(self._tasks.keys()):
+            if did not in eligible_ids:
+                task = self._tasks.pop(did)
+                if not task.done():
+                    task.cancel()
+                if did in auth_err_ids and did in self._status:
+                    self._status[did]["state"] = "auth_error"
+                else:
+                    self._status.pop(did, None)
+
+        # Start missing or finished tasks (only for non-auth_error active devices)
+        for d in eligible:
+            existing = self._tasks.get(d.id)
+            if existing is None or existing.done():
+                info = {
+                    "id": d.id,
+                    "name": d.name,
+                    "host": d.host,
+                    "port": d.port,
+                    "username": d.username,
+                    "password": decrypt_secret(d.password),
+                    "use_https": d.use_https,
+                }
+                self._tasks[d.id] = asyncio.create_task(self._stream_device(info, stop_event))
+
+    async def run(self, stop_event: asyncio.Event):
+        self._running = True
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=3.0)
+            return
+        except asyncio.TimeoutError:
+            pass
+
+        try:
+            while not stop_event.is_set():
+                try:
+                    await self._sync_device_tasks(stop_event)
+                except Exception as e:
+                    logger.warning("AlertStream sync devices failed: %s", e)
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=60.0)
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            self._running = False
+            for task in list(self._tasks.values()):
+                task.cancel()
+            if self._tasks:
+                await asyncio.gather(*self._tasks.values(), return_exceptions=True)
+            self._tasks.clear()
+
+
+alert_stream_manager = AlertStreamManager()

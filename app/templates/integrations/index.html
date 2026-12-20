@@ -1,0 +1,401 @@
+{% extends "base.html" %}
+{% block title %}LAN & API Tích hợp - Hik Access System{% endblock %}
+{% block page_title %}LAN &amp; API Tích hợp{% endblock %}
+{% block head_extra %}
+<style>
+  .code-block {
+    background: #0f172a;
+    color: #e2e8f0;
+    border-radius: .5rem;
+    padding: .85rem 1rem;
+    font-size: .8rem;
+    overflow-x: auto;
+    position: relative;
+    margin-bottom: 0;
+  }
+  .copy-btn {
+    position: absolute;
+    top: .45rem;
+    right: .45rem;
+  }
+</style>
+{% endblock %}
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+  <div>
+    <h2 class="mb-0"><i class="bi bi-plug"></i> LAN Access &amp; External Integration API</h2>
+    <div class="small text-muted">Truy cập nội bộ qua LAN (<code>0.0.0.0:8000</code>), quản lý <code>X-API-Key</code> và tích hợp phần mềm ngoài (ERP / HRM / .NET / Python)</div>
+  </div>
+  <a href="{{ lan_url }}/docs" target="_blank" class="btn btn-outline-info btn-sm">
+    <i class="bi bi-box-arrow-up-right"></i> Mở Swagger API Docs
+  </a>
+</div>
+
+<div id="pageAlert" class="alert d-none"></div>
+
+<!-- LAN Network Status & Firewall Card -->
+<div class="row g-3 mb-3">
+  <div class="col-lg-7">
+    <div class="card h-100">
+      <div class="card-header fw-semibold"><i class="bi bi-hdd-network text-success me-1"></i> Địa chỉ truy cập trong mạng LAN</div>
+      <div class="card-body">
+        <div class="row g-2 align-items-center mb-2">
+          <div class="col-sm-4 small text-muted">Web UI (LAN):</div>
+          <div class="col-sm-8 d-flex align-items-center gap-2">
+            <code class="fs-6" id="lanBaseUrl">{{ lan_url }}</code>
+            <button type="button" class="btn btn-outline-secondary btn-sm py-0 px-2" onclick="copyText('{{ lan_url }}')"><i class="bi bi-clipboard"></i> Copy</button>
+          </div>
+        </div>
+        <div class="row g-2 align-items-center mb-2">
+          <div class="col-sm-4 small text-muted">Swagger Docs:</div>
+          <div class="col-sm-8 d-flex align-items-center gap-2">
+            <code>{{ lan_url }}/docs</code>
+            <button type="button" class="btn btn-outline-secondary btn-sm py-0 px-2" onclick="copyText('{{ lan_url }}/docs')"><i class="bi bi-clipboard"></i> Copy</button>
+          </div>
+        </div>
+        <div class="row g-2 align-items-center mb-2">
+          <div class="col-sm-4 small text-muted">All-in-One API:</div>
+          <div class="col-sm-8 d-flex align-items-center gap-2">
+            <code class="small">POST {{ lan_url }}/api/v1/integrations/provision-person</code>
+            <button type="button" class="btn btn-outline-secondary btn-sm py-0 px-2" onclick="copyText('{{ lan_url }}/api/v1/integrations/provision-person')"><i class="bi bi-clipboard"></i></button>
+          </div>
+        </div>
+        <div class="row g-2 align-items-center">
+          <div class="col-sm-4 small text-muted">Listening Bind:</div>
+          <div class="col-sm-8 small">
+            <span class="badge bg-success">0.0.0.0:{{ port }}</span>
+            {% if lan_ips|length > 1 %}
+            <span class="text-muted ms-2">IPs phát hiện: {{ lan_ips|join(', ') }}</span>
+            {% endif %}
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="col-lg-5">
+    <div class="card h-100 border-info">
+      <div class="card-header fw-semibold"><i class="bi bi-shield-check text-info me-1"></i> Mở Firewall Windows (1-Click)</div>
+      <div class="card-body small">
+        <p class="mb-2">Nếu máy khác trong LAN không vào được <code>{{ lan_url }}</code> do Windows Defender Firewall đang bật, hãy click đúp chạy file tiện ích sau ngay trên máy chủ (tự xin quyền Administrator UAC):</p>
+        <div class="p-2 rounded bg-body-tertiary font-monospace mb-2">.\enable-lan-firewall.bat</div>
+        <div class="text-muted">File sẽ tạo Inbound Rule <code>Hik Access System LAN (TCP 8000)</code> cho phép kết nối LAN tới cổng <code>8000</code>.</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- API Keys Management -->
+<div class="card mb-3">
+  <div class="card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
+    <span class="fw-semibold"><i class="bi bi-key text-warning me-1"></i> Quản lý X-API-Key (Tích hợp phần mềm ngoài)</span>
+    <button type="button" class="btn btn-primary btn-sm" onclick="openCreateKeyModal()">
+      <i class="bi bi-plus-lg"></i> Tạo API Key mới
+    </button>
+  </div>
+  <div class="card-body p-0">
+    <div class="table-responsive">
+      <table class="table table-hover table-striped align-middle mb-0">
+        <thead>
+          <tr>
+            <th>Tên ứng dụng / Key</th>
+            <th>Prefix</th>
+            <th>Quyền (Role)</th>
+            <th>Trạng thái</th>
+            <th>Lần gọi gần nhất</th>
+            <th>Ngày tạo</th>
+            <th class="text-end">Thao tác</th>
+          </tr>
+        </thead>
+        <tbody id="apiKeysBody">
+          <tr><td colspan="7" class="text-center text-muted py-3">Đang tải...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<!-- Integration Code Snippets (curl / C# / Python) -->
+<div class="card">
+  <div class="card-header fw-semibold"><i class="bi bi-code-slash text-primary me-1"></i> Mẫu code gọi API (Tạo Person → Gán AC Group → Đồng bộ xuống AC)</div>
+  <div class="card-body">
+    <ul class="nav nav-tabs mb-3" role="tablist">
+      <li class="nav-item" role="presentation">
+        <button class="nav-link active" data-bs-toggle="tab" data-bs-target="#tabCurl" type="button">curl (All-in-One &amp; 3 Bước)</button>
+      </li>
+      <li class="nav-item" role="presentation">
+        <button class="nav-link" data-bs-toggle="tab" data-bs-target="#tabCsharp" type="button">C# (.NET HttpClient)</button>
+      </li>
+      <li class="nav-item" role="presentation">
+        <button class="nav-link" data-bs-toggle="tab" data-bs-target="#tabPython" type="button">Python (requests)</button>
+      </li>
+    </ul>
+
+    <div class="tab-content">
+      <!-- CURL TAB -->
+      <div class="tab-pane fade show active" id="tabCurl">
+        <h6 class="small fw-bold text-primary">Cách 1 (Khuyên dùng) — 1 API duy nhất trọn gói: Tạo/Cập nhật Person + Thẻ + Gán AC Group + Đồng bộ xuống AC</h6>
+        <div class="position-relative mb-3">
+          <button type="button" class="btn btn-sm btn-outline-light copy-btn" onclick="copyPre('codeCurl1')"><i class="bi bi-clipboard"></i> Copy</button>
+<pre class="code-block" id="codeCurl1">curl -X POST "{{ lan_url }}/api/v1/integrations/provision-person" \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: &lt;YOUR_API_KEY&gt;" \
+  -d '{
+    "employee_no": "NV00999",
+    "full_name": "Nguyen Van A",
+    "folder_name": "Main Office",
+    "gender": "male",
+    "phone": "0901234567",
+    "email": "user@example.com",
+    "cards": ["2519998888"],
+    "validity_start": "2026-01-01T00:00:00",
+    "validity_end": "2036-01-01T23:59:59",
+    "access_group_names": ["Main Entrance"],
+    "door_codes": ["DOOR.01"],
+    "replace_existing_groups": false,
+    "sync_to_devices": true
+  }'</pre>
+        </div>
+
+        <h6 class="small fw-bold text-info">Cách 2 — Gọi rời từng bước chuẩn REST (Tạo Person → Add vào AC Group → Đồng bộ xuống AC)</h6>
+        <div class="position-relative mb-3">
+          <button type="button" class="btn btn-sm btn-outline-light copy-btn" onclick="copyPre('codeCurl2')"><i class="bi bi-clipboard"></i> Copy</button>
+<pre class="code-block" id="codeCurl2"># Bước 1: Tạo Person (+ thẻ)
+curl -X POST "{{ lan_url }}/api/v1/persons" \
+  -H "Content-Type: application/json" -H "X-API-Key: &lt;YOUR_API_KEY&gt;" \
+  -d '{"employee_no":"NV00999","full_name":"Nguyen Van A","card_numbers":["2519998888"]}'
+
+# Bước 2: Gán vào Access Group (VD group_id = 1)
+curl -X POST "{{ lan_url }}/api/v1/access-groups/1/members" \
+  -H "Content-Type: application/json" -H "X-API-Key: &lt;YOUR_API_KEY&gt;" \
+  -d '{"person_ids":[123]}'
+
+# Bước 3: Đồng bộ riêng nhân sự này xuống các bộ AC liên quan
+curl -X POST "{{ lan_url }}/api/v1/persons/123/sync-devices" \
+  -H "Content-Type: application/json" -H "X-API-Key: &lt;YOUR_API_KEY&gt;" -d '{}'</pre>
+        </div>
+
+        <h6 class="small fw-bold text-danger">Thu hồi quyền nhanh khi nhân viên nghỉ việc</h6>
+        <div class="position-relative">
+          <button type="button" class="btn btn-sm btn-outline-light copy-btn" onclick="copyPre('codeCurl3')"><i class="bi bi-clipboard"></i> Copy</button>
+<pre class="code-block" id="codeCurl3">curl -X POST "{{ lan_url }}/api/v1/integrations/revoke-person" \
+  -H "Content-Type: application/json" -H "X-API-Key: &lt;YOUR_API_KEY&gt;" \
+  -d '{"employee_no":"NV00999","deactivate_person":true,"remove_from_groups":true,"delete_on_devices":true}'</pre>
+        </div>
+      </div>
+
+      <!-- C# TAB -->
+      <div class="tab-pane fade" id="tabCsharp">
+        <div class="position-relative">
+          <button type="button" class="btn btn-sm btn-outline-light copy-btn" onclick="copyPre('codeCsharp')"><i class="bi bi-clipboard"></i> Copy</button>
+<pre class="code-block" id="codeCsharp">using System.Net.Http;
+using System.Net.Http.Json;
+
+var client = new HttpClient { BaseAddress = new Uri("{{ lan_url }}") };
+client.DefaultRequestHeaders.Add("X-API-Key", "&lt;YOUR_API_KEY&gt;");
+
+// Cách 1: Tạo/Cập nhật nhân sự + Gán Access Group + Đồng bộ xuống AC trong 1 request
+var payload = new
+{
+    employee_no = "NV00999",
+    full_name = "Nguyễn Văn A",
+    folder_name = "Main Office",
+    cards = new[] { "2519998888" },
+    access_group_names = new[] { "Main Entrance" },
+    door_codes = new[] { "DOOR.01" },
+    sync_to_devices = true
+};
+
+var resp = await client.PostAsJsonAsync("/api/v1/integrations/provision-person", payload);
+resp.EnsureSuccessStatusCode();
+string jsonResult = await resp.Content.ReadAsStringAsync();
+Console.WriteLine(jsonResult);
+
+// Thu hồi quyền khi nghỉ việc:
+// await client.PostAsJsonAsync("/api/v1/integrations/revoke-person", new { employee_no = "NV00999" });</pre>
+        </div>
+      </div>
+
+      <!-- PYTHON TAB -->
+      <div class="tab-pane fade" id="tabPython">
+        <div class="position-relative">
+          <button type="button" class="btn btn-sm btn-outline-light copy-btn" onclick="copyPre('codePython')"><i class="bi bi-clipboard"></i> Copy</button>
+<pre class="code-block" id="codePython">import requests
+
+BASE_URL = "{{ lan_url }}"
+HEADERS = {"X-API-Key": "&lt;YOUR_API_KEY&gt;"}
+
+# Cách 1: All-in-One Provision + Sync AC
+r = requests.post(
+    f"{BASE_URL}/api/v1/integrations/provision-person",
+    headers=HEADERS,
+    json={
+        "employee_no": "NV00999",
+        "full_name": "Nguyễn Văn A",
+        "folder_name": "Main Office",
+        "cards": ["2519998888"],
+        "access_group_names": ["Main Entrance"],
+        "door_codes": ["DOOR.01"],
+        "sync_to_devices": True,
+    },
+    timeout=30,
+)
+r.raise_for_status()
+print(r.json())
+
+# Thu hồi quyền khi nghỉ việc:
+# requests.post(f"{BASE_URL}/api/v1/integrations/revoke-person", headers=HEADERS, json={"employee_no": "NV00999"})</pre>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: Create API Key -->
+<div class="modal fade" id="createKeyModal" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title"><i class="bi bi-key text-warning me-1"></i> Tạo API Key mới</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+      </div>
+      <div class="modal-body">
+        <div id="createKeyFormPane">
+          <div class="mb-3">
+            <label class="form-label small fw-semibold">Tên ứng dụng / mô tả *</label>
+            <input id="newKeyName" class="form-control form-control-sm" placeholder="VD: ERP HRM Sync / Phần mềm Nhân sự">
+          </div>
+          <div class="mb-2">
+            <label class="form-label small fw-semibold">Quyền (Role)</label>
+            <select id="newKeyRole" class="form-select form-select-sm">
+              <option value="ADMIN" selected>ADMIN (Toàn quyền tạo Person, gán AC Group &amp; đồng bộ AC)</option>
+              <option value="HR">HR (Tạo/sửa Person &amp; đồng bộ thiết bị)</option>
+              <option value="VIEWER">VIEWER (Chỉ đọc)</option>
+            </select>
+          </div>
+        </div>
+        <div id="createdKeyResultPane" class="d-none">
+          <div class="alert alert-warning small">
+            <i class="bi bi-exclamation-triangle-fill"></i> <strong>Hãy sao chép API Key ngay bây giờ!</strong> Vì lý do bảo mật, hệ thống chỉ lưu SHA-256 hash và <strong>không bao giờ hiển thị lại key thô này</strong>.
+          </div>
+          <div class="input-group input-group-sm">
+            <input id="createdKeyRaw" class="form-control font-monospace fw-bold" readonly>
+            <button type="button" class="btn btn-primary" onclick="copyText(document.getElementById('createdKeyRaw').value)">
+              <i class="bi bi-clipboard"></i> Copy Key
+            </button>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal">Đóng</button>
+        <button type="button" class="btn btn-primary btn-sm" id="btnSubmitCreateKey" onclick="submitCreateKey()">Tạo Key</button>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+function esc(s){if(s==null)return '';return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+function getCsrfToken(){
+  const m = document.cookie.match(/(?:^|;\s*)csrf_token=([^;]+)/);
+  return m ? decodeURIComponent(m[1]) : '';
+}
+function showAlert(msg,type){
+  const el=document.getElementById('pageAlert');
+  el.className='alert alert-'+type+' alert-dismissible fade show';
+  el.innerHTML=esc(msg)+'<button type="button" class="btn-close" data-bs-dismiss="alert"></button>';
+}
+async function api(url,opts={}){
+  const headers = Object.assign({}, opts.headers || {});
+  if (opts.method && opts.method !== 'GET') headers['X-CSRF-Token'] = getCsrfToken();
+  const r=await fetch(url,Object.assign({}, opts, {headers}));
+  let data=null; try{data=await r.json();}catch(e){}
+  if(!r.ok) throw new Error((data&&data.detail)||('HTTP '+r.status));
+  return data;
+}
+function fmtTime(iso){
+  if (!iso) return '--';
+  const d = new Date(iso);
+  return isNaN(d.getTime()) ? iso : d.toLocaleString('vi-VN');
+}
+async function copyText(text){
+  try { await navigator.clipboard.writeText(text); showAlert('Đã sao chép vào clipboard', 'success'); }
+  catch (e) { showAlert('Không copy tự động được, hãy bôi đen copy thủ công', 'warning'); }
+}
+function copyPre(id){
+  const el = document.getElementById(id);
+  if (el) copyText(el.innerText);
+}
+
+async function loadApiKeys(){
+  const tbody = document.getElementById('apiKeysBody');
+  try {
+    const data = await api('/api/v1/integrations/api-keys');
+    const items = data.items || [];
+    if (!items.length) {
+      tbody.innerHTML = '<tr><td colspan="7" class="text-center text-muted py-4">Chưa có API Key nào. Nhấn "Tạo API Key mới" để tích hợp phần mềm ngoài.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = items.map(k =>
+      '<tr>' +
+      '<td class="fw-semibold">' + esc(k.name) + '</td>' +
+      '<td class="font-monospace small">' + esc(k.key_prefix) + '</td>' +
+      '<td><span class="badge bg-' + (k.role === 'ADMIN' ? 'danger' : (k.role === 'HR' ? 'info text-dark' : 'secondary')) + '">' + esc(k.role) + '</span></td>' +
+      '<td>' + (k.is_active ? '<span class="badge bg-success">Active</span>' : '<span class="badge bg-secondary">Disabled</span>') + '</td>' +
+      '<td class="small">' + esc(fmtTime(k.last_used_at)) + '</td>' +
+      '<td class="small">' + esc(fmtTime(k.created_at)) + '</td>' +
+      '<td class="text-end text-nowrap">' +
+        '<button type="button" class="btn btn-sm btn-outline-' + (k.is_active ? 'warning' : 'success') + '" onclick="toggleKey(' + k.id + ')">' + (k.is_active ? 'Tạm khóa' : 'Kích hoạt') + '</button> ' +
+        '<button type="button" class="btn btn-sm btn-outline-danger" onclick="deleteKey(' + k.id + ')"><i class="bi bi-trash"></i></button>' +
+      '</td></tr>'
+    ).join('');
+  } catch (e) {
+    tbody.innerHTML = '<tr><td colspan="7" class="text-danger text-center py-3">' + esc(e.message) + '</td></tr>';
+  }
+}
+
+function openCreateKeyModal(){
+  document.getElementById('newKeyName').value = '';
+  document.getElementById('newKeyRole').value = 'ADMIN';
+  document.getElementById('createKeyFormPane').classList.remove('d-none');
+  document.getElementById('createdKeyResultPane').classList.add('d-none');
+  document.getElementById('btnSubmitCreateKey').classList.remove('d-none');
+  bootstrap.Modal.getOrCreateInstance(document.getElementById('createKeyModal')).show();
+}
+
+async function submitCreateKey(){
+  const name = document.getElementById('newKeyName').value.trim();
+  const role = document.getElementById('newKeyRole').value;
+  if (!name) { showAlert('Tên API Key là bắt buộc', 'warning'); return; }
+  try {
+    const res = await api('/api/v1/integrations/api-keys', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({name, role}),
+    });
+    document.getElementById('createKeyFormPane').classList.add('d-none');
+    document.getElementById('createdKeyResultPane').classList.remove('d-none');
+    document.getElementById('btnSubmitCreateKey').classList.add('d-none');
+    document.getElementById('createdKeyRaw').value = res.api_key;
+    await loadApiKeys();
+  } catch (e) { showAlert('Lỗi tạo API Key: ' + e.message, 'danger'); }
+}
+
+async function toggleKey(id){
+  try {
+    await api('/api/v1/integrations/api-keys/' + id + '/toggle', {method: 'POST'});
+    await loadApiKeys();
+  } catch (e) { showAlert('Lỗi: ' + e.message, 'danger'); }
+}
+
+async function deleteKey(id){
+  if (!confirm('Xóa vĩnh viễn API Key này? Phần mềm đang dùng key này sẽ lập tức mất quyền truy cập.')) return;
+  try {
+    await api('/api/v1/integrations/api-keys/' + id, {method: 'DELETE'});
+    showAlert('Đã xóa API Key', 'success');
+    await loadApiKeys();
+  } catch (e) { showAlert('Lỗi: ' + e.message, 'danger'); }
+}
+
+loadApiKeys();
+</script>
+{% endblock %}

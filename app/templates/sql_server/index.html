@@ -1,0 +1,636 @@
+{% extends "base.html" %}
+{% block title %}SQL Server Integration - Hik Access System{% endblock %}
+{% block page_title %}SQL Server (iVMS-4200 Apply to Database){% endblock %}
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+  <div>
+    <h2 class="mb-0"><i class="bi bi-database-up"></i> Apply to Database — SQL Server (iVMS-4200)</h2>
+    <div class="small text-muted">Nhận sự kiện thời gian thực từ <span class="js-device-count">{{ device_count }}</span> máy AC và tự động ghi sang SQL Server (<code id="headerTargetLabel">{{ sql_target_label or 'Chưa cấu hình' }}</code>).</div>
+  </div>
+  <div class="d-flex flex-wrap gap-2">
+    <button class="btn btn-outline-secondary btn-sm" onclick="refreshStatus()"><i class="bi bi-arrow-clockwise"></i> Làm mới</button>
+    {% if user_role == 'ADMIN' %}
+    <button class="btn btn-outline-info btn-sm" id="btnTestConn" onclick="testConnection()"><i class="bi bi-plug"></i> Test Connection</button>
+    <button class="btn btn-outline-warning btn-sm" id="btnSyncNow" onclick="syncNow()"><i class="bi bi-send-check"></i> Đẩy bù sự kiện chưa đồng bộ</button>
+    <button class="btn btn-primary btn-sm" id="btnSaveCfg" onclick="saveConfig()"><i class="bi bi-save"></i> Lưu cấu hình</button>
+    {% endif %}
+  </div>
+</div>
+
+<div id="pageAlert" class="alert d-none"></div>
+
+<!-- Summary stats -->
+<div class="row g-3 mb-3">
+  <div class="col-sm-6 col-xl-3">
+    <div class="card h-100">
+      <div class="card-body">
+        <div class="small text-muted">Đã đồng bộ SQL Server</div>
+        <div class="fs-3 fw-bold text-success" id="statSynced">--</div>
+        <div class="small text-muted" id="statLastSync">Chưa đồng bộ lần nào</div>
+      </div>
+    </div>
+  </div>
+  <div class="col-sm-6 col-xl-3">
+    <div class="card h-100">
+      <div class="card-body">
+        <div class="small text-muted">Đang chờ đẩy (Retry Queue)</div>
+        <div class="fs-3 fw-bold text-warning" id="statPending">--</div>
+        <div class="small text-muted">Tự động đẩy bù khi SQL online</div>
+      </div>
+    </div>
+  </div>
+  <div class="col-sm-6 col-xl-3">
+    <div class="card h-100">
+      <div class="card-body">
+        <div class="small text-muted">Bản ghi lỗi</div>
+        <div class="fs-3 fw-bold text-danger" id="statErrors">--</div>
+        <div class="small text-muted text-truncate" id="statLastErr">Không có lỗi</div>
+      </div>
+    </div>
+  </div>
+  <div class="col-sm-6 col-xl-3">
+    <div class="card h-100">
+      <div class="card-body">
+        <div class="small text-muted">Realtime AlertStream (chỉ đọc)</div>
+        <div class="fs-3 fw-bold text-info" id="statStreams">--</div>
+        <div class="small text-muted" id="statStreamsSub">Kết hợp Poller 60s chống mất log</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Realtime Push Info -->
+<div class="card mb-3">
+  <div class="card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
+    <span><i class="bi bi-broadcast"></i> Kênh nhận sự kiện Realtime (AlertStream + HTTP Listening Push)</span>
+    <button class="btn btn-sm btn-outline-secondary" type="button" data-bs-toggle="collapse" data-bs-target="#streamDetails">
+      <i class="bi bi-list-ul"></i> Chi tiết <span class="js-device-count">{{ device_count }}</span> luồng thiết bị
+    </button>
+  </div>
+  <div class="card-body">
+    <div class="row g-2 align-items-center">
+      <div class="col-lg-8">
+        <label class="form-label small mb-1">URL HTTP Push gợi ý (nếu cấu hình Alarm Host / httpHosts trên thiết bị Hikvision):</label>
+        <div class="input-group input-group-sm">
+          <input type="text" id="webhookUrl" class="form-control font-monospace" readonly value="">
+          <button class="btn btn-outline-secondary" type="button" onclick="copyText('webhookUrl')"><i class="bi bi-clipboard"></i> Copy</button>
+        </div>
+      </div>
+      <div class="col-lg-4">
+        <div class="small text-muted">
+          <div><i class="bi bi-shield-check text-success"></i> Luồng <code>alertStream</code> mở <strong>GET chỉ đọc</strong> tới <span class="js-device-count">{{ device_count }}</span> máy, không sửa cấu hình thiết bị.</div>
+          <div><i class="bi bi-hdd-network text-info"></i> Driver Windows sẵn có: <span id="driverBadges" class="fw-semibold">--</span></div>
+        </div>
+      </div>
+    </div>
+    <div class="collapse mt-3" id="streamDetails">
+      <div class="table-responsive">
+        <table class="table table-sm table-striped align-middle mb-0">
+          <thead><tr><th>Thiết bị</th><th>IP</th><th>Trạng thái</th><th>Sự kiện nhận</th><th>Sự kiện cuối</th><th>Ghi chú</th></tr></thead>
+          <tbody id="streamRows"><tr><td colspan="6" class="text-center text-muted">Đang tải...</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="row g-3">
+  <!-- Left: Connection settings -->
+  <div class="col-lg-4">
+    <div class="card h-100">
+      <div class="card-header d-flex justify-content-between align-items-center">
+        <span><i class="bi bi-server"></i> Apply to Database</span>
+        <div class="form-check form-switch mb-0">
+          <input class="form-check-input" type="checkbox" id="cfgEnabled" {% if user_role != 'ADMIN' %}disabled{% endif %}>
+          <label class="form-check-label fw-semibold" for="cfgEnabled">Enable</label>
+        </div>
+      </div>
+      <div class="card-body">
+        <div class="row g-2">
+          <div class="col-12">
+            <label class="form-label small">Database Type</label>
+            <input type="text" class="form-control form-control-sm" value="SQLServer" readonly>
+          </div>
+          <div class="col-8">
+            <label class="form-label small">Server IP Address</label>
+            <input type="text" id="cfgHost" class="form-control form-control-sm font-monospace" placeholder="127.0.0.1" {% if user_role != 'ADMIN' %}readonly{% endif %}>
+          </div>
+          <div class="col-4">
+            <label class="form-label small">Port</label>
+            <input type="number" id="cfgPort" class="form-control form-control-sm" value="1433" min="1" max="65535" {% if user_role != 'ADMIN' %}readonly{% endif %}>
+          </div>
+          <div class="col-12">
+            <label class="form-label small">Database Name</label>
+            <input type="text" id="cfgDatabase" class="form-control form-control-sm font-monospace" placeholder="AccessControlDB" {% if user_role != 'ADMIN' %}readonly{% endif %}>
+          </div>
+          <div class="col-6">
+            <label class="form-label small">User Name</label>
+            <input type="text" id="cfgUsername" class="form-control form-control-sm font-monospace" placeholder="db_user" {% if user_role != 'ADMIN' %}readonly{% endif %}>
+          </div>
+          <div class="col-6">
+            <label class="form-label small">User Password <span id="pwSavedBadge" class="badge bg-success d-none">Đã lưu</span></label>
+            <input type="password" id="cfgPassword" class="form-control form-control-sm" placeholder="••••••••" autocomplete="new-password" {% if user_role != 'ADMIN' %}readonly{% endif %}>
+          </div>
+          <div class="col-4">
+            <label class="form-label small">Schema</label>
+            <input type="text" id="cfgSchema" class="form-control form-control-sm font-monospace" value="dbo" oninput="debouncePreviewSql()" {% if user_role != 'ADMIN' %}readonly{% endif %}>
+          </div>
+          <div class="col-8">
+            <label class="form-label small">Table Name</label>
+            <input type="text" id="cfgTable" class="form-control form-control-sm font-monospace" value="{{ default_table_name or 'access_events_log' }}" oninput="debouncePreviewSql()" {% if user_role != 'ADMIN' %}readonly{% endif %}>
+          </div>
+          <div class="col-12">
+            <label class="form-label small">Driver kết nối</label>
+            <select id="cfgDriver" class="form-select form-select-sm" onchange="previewSqlNow()" {% if user_role != 'ADMIN' %}disabled{% endif %}>
+              <option value="auto">Tự động (Ưu tiên pymssql TDS -&gt; pyodbc)</option>
+              <option value="pymssql">pymssql (TDS trực tiếp)</option>
+              <option value="pyodbc">pyodbc (Windows ODBC, tự fallback pymssql nếu IM004)</option>
+            </select>
+          </div>
+          <div class="col-12 mt-2">
+            <div class="form-check">
+              <input class="form-check-input" type="checkbox" id="cfgOnlyValidAuth" checked {% if user_role != 'ADMIN' %}disabled{% endif %}>
+              <label class="form-check-label small" for="cfgOnlyValidAuth">
+                <strong>Chỉ đẩy sự kiện xác thực hợp lệ</strong> (quẹt thẻ / vân tay / khuôn mặt thành công — giống iVMS-4200)
+              </label>
+            </div>
+          </div>
+          <div class="col-12">
+            <div class="form-check">
+              <input class="form-check-input" type="checkbox" id="cfgEncrypt" {% if user_role != 'ADMIN' %}disabled{% endif %}>
+              <label class="form-check-label small" for="cfgEncrypt">
+                Bật mã hóa kết nối TLS/Encrypt (Encrypt=yes)
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div id="testResultBox" class="mt-3 d-none"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Right: Exact iVMS-4200 9-column Mapping -->
+  <div class="col-lg-8">
+    <div class="card h-100">
+      <div class="card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
+        <span><i class="bi bi-table"></i> Ánh xạ cột &amp; Định dạng ghi (bảng <code id="mappingTableCode">{{ default_schema_table or 'dbo.access_events_log' }}</code>)</span>
+        <span class="badge bg-success-subtle text-success border border-success-subtle font-monospace" id="mappingTargetBadge">{{ default_full_table or 'iVMS-4200 (9 cột)' }}</span>
+      </div>
+      <div class="card-body p-0">
+        <div class="table-responsive">
+          <table class="table table-sm table-striped align-middle mb-0">
+            <thead>
+              <tr>
+                <th style="width:36px" class="text-center">Bật</th>
+                <th>iVMS-4200 Table Field</th>
+                <th>Third-Party Database Table Field</th>
+                <th>Third-Party Written Format</th>
+              </tr>
+            </thead>
+            <tbody id="mappingRows"></tbody>
+          </table>
+        </div>
+        <div class="p-2 border-top small text-muted">
+          <i class="bi bi-info-circle text-info"></i>
+          <strong>Tự động xử lý chuẩn iVMS-4200 (<code id="infoTargetCode">{{ default_full_table or 'SQL Server' }}</code>):</strong>
+          (1) Tự động bỏ qua sự kiện không có mã nhân viên (<code>ID</code> rỗng/<code>--</code>), không đẩy <code>NULL</code> sang SQL Server và không tính vào lỗi.
+          (2) Tự động chống ghi trùng bằng <code>IF NOT EXISTS (ID + datetime)</code> trước khi <code>INSERT</code>.
+          (3) Tự động bổ sung <code>person_name</code> / <code>card</code> từ <code>persons</code> và <code>person_cards</code>.
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- CREATE TABLE Preview + Action -->
+<div class="card mt-3">
+  <div class="card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
+    <span><i class="bi bi-code-square"></i> Câu lệnh <code>CREATE TABLE</code> SQL tương ứng</span>
+    <div class="d-flex gap-2">
+      <button type="button" class="btn btn-sm btn-outline-secondary" onclick="copyText('createSqlBox')"><i class="bi bi-clipboard"></i> Copy SQL</button>
+      {% if user_role == 'ADMIN' %}
+      <button type="button" class="btn btn-sm btn-success" id="btnCreateTable" onclick="createTableOnSql()"><i class="bi bi-database-add"></i> Tạo bảng trên SQL Server</button>
+      {% endif %}
+    </div>
+  </div>
+  <div class="card-body">
+    <textarea id="createSqlBox" class="form-control font-monospace small" rows="10" readonly></textarea>
+    <div class="small text-muted mt-2">
+      <strong>INSERT tham số hóa:</strong> <code id="insertSqlPreview">--</code>
+    </div>
+  </div>
+</div>
+
+<!-- Recent Sync Errors -->
+<div class="card mt-3 d-none" id="recentErrorsCard">
+  <div class="card-header text-danger"><i class="bi bi-exclamation-triangle"></i> Lỗi đồng bộ gần nhất</div>
+  <div class="card-body p-0">
+    <div class="table-responsive">
+      <table class="table table-sm table-striped mb-0">
+        <thead><tr><th>Thời gian</th><th>Thiết bị</th><th>Mã NV</th><th>Event ID</th><th>Chi tiết lỗi</th></tr></thead>
+        <tbody id="recentErrorRows"></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const IS_ADMIN = {{ 'true' if user_role == 'ADMIN' else 'false' }};
+let FIELD_SPECS = [];
+let FORMAT_CHOICES = {datetime: [], date: [], time: []};
+let previewTimer = null;
+
+function esc(s){if(s==null)return '';return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+function getCsrfToken(){
+  const m = document.cookie.match(/(?:^|;\s*)csrf_token=([^;]+)/);
+  return m ? decodeURIComponent(m[1]) : '';
+}
+function showAlert(msg, type){
+  const el = document.getElementById('pageAlert');
+  el.className = 'alert alert-' + type + ' alert-dismissible fade show';
+  el.innerHTML = esc(msg) + '<button type="button" class="btn-close" data-bs-dismiss="alert"></button>';
+  window.scrollTo({top: 0, behavior: 'smooth'});
+}
+async function api(url, opts = {}){
+  const headers = Object.assign({}, opts.headers || {});
+  if (opts.method && opts.method !== 'GET') {
+    headers['X-CSRF-Token'] = getCsrfToken();
+  }
+  const r = await fetch(url, Object.assign({}, opts, {headers}));
+  let data = null;
+  try { data = await r.json(); } catch(e) {}
+  if (!r.ok) throw new Error((data && data.detail) || ('HTTP ' + r.status));
+  return data;
+}
+function copyText(id){
+  const el = document.getElementById(id);
+  if (!el) return;
+  navigator.clipboard.writeText(el.value || el.textContent || '');
+  showAlert('Đã copy vào clipboard', 'info');
+}
+
+function renderFormatCell(f, formats){
+  const dis = IS_ADMIN ? '' : 'disabled';
+  const ro = IS_ADMIN ? '' : 'readonly';
+  if (f.format_kind === 'datetime') {
+    const cur = formats.datetime_format || 'yyyy-MM-ddTHH:mm:ss';
+    return '<select id="fmtDatetime" class="form-select form-select-sm font-monospace" ' + dis + '>' +
+      (FORMAT_CHOICES.datetime || []).map(o => '<option value="' + esc(o.value) + '"' + (o.value === cur ? ' selected' : '') + '>' + esc(o.label) + '</option>').join('') +
+      '</select>';
+  }
+  if (f.format_kind === 'date') {
+    const cur = formats.date_format || 'yyyy-MM-dd';
+    return '<select id="fmtDate" class="form-select form-select-sm font-monospace" ' + dis + '>' +
+      (FORMAT_CHOICES.date || []).map(o => '<option value="' + esc(o.value) + '"' + (o.value === cur ? ' selected' : '') + '>' + esc(o.label) + '</option>').join('') +
+      '</select>';
+  }
+  if (f.format_kind === 'time') {
+    const cur = formats.time_format || 'HH:mm:ss';
+    return '<select id="fmtTime" class="form-select form-select-sm font-monospace" ' + dis + '>' +
+      (FORMAT_CHOICES.time || []).map(o => '<option value="' + esc(o.value) + '"' + (o.value === cur ? ' selected' : '') + '>' + esc(o.label) + '</option>').join('') +
+      '</select>';
+  }
+  if (f.format_kind === 'direction') {
+    const ent = formats.direction_enter || '';
+    const ext = formats.direction_exit || '';
+    return '<div class="d-flex align-items-center gap-2">' +
+      '<div class="input-group input-group-sm"><span class="input-group-text">Enter</span><input type="text" id="fmtDirEnter" class="form-control" value="' + esc(ent) + '" placeholder="(trống)" ' + ro + '></div>' +
+      '<div class="input-group input-group-sm"><span class="input-group-text">Exit</span><input type="text" id="fmtDirExit" class="form-control" value="' + esc(ext) + '" placeholder="(trống)" ' + ro + '></div>' +
+      '</div>';
+  }
+  if (f.format_kind === 'identity_note') {
+    return '<span class="small text-muted">- (Bắt buộc có Mã NV; dòng trống ID tự bỏ qua)</span>';
+  }
+  return '<span class="text-muted">-</span>';
+}
+
+function renderMappingTable(mapping, formats){
+  const tbody = document.getElementById('mappingRows');
+  formats = formats || {};
+  tbody.innerHTML = FIELD_SPECS.map(f => {
+    const val = (mapping && mapping[f.key]) ? mapping[f.key] : '';
+    const checked = val ? 'checked' : '';
+    const dis = IS_ADMIN ? '' : 'disabled';
+    const ro = IS_ADMIN ? '' : 'readonly';
+    return '<tr>' +
+      '<td class="text-center"><input type="checkbox" class="form-check-input map-chk" data-key="' + esc(f.key) + '" ' + checked + ' ' + dis + ' onchange="onMapCheck(this)"></td>' +
+      '<td><div class="fw-semibold small">' + esc(f.ivms_label || f.label) + '</div><div class="text-muted" style="font-size:11px">' + esc(f.label) + '</div></td>' +
+      '<td><input type="text" class="form-control form-control-sm font-monospace map-inp" data-key="' + esc(f.key) + '" data-example="' + esc(f.example) + '" value="' + esc(val) + '" placeholder="Bỏ qua" ' + ro + ' oninput="onMapInput(this)"></td>' +
+      '<td>' + renderFormatCell(f, formats) + '</td>' +
+      '</tr>';
+  }).join('');
+}
+
+function onMapCheck(chk){
+  const key = chk.dataset.key;
+  const inp = document.querySelector('.map-inp[data-key="' + key + '"]');
+  if (!inp) return;
+  if (chk.checked) {
+    if (!inp.value.trim()) inp.value = inp.dataset.example || key;
+  } else {
+    inp.value = '';
+  }
+  debouncePreviewSql();
+}
+
+function onMapInput(inp){
+  const key = inp.dataset.key;
+  const chk = document.querySelector('.map-chk[data-key="' + key + '"]');
+  if (chk) chk.checked = !!inp.value.trim();
+  debouncePreviewSql();
+}
+
+function collectMapping(){
+  const out = {};
+  document.querySelectorAll('.map-inp').forEach(inp => {
+    out[inp.dataset.key] = inp.value.trim();
+  });
+  return out;
+}
+
+function collectFormatOptions(){
+  const dt = document.getElementById('fmtDatetime');
+  const d = document.getElementById('fmtDate');
+  const t = document.getElementById('fmtTime');
+  const ent = document.getElementById('fmtDirEnter');
+  const ext = document.getElementById('fmtDirExit');
+  return {
+    datetime_format: dt ? dt.value : 'yyyy-MM-ddTHH:mm:ss',
+    date_format: d ? d.value : 'yyyy-MM-dd',
+    time_format: t ? t.value : 'HH:mm:ss',
+    direction_enter: ent ? ent.value.trim() : '',
+    direction_exit: ext ? ext.value.trim() : '',
+  };
+}
+
+function collectFormPayload(){
+  const payload = {
+    enabled: document.getElementById('cfgEnabled').checked,
+    host: document.getElementById('cfgHost').value.trim(),
+    port: parseInt(document.getElementById('cfgPort').value || '1433', 10),
+    database: document.getElementById('cfgDatabase').value.trim(),
+    username: document.getElementById('cfgUsername').value.trim(),
+    schema_name: document.getElementById('cfgSchema').value.trim() || 'dbo',
+    table_name: document.getElementById('cfgTable').value.trim() || 'access_events_log',
+    driver_preference: document.getElementById('cfgDriver').value,
+    only_valid_auth: document.getElementById('cfgOnlyValidAuth').checked,
+    encrypt_connection: document.getElementById('cfgEncrypt').checked,
+    column_mapping: collectMapping(),
+    format_options: collectFormatOptions(),
+  };
+  const pw = document.getElementById('cfgPassword').value;
+  if (pw) payload.password = pw;
+  return payload;
+}
+
+function debouncePreviewSql(){
+  clearTimeout(previewTimer);
+  previewTimer = setTimeout(previewSqlNow, 250);
+}
+
+async function previewSqlNow(){
+  const schema = document.getElementById('cfgSchema').value.trim() || 'dbo';
+  const table = document.getElementById('cfgTable').value.trim() || 'access_events_log';
+  updateTargetLabels();
+  const driverPreference = document.getElementById('cfgDriver') ? document.getElementById('cfgDriver').value : 'auto';
+  const mapping = collectMapping();
+  try {
+    const res = await api('/api/v1/sql-server/preview-sql', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({schema_name: schema, table_name: table, column_mapping: mapping, driver_preference: driverPreference}),
+    });
+    document.getElementById('createSqlBox').value = res.create_table_sql || '';
+    document.getElementById('insertSqlPreview').textContent = res.insert_sql || '--';
+  } catch(e) {
+    document.getElementById('createSqlBox').value = '-- Lỗi cú pháp tên bảng/cột: ' + e.message;
+    document.getElementById('insertSqlPreview').textContent = '--';
+  }
+}
+
+function updateTargetLabels(){
+  const host = (document.getElementById('cfgHost').value || '').trim();
+  const db = (document.getElementById('cfgDatabase').value || '').trim();
+  const sch = (document.getElementById('cfgSchema').value || '').trim() || 'dbo';
+  const tbl = (document.getElementById('cfgTable').value || '').trim() || 'access_events_log';
+  const fullTbl = db ? (db + '.' + sch + '.' + tbl) : (sch + '.' + tbl);
+  const hdr = document.getElementById('headerTargetLabel');
+  if (hdr) hdr.textContent = host ? (host + ' / ' + fullTbl) : fullTbl;
+  const mt = document.getElementById('mappingTableCode');
+  if (mt) mt.textContent = sch + '.' + tbl;
+  const mb = document.getElementById('mappingTargetBadge');
+  if (mb) mb.textContent = fullTbl + ' (9 cột)';
+  const ic = document.getElementById('infoTargetCode');
+  if (ic) ic.textContent = fullTbl;
+}
+
+async function loadConfig(){
+  try {
+    const data = await api('/api/v1/sql-server/config');
+    FIELD_SPECS = data.fields || [];
+    FORMAT_CHOICES = data.format_choices || {datetime: [], date: [], time: []};
+    const c = data.config || {};
+    document.getElementById('cfgEnabled').checked = !!c.enabled;
+    document.getElementById('cfgHost').value = c.host || '';
+    document.getElementById('cfgPort').value = c.port || 1433;
+    document.getElementById('cfgDatabase').value = c.database || '';
+    document.getElementById('cfgUsername').value = c.username || '';
+    document.getElementById('cfgPassword').value = '';
+    document.getElementById('pwSavedBadge').classList.toggle('d-none', !c.has_password);
+    document.getElementById('cfgSchema').value = c.schema_name || 'dbo';
+    document.getElementById('cfgTable').value = c.table_name || 'access_events_log';
+    updateTargetLabels();
+    document.getElementById('cfgDriver').value = c.driver_preference || 'auto';
+    document.getElementById('cfgOnlyValidAuth').checked = c.only_valid_auth !== false;
+    document.getElementById('cfgEncrypt').checked = !!c.encrypt_connection;
+    renderMappingTable(c.column_mapping || {}, c.format_options || {});
+    renderDrivers(data.drivers || {});
+    await previewSqlNow();
+  } catch(e) {
+    showAlert('Không tải được cấu hình SQL Server: ' + e.message, 'danger');
+  }
+}
+
+function renderDrivers(d){
+  const parts = [];
+  if (d.pymssql_available) parts.push('pymssql (TDS - mặc định)');
+  if (d.preferred_odbc_driver) parts.push(d.preferred_odbc_driver);
+  document.getElementById('driverBadges').textContent = parts.length ? parts.join(', ') : 'Chưa cài driver';
+}
+
+async function refreshStatus(){
+  try {
+    const data = await api('/api/v1/sql-server/status');
+    const st = data.stats || {};
+    document.getElementById('statSynced').textContent = st.synced_count ?? 0;
+    document.getElementById('statPending').textContent = st.pending_count ?? 0;
+    document.getElementById('statErrors').textContent = st.error_count ?? 0;
+    document.getElementById('statLastSync').textContent = st.last_sync_at ? ('Lần cuối: ' + st.last_sync_at.replace('T', ' ').slice(0, 19)) : 'Chưa đồng bộ lần nào';
+    document.getElementById('statLastErr').textContent = st.last_sync_error || 'Không có lỗi';
+    document.getElementById('statLastErr').title = st.last_sync_error || '';
+
+    const rt = data.realtime || {};
+    const totalStreams = rt.total_streams || 0;
+    const supportedStreams = rt.supported_streams ?? totalStreams;
+    const connectedStreams = rt.connected_streams || 0;
+    const unsupportedStreams = rt.unsupported_streams || 0;
+    const slotBusyStreams = rt.slot_busy_streams || 0;
+
+    if (totalStreams > 0) {
+      document.querySelectorAll('.js-device-count').forEach(el => {
+        el.textContent = String(totalStreams);
+      });
+    }
+    if (unsupportedStreams > 0) {
+      document.getElementById('statStreams').textContent = connectedStreams + ' / ' + supportedStreams + ' hỗ trợ';
+      document.getElementById('statStreamsSub').textContent = '(+' + unsupportedStreams + ' máy nhận log qua Poller 60s)';
+    } else {
+      document.getElementById('statStreams').textContent = connectedStreams + ' / ' + totalStreams;
+      if (slotBusyStreams > 0) {
+        document.getElementById('statStreamsSub').textContent = slotBusyStreams + ' máy bận kênh (deployExceedMax) — đang dùng Poller 60s';
+      } else {
+        document.getElementById('statStreamsSub').textContent = 'Kết hợp Poller 60s chống mất log';
+      }
+    }
+    document.getElementById('webhookUrl').value = rt.webhook_url || '';
+    renderDrivers(data.drivers || {});
+
+    const sRows = document.getElementById('streamRows');
+    const devs = rt.devices || [];
+    if (!devs.length) {
+      sRows.innerHTML = '<tr><td colspan="6" class="text-center text-muted">Chưa có luồng alertStream nào chạy</td></tr>';
+    } else {
+      sRows.innerHTML = devs.map(d => {
+        let cls = 'warning';
+        let label = d.state;
+        if (d.state === 'connected') { cls = 'success'; label = 'connected'; }
+        else if (d.state === 'connecting') { cls = 'info'; label = 'connecting'; }
+        else if (d.state === 'slot_busy') { cls = 'warning text-dark'; label = 'đầy kênh (Poller 60s)'; }
+        else if (d.state === 'unsupported') { cls = 'secondary'; label = 'chỉ dùng Poller 60s'; }
+        else if (d.state === 'auth_error') { cls = 'danger'; label = 'lỗi xác thực (401)'; }
+        return '<tr>' +
+          '<td class="fw-semibold">' + esc(d.device_name) + '</td>' +
+          '<td class="font-monospace small">' + esc(d.host) + '</td>' +
+          '<td><span class="badge bg-' + cls + '">' + esc(label) + '</span></td>' +
+          '<td>' + esc(d.events_received || 0) + '</td>' +
+          '<td class="small">' + esc(d.last_event_at ? d.last_event_at.replace('T', ' ').slice(0, 19) : '--') + '</td>' +
+          '<td class="small text-muted">' + esc(d.last_error || 'OK') + '</td>' +
+          '</tr>';
+      }).join('');
+    }
+
+    const errs = st.recent_errors || [];
+    const errCard = document.getElementById('recentErrorsCard');
+    if (errs.length) {
+      errCard.classList.remove('d-none');
+      document.getElementById('recentErrorRows').innerHTML = errs.map(e =>
+        '<tr>' +
+        '<td class="small text-nowrap">' + esc((e.timestamp || '').replace('T', ' ').slice(0, 19)) + '</td>' +
+        '<td class="small">' + esc(e.device_name || '--') + '</td>' +
+        '<td class="font-monospace small">' + esc(e.employee_no || '--') + '</td>' +
+        '<td class="font-monospace small">' + esc(e.event_id) + '</td>' +
+        '<td class="small text-danger">' + esc(e.error) + '</td>' +
+        '</tr>'
+      ).join('');
+    } else {
+      errCard.classList.add('d-none');
+    }
+  } catch(e) {
+    console.warn('Status refresh error:', e);
+  }
+}
+
+async function saveConfig(){
+  const btn = document.getElementById('btnSaveCfg');
+  btn.disabled = true;
+  try {
+    const payload = collectFormPayload();
+    const res = await api('/api/v1/sql-server/config', {
+      method: 'PUT',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+    });
+    document.getElementById('cfgPassword').value = '';
+    document.getElementById('pwSavedBadge').classList.toggle('d-none', !(res.config && res.config.has_password));
+    showAlert('Đã lưu cấu hình SQL Server thành công.', 'success');
+    await refreshStatus();
+  } catch(e) {
+    showAlert('Lỗi lưu cấu hình: ' + e.message, 'danger');
+  }
+  btn.disabled = false;
+}
+
+async function testConnection(){
+  const btn = document.getElementById('btnTestConn');
+  const box = document.getElementById('testResultBox');
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Đang kiểm tra...';
+  try {
+    const res = await api('/api/v1/sql-server/test', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(collectFormPayload()),
+    });
+    box.className = 'mt-3 alert alert-' + (res.ok ? (res.table_exists && !(res.missing_columns || []).length ? 'success' : 'warning') : 'danger');
+    let html = '<div class="fw-semibold">' + esc(res.message) + '</div>';
+    if (res.server_version) html += '<div class="small text-muted mt-1">' + esc(res.server_version) + '</div>';
+    if (res.ok && res.table_exists && (res.missing_columns || []).length) {
+      html += '<div class="small mt-1">Cột còn thiếu: <code>' + esc(res.missing_columns.join(', ')) + '</code></div>';
+    }
+    if (res.ok && (res.identity_columns || []).length) {
+      html += '<div class="small mt-1">Cột IDENTITY tự tăng (tự bỏ qua khi INSERT): <code>' + esc(res.identity_columns.join(', ')) + '</code></div>';
+    }
+    box.innerHTML = html;
+  } catch(e) {
+    box.className = 'mt-3 alert alert-danger';
+    box.textContent = 'Lỗi kiểm tra: ' + e.message;
+  }
+  btn.disabled = false;
+  btn.innerHTML = '<i class="bi bi-plug"></i> Test Connection';
+}
+
+async function createTableOnSql(){
+  if (!confirm('Thực thi câu lệnh CREATE TABLE trên SQL Server theo cấu hình hiện tại?')) return;
+  const btn = document.getElementById('btnCreateTable');
+  btn.disabled = true;
+  try {
+    await api('/api/v1/sql-server/config', {
+      method: 'PUT',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(collectFormPayload()),
+    });
+    const res = await api('/api/v1/sql-server/create-table', {method: 'POST'});
+    showAlert(res.message || 'Hoàn tất', res.ok ? 'success' : 'danger');
+  } catch(e) {
+    showAlert('Lỗi tạo bảng: ' + e.message, 'danger');
+  }
+  btn.disabled = false;
+}
+
+async function syncNow(){
+  const btn = document.getElementById('btnSyncNow');
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Đang đẩy...';
+  try {
+    const res = await api('/api/v1/sql-server/sync-now', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({limit: 500, force: true}),
+    });
+    const msg = 'Kết quả đẩy bù: ' + (res.synced || 0) + ' thành công, ' + (res.failed || 0) + ' lỗi, còn lại ' + (res.pending || 0) + ' bản ghi.' + (res.error ? (' Chi tiết: ' + res.error) : '');
+    showAlert(msg, res.failed ? 'warning' : 'success');
+    await refreshStatus();
+  } catch(e) {
+    showAlert('Lỗi đẩy bù: ' + e.message, 'danger');
+  }
+  btn.disabled = false;
+  btn.innerHTML = '<i class="bi bi-send-check"></i> Đẩy bù sự kiện chưa đồng bộ';
+}
+
+loadConfig();
+refreshStatus();
+</script>
+{% endblock %}

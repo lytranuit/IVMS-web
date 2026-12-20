@@ -2,29 +2,49 @@ import os
 from datetime import date, datetime
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, Request, HTTPException, UploadFile, File, Form, status
+from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile, File, Form, status
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
-from sqlalchemy import select, func
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
+from app.core.csrf import require_csrf
 from app.core.database import get_db
-from app.core.datetime_utils import to_local
 from app.core.deps import get_current_user, get_current_user_from_cookie
-from app.core.security import create_access_token, decode_access_token
-from app.models.attendance_record import AttendanceRecord
-from app.models.employee import Employee
+from app.core.security import (
+    create_access_token,
+    decode_access_token,
+    detect_image_extension,
+    login_rate_limiter,
+)
+from app.models.access_group import AccessGroup
+from app.models.person import Person
 from app.models.user import User
-from app.services import auth_service
-from app.services.access_event_service import get_events
+from app.services import (
+    access_group_service,
+    audit_service,
+    auth_service,
+    device_service,
+    event_service,
+    folder_service,
+    person_service,
+)
 from app.services.audit_service import get_logs
-from app.services.device_service import check_device_health
-from app.services.holiday_service import create as create_holiday, get_all as get_holidays, get_by_id as get_holiday, update as update_holiday, delete as delete_holiday
 
 templates = Jinja2Templates(directory="app/templates")
-templates.env.globals["version"] = "v1.1.0"
+templates.env.globals["version"] = "v2.0.0"
 router = APIRouter()
+
+
+def _require_admin_page(current_user: User) -> None:
+    if current_user.role != "ADMIN":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Insufficient permissions")
+
+
+def _require_writer_page(current_user: User) -> None:
+    if current_user.role not in ("ADMIN", "HR"):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Insufficient permissions")
 
 
 @router.get("/login", response_class=HTMLResponse)
@@ -34,14 +54,38 @@ async def login_page(request: Request, error: str = None):
 
 @router.post("/login")
 async def login_submit(request: Request, db: AsyncSession = Depends(get_db)):
+    client_ip = request.client.host if request.client else "unknown"
+    limited, retry_after = login_rate_limiter.is_limited(client_ip)
+    if limited:
+        return templates.TemplateResponse(
+            request,
+            "auth/login.html",
+            {"error": f"Quá nhiều lần đăng nhập sai. Vui lòng thử lại sau {retry_after} giây."},
+            status_code=429,
+            headers={"Retry-After": str(retry_after)},
+        )
     form = await request.form()
     username = form.get("username", "")
     password = form.get("password", "")
     auth_result = await auth_service.authenticate(db, username, password)
     if auth_result is None:
+        login_rate_limiter.record_failure(client_ip)
+        await audit_service.log(db, str(username), "LOGIN_FAILED", "auth", None, "Invalid credentials (web)", ip_address=client_ip)
+        await db.commit()
         return templates.TemplateResponse(request, "auth/login.html", {"error": "Invalid credentials"}, status_code=401)
+    login_rate_limiter.reset_key(client_ip)
+    await audit_service.log(db, str(username), "LOGIN_SUCCESS", "auth", None, "web", ip_address=client_ip)
+    await db.commit()
     resp = RedirectResponse(url="/dashboard", status_code=303)
-    resp.set_cookie(key="access_token", value=auth_result["access_token"], httponly=True, max_age=28800, samesite="lax", secure=True)
+    is_https = (request.headers.get("x-forwarded-proto") or request.url.scheme) == "https"
+    resp.set_cookie(
+        key="access_token",
+        value=auth_result["access_token"],
+        httponly=True,
+        max_age=settings.access_token_expire_minutes * 60,
+        samesite="lax",
+        secure=bool(settings.cookie_secure or is_https),
+    )
     return resp
 
 
@@ -53,366 +97,479 @@ async def logout():
 
 
 @router.get("/dashboard", response_class=HTMLResponse)
-async def dashboard_page(request: Request, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user_from_cookie)):
-    today = date.today()
-    total = await db.execute(select(func.count(Employee.id)))
-    total_employees = total.scalar() or 0
-
-    present = await db.execute(
-        select(func.count(AttendanceRecord.id))
-        .where(AttendanceRecord.attendance_date == today, AttendanceRecord.attendance_status == "PRESENT")
-    )
-    late = await db.execute(
-        select(func.count(AttendanceRecord.id))
-        .where(AttendanceRecord.attendance_date == today, AttendanceRecord.attendance_status == "LATE")
-    )
-    absent = await db.execute(
-        select(func.count(AttendanceRecord.id))
-        .where(AttendanceRecord.attendance_date == today, AttendanceRecord.attendance_status == "ABSENT")
-    )
-
-    recent = await get_events(db, limit=10)
-    from app.services import batch_load_employees
-    employees = await batch_load_employees(db, {ev.employee_id for ev in recent if ev.employee_id})
-    enriched = []
-    for ev in recent:
-        emp = employees.get(ev.employee_id)
-        enriched.append({
-            "full_name": emp.full_name if emp else "?",
-            "event_type": ev.event_type,
-            "timestamp": to_local(ev.timestamp, settings.timezone) if ev.timestamp else None,
-        })
-
-    device_status = await check_device_health()
-
-    return templates.TemplateResponse(request, "dashboard/index.html", {
-        "user_role": current_user.role,
-        "stats": {
-            "total_employees": total_employees,
-            "present_today": present.scalar() or 0,
-            "late_today": late.scalar() or 0,
-            "absent_today": absent.scalar() or 0,
-        },
-        "recent_events": enriched,
-        "device_status": device_status,
-    })
-
-
-@router.get("/employees", response_class=HTMLResponse)
-async def employees_page(request: Request, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user_from_cookie)):
-    from app.services.employee_service import get_all
-    emps = await get_all(db)
-    return templates.TemplateResponse(request, "employees/list.html", {"user_role": current_user.role, "employees": emps})
-
-
-@router.get("/employees/new", response_class=HTMLResponse)
-async def employee_new_page(request: Request, current_user: User = Depends(get_current_user_from_cookie), error: str = None):
-    return templates.TemplateResponse(request, "employees/new.html", {"user_role": current_user.role, "values": {}, "error": error})
-
-
-@router.post("/employees/new")
-async def employee_new_submit(request: Request, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user_from_cookie)):
-    from app.services.employee_service import create as create_employee
-    form = await request.form()
-    values = {}
-    for k in ("employee_number", "full_name", "department", "email", "card_number", "access_permissions"):
-        values[k] = form.get(k, "")
-    values["attendance_tracking"] = form.get("attendance_tracking") == "true"
-    values["status"] = form.get("status", "active")
-    start = form.get("access_validity_start")
-    end = form.get("access_validity_end")
-    values["access_validity_start"] = datetime.fromisoformat(start) if start else None
-    values["access_validity_end"] = datetime.fromisoformat(end) if end else None
-
-    # Handle face upload
-    upload = None
-    for field in ("face_image", "face_image_file"):
-        f = form.get(field)
-        if hasattr(f, "filename") and f.filename:
-            upload = f
-            break
-    if upload and upload.filename:
-        ext = os.path.splitext(upload.filename)[1] or ".jpg"
-        filename = f"{values['employee_number']}_{uuid4().hex[:8]}{ext}"
-        dest = os.path.join("app", "static", "uploads", "faces", filename)
-        content = await upload.read()
-        with open(dest, "wb") as f:
-            f.write(content)
-        values["face_image_path"] = os.path.join("uploads", "faces", filename).replace("\\", "/")
-
-    try:
-        await create_employee(db, values)
-        return RedirectResponse(url="/employees", status_code=303)
-    except Exception:
-        await db.rollback()
-        return RedirectResponse(url="/employees/new?error=Email+already+exists", status_code=303)
-
-
-@router.get("/employees/{employee_id}/edit", response_class=HTMLResponse)
-async def employee_edit_page(request: Request, employee_id: int, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user_from_cookie), error: str = None):
-    from app.services.employee_service import get_by_id
-    emp = await get_by_id(db, employee_id)
-    if emp is None:
-        return RedirectResponse(url="/employees", status_code=303)
-    return templates.TemplateResponse(request, "employees/edit.html", {"user_role": current_user.role, "emp": emp, "error": error})
-
-
-@router.post("/employees/{employee_id}/edit")
-async def employee_edit_submit(request: Request, employee_id: int, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user_from_cookie)):
-    from app.services.employee_service import update as update_employee, get_by_id
-    emp = await get_by_id(db, employee_id)
-    if emp is None:
-        return RedirectResponse(url="/employees", status_code=303)
-    form = await request.form()
-    data = {
-        "full_name": form.get("full_name", "").strip(),
-        "department": form.get("department", "").strip(),
-        "email": form.get("email", "").strip(),
-        "status": form.get("status", "active"),
-        "attendance_tracking": form.get("attendance_tracking") == "true",
-        "card_number": form.get("card_number", "").strip() or None,
-        "access_permissions": form.get("access_permissions", "").strip() or None,
-    }
-    start = form.get("access_validity_start")
-    end = form.get("access_validity_end")
-    data["access_validity_start"] = datetime.fromisoformat(start) if start else None
-    data["access_validity_end"] = datetime.fromisoformat(end) if end else None
-
-    upload = form.get("face_image")
-    if hasattr(upload, "filename") and upload.filename:
-        ext = os.path.splitext(upload.filename)[1] or ".jpg"
-        filename = f"{emp.employee_number}_{uuid4().hex[:8]}{ext}"
-        dest = os.path.join("app", "static", "uploads", "faces", filename)
-        content = await upload.read()
-        with open(dest, "wb") as f:
-            f.write(content)
-        data["face_image_path"] = os.path.join("uploads", "faces", filename).replace("\\", "/")
-
-    if not data["full_name"] or not data["department"] or not data["email"]:
-        return RedirectResponse(url=f"/employees/{employee_id}/edit?error=All+fields+required", status_code=303)
-    try:
-        await update_employee(db, employee_id, data)
-        return RedirectResponse(url="/employees", status_code=303)
-    except Exception:
-        await db.rollback()
-        return RedirectResponse(url=f"/employees/{employee_id}/edit?error=Email+already+exists", status_code=303)
-
-
-@router.post("/employees/{employee_id}/remove")
-async def employee_remove(request: Request, employee_id: int, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user_from_cookie)):
-    from app.services.employee_service import delete as delete_employee
-    ok = await delete_employee(db, employee_id)
-    if not ok:
-        return RedirectResponse(url="/employees", status_code=303)
-    return RedirectResponse(url="/employees", status_code=303)
-
-
-@router.get("/attendance", response_class=HTMLResponse)
-async def attendance_page(request: Request, day: date | None = None, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user_from_cookie)):
-    from app.core.datetime_utils import to_local
-    from app.services.attendance_service import get_attendance_for_date
-    records = await get_attendance_for_date(db, day or date.today())
-    from app.services import batch_load_employees
-    employees = await batch_load_employees(db, {r.employee_id for r in records if r.employee_id})
-    enriched = []
-    for r in records:
-        emp = employees.get(r.employee_id)
-        enriched.append({
-            "full_name": emp.full_name if emp else "?",
-            "department": emp.department if emp else "?",
-            "first_entry": to_local(r.first_entry) if r.first_entry else None,
-            "attendance_status": r.attendance_status,
-        })
-    return templates.TemplateResponse(request, "attendance/index.html", {"user_role": current_user.role, "records": enriched, "day": (day or date.today()).isoformat()})
-
-
-@router.get("/ai/settings", response_class=HTMLResponse)
-async def ai_settings_page(request: Request, current_user: User = Depends(get_current_user_from_cookie)):
-    return templates.TemplateResponse(request, "ai/settings.html", {"user_role": current_user.role})
-
-
-@router.get("/ai/logs", response_class=HTMLResponse)
-async def ai_logs_page(request: Request, current_user: User = Depends(get_current_user_from_cookie)):
-    return templates.TemplateResponse(request, "ai/logs.html", {"user_role": current_user.role})
-
-
-@router.get("/reports", response_class=HTMLResponse)
-async def reports_page(
+async def dashboard_page(
     request: Request,
-    report_type: str = "daily",
-    day: date | None = None,
-    start_date: date | None = None,
-    end_date: date | None = None,
-    year: int | None = None,
-    month: int | None = None,
-    department: str | None = None,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user_from_cookie),
 ):
-    from app.services import reporting_service
-    from app.services.employee_service import get_all as get_employees
-
-    today = date.today()
-    day = day or today
-    start_date = start_date or today.replace(day=1)
-    end_date = end_date or today
-    year = year or today.year
-    month = month or today.month
-
-    rows = []
-    if report_type == "daily":
-        rows = await reporting_service.daily_report(db, day, department)
-    elif report_type == "monthly":
-        rows = await reporting_service.monthly_summary(db, year, month, department)
-    elif report_type == "access_logs":
-        start_dt = datetime.combine(start_date, datetime.min.time())
-        end_dt = datetime.combine(end_date, datetime.max.time())
-        rows = await reporting_service.access_logs_report(db, start_dt, end_dt, department)
-    elif report_type == "late_arrivals":
-        rows = await reporting_service.late_arrivals(db, start_date, end_date, department)
-
-    depts_result = await db.execute(select(Employee.department).distinct().where(Employee.department.isnot(None)))
-    departments = sorted({r[0] for r in depts_result.all()})
-
-    return templates.TemplateResponse(request, "reports/index.html", {
+    devices = await device_service.get_devices(db)
+    device_stats = await device_service.get_device_count(db)
+    person_total = (await db.execute(select(func.count(Person.id)))).scalar() or 0
+    group_total = (await db.execute(select(func.count(AccessGroup.id)))).scalar() or 0
+    events_today = await event_service.get_today_event_count(db)
+    recent_events = [event_service.event_to_dict(e) for e in await event_service.get_recent_events(db, limit=8)]
+    return templates.TemplateResponse(request, "dashboard/index.html", {
         "user_role": current_user.role,
-        "report_type": report_type,
-        "rows": rows,
-        "day": day.isoformat(),
-        "start_date": start_date.isoformat(),
-        "end_date": end_date.isoformat(),
-        "year": year,
-        "month": month,
-        "department": department or "",
-        "departments": departments,
+        "stats": {
+            "total_devices": device_stats["total"],
+            "online_devices": device_stats["online"],
+            "offline_devices": device_stats["offline"],
+            "total_persons": person_total,
+            "total_groups": group_total,
+            "events_today": events_today,
+        },
+        "devices": [device_service.serialize_device(d) for d in devices],
+        "recent_events": recent_events,
+        "today": date.today().isoformat(),
     })
 
 
-@router.get("/holidays/new", response_class=HTMLResponse)
-async def holidays_new_page(request: Request, current_user: User = Depends(get_current_user_from_cookie), error: str = None):
-    return templates.TemplateResponse(request, "holidays/new.html", {"user_role": current_user.role, "error": error, "values": {}})
+@router.get("/persons", response_class=HTMLResponse)
+async def persons_page(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user_from_cookie),
+):
+    await folder_service.ensure_default_folder(db)
+    tree_data = await folder_service.get_tree(db)
+    devices = await device_service.get_devices(db)
+    groups = await access_group_service.list_groups(db)
+    return templates.TemplateResponse(request, "persons/list.html", {
+        "user_role": current_user.role,
+        "folder_tree": tree_data["tree"],
+        "flat_folders": folder_service.flatten_tree(tree_data["tree"]),
+        "unclassified_count": tree_data["unclassified_count"],
+        "total_persons": tree_data["total_count"],
+        "device_count": len(devices),
+        "devices": [device_service.serialize_device(d) for d in devices],
+        "groups": [
+            {
+                "id": r["group"].id,
+                "name": r["group"].name,
+                "door_count": r["door_count"],
+                "door_codes_text": r["door_codes_text"],
+            }
+            for r in groups
+        ],
+    })
 
 
-@router.post("/holidays/new", response_class=HTMLResponse)
-async def holidays_new_submit(request: Request, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user_from_cookie)):
-    form = await request.form()
-    try:
-        holiday_date = date.fromisoformat(form.get("holiday_date", ""))
-        name = form.get("name", "").strip()
-        if not name:
-            return RedirectResponse(url="/holidays/new?error=Name+is+required", status_code=303)
-        await create_holiday(db, holiday_date, name)
-        return RedirectResponse(url="/holidays", status_code=303)
-    except Exception:
-        return RedirectResponse(url="/holidays/new?error=Invalid+date+format", status_code=303)
+@router.get("/persons/new", response_class=HTMLResponse)
+async def person_new_page(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user_from_cookie),
+):
+    _require_writer_page(current_user)
+    await folder_service.ensure_default_folder(db)
+    folders = await folder_service.list_flat(db)
+    groups = await access_group_service.list_groups(db)
+    devices = await device_service.get_devices(db)
+    return templates.TemplateResponse(request, "persons/form.html", {
+        "user_role": current_user.role,
+        "person": None,
+        "folders": folders,
+        "groups": [
+            {
+                "id": r["group"].id,
+                "name": r["group"].name,
+                "door_count": r["door_count"],
+                "door_codes_text": r["door_codes_text"],
+            }
+            for r in groups
+        ],
+        "devices": [device_service.serialize_device(d) for d in devices],
+        "form_mode": "new",
+    })
 
 
-@router.get("/holidays", response_class=HTMLResponse)
-async def holidays_page(request: Request, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user_from_cookie)):
-    holidays = await get_holidays(db)
-    return templates.TemplateResponse(request, "holidays/list.html", {"user_role": current_user.role, "holidays": holidays})
+@router.get("/persons/{person_id}/edit", response_class=HTMLResponse)
+async def person_edit_page(
+    request: Request,
+    person_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user_from_cookie),
+):
+    person = await person_service.get_person(db, person_id)
+    if person is None:
+        return RedirectResponse(url="/persons", status_code=303)
+    await folder_service.ensure_default_folder(db)
+    folders = await folder_service.list_flat(db)
+    groups = await access_group_service.list_groups(db)
+    group_map = await person_service.get_person_group_map(db, [person.id])
+    devices = await device_service.get_devices(db)
+    folder_map = {f["id"]: f["name"] for f in folders}
+    return templates.TemplateResponse(request, "persons/form.html", {
+        "user_role": current_user.role,
+        "person": person_service.person_to_dict(person, folder_map.get(person.folder_id), group_map.get(person.id, [])),
+        "folders": folders,
+        "groups": [
+            {
+                "id": r["group"].id,
+                "name": r["group"].name,
+                "door_count": r["door_count"],
+                "door_codes_text": r["door_codes_text"],
+            }
+            for r in groups
+        ],
+        "devices": [device_service.serialize_device(d) for d in devices],
+        "form_mode": "edit",
+    })
 
 
-@router.get("/holidays/{holiday_id}/edit", response_class=HTMLResponse)
-async def holidays_edit_page(request: Request, holiday_id: int, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user_from_cookie), error: str = None):
-    h = await get_holiday(db, holiday_id)
-    if h is None:
-        return RedirectResponse(url="/holidays", status_code=303)
-    return templates.TemplateResponse(request, "holidays/edit.html", {"user_role": current_user.role, "holiday": h, "error": error})
+@router.post("/persons/{person_id}/remove", dependencies=[Depends(require_csrf)])
+async def person_remove_page(
+    request: Request,
+    person_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user_from_cookie),
+):
+    _require_writer_page(current_user)
+    person = await person_service.get_person(db, person_id)
+    if person is None:
+        return RedirectResponse(url="/persons", status_code=303)
+    emp_no = person.employee_no
+    await person_service.delete_person(db, person_id, delete_on_devices=False)
+    await audit_service.log(
+        db, current_user.username, "PERSON_DELETE", "person", str(person_id),
+        f"{emp_no} (web)", request.client.host if request.client else None,
+    )
+    await db.commit()
+    return RedirectResponse(url="/persons", status_code=303)
 
 
-@router.post("/holidays/{holiday_id}/edit")
-async def holidays_edit_submit(request: Request, holiday_id: int, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user_from_cookie)):
-    form = await request.form()
-    try:
-        holiday_date = date.fromisoformat(form.get("holiday_date", ""))
-        name = form.get("name", "").strip()
-        if not name:
-            return RedirectResponse(url=f"/holidays/{holiday_id}/edit?error=Name+is+required", status_code=303)
-        await update_holiday(db, holiday_id, holiday_date, name)
-        return RedirectResponse(url="/holidays", status_code=303)
-    except Exception:
-        return RedirectResponse(url=f"/holidays/{holiday_id}/edit?error=Invalid+date+format", status_code=303)
+@router.post("/persons/{person_id}/face", dependencies=[Depends(require_csrf)])
+async def person_face_page(
+    request: Request,
+    person_id: int,
+    file: UploadFile = File(...),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user_from_cookie),
+):
+    _require_writer_page(current_user)
+    person = await person_service.get_person(db, person_id)
+    if person is None:
+        return RedirectResponse(url="/persons", status_code=303)
+    content = await file.read()
+    if not content or len(content) > 5 * 1024 * 1024:
+        return RedirectResponse(url=f"/persons/{person_id}/edit?error=image", status_code=303)
+    ext = detect_image_extension(content)
+    if ext is None:
+        return RedirectResponse(url=f"/persons/{person_id}/edit?error=image", status_code=303)
+    dest_dir = os.path.join("app", "static", "uploads", "faces")
+    os.makedirs(dest_dir, exist_ok=True)
+    filename = f"face_{uuid4().hex}{ext}"
+    with open(os.path.join(dest_dir, filename), "wb") as f:
+        f.write(content)
+    person.face_image_path = f"uploads/faces/{filename}"
+    db.add(person)
+    await db.flush()
+    await audit_service.log(
+        db, current_user.username, "PERSON_FACE_UPLOAD", "person", str(person_id),
+        filename, request.client.host if request.client else None,
+    )
+    await db.commit()
+    return RedirectResponse(url=f"/persons/{person_id}/edit", status_code=303)
 
 
-@router.post("/holidays/{holiday_id}/remove")
-async def holidays_remove(request: Request, holiday_id: int, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user_from_cookie)):
-    await delete_holiday(db, holiday_id)
-    return RedirectResponse(url="/holidays", status_code=303)
+@router.get("/access-groups", response_class=HTMLResponse)
+async def access_groups_page(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user_from_cookie),
+):
+    rows = await access_group_service.list_groups(db)
+    devices = await device_service.get_devices(db)
+    return templates.TemplateResponse(request, "access_groups/list.html", {
+        "user_role": current_user.role,
+        "groups": rows,
+        "devices": [device_service.serialize_device(d) for d in devices],
+    })
+
+
+def _group_devices_by_area(serialized_devices: list[dict]) -> tuple[list[str], list[dict]]:
+    from app.services.factory_catalog import AREA_NAMES
+
+    buckets: dict[str, list[dict]] = {}
+    for d in serialized_devices:
+        area = (d.get("area_name") or "").strip() or "Chưa phân khu vực"
+        buckets.setdefault(area, []).append(d)
+    order = [a for a in AREA_NAMES if a in buckets]
+    for a in sorted(buckets.keys()):
+        if a not in order:
+            order.append(a)
+    grouped = [{"area_name": a, "devices": buckets[a]} for a in order]
+    return order, grouped
+
+
+@router.get("/access-groups/new", response_class=HTMLResponse)
+async def access_group_new_page(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user_from_cookie),
+):
+    _require_admin_page(current_user)
+    devices = await device_service.get_devices(db)
+    serialized = [device_service.serialize_device(d) for d in devices]
+    areas, devices_by_area = _group_devices_by_area(serialized)
+    await folder_service.ensure_default_folder(db)
+    folders = folder_service.flatten_tree((await folder_service.get_tree(db))["tree"])
+    folder_map = {f["id"]: f["name"] for f in folders}
+    persons = await person_service.list_persons(db, page=1, per_page=2000, sort_by="employee_no", sort_dir="asc")
+    serialized_persons = [
+        {
+            "id": p.id,
+            "employee_no": p.employee_no,
+            "full_name": p.full_name,
+            "folder_id": p.folder_id,
+            "folder_name": folder_map.get(p.folder_id, ""),
+            "status": p.status,
+            "card_count": len(p.cards or []),
+        }
+        for p in persons["items"]
+    ]
+    return templates.TemplateResponse(request, "access_groups/form.html", {
+        "user_role": current_user.role,
+        "group": None,
+        "devices": serialized,
+        "areas": areas,
+        "devices_by_area": devices_by_area,
+        "folders": folders,
+        "persons": serialized_persons,
+        "form_mode": "new",
+    })
+
+
+@router.get("/access-groups/{group_id}/edit", response_class=HTMLResponse)
+async def access_group_edit_page(
+    request: Request,
+    group_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user_from_cookie),
+):
+    _require_admin_page(current_user)
+    details = await access_group_service.get_group_details(db, group_id)
+    if details is None:
+        return RedirectResponse(url="/access-groups", status_code=303)
+    group = details["group"]
+    devices = await device_service.get_devices(db)
+    serialized = [device_service.serialize_device(d) for d in devices]
+    areas, devices_by_area = _group_devices_by_area(serialized)
+    await folder_service.ensure_default_folder(db)
+    folders = folder_service.flatten_tree((await folder_service.get_tree(db))["tree"])
+    folder_map = {f["id"]: f["name"] for f in folders}
+    all_persons = await person_service.list_persons(db, page=1, per_page=2000, sort_by="employee_no", sort_dir="asc")
+    serialized_persons = [
+        {
+            "id": p.id,
+            "employee_no": p.employee_no,
+            "full_name": p.full_name,
+            "folder_id": p.folder_id,
+            "folder_name": folder_map.get(p.folder_id, ""),
+            "status": p.status,
+            "card_count": len(p.cards or []),
+        }
+        for p in all_persons["items"]
+    ]
+    member_ids = {p.id for p in details["members"]}
+    payload = {
+        "id": group.id,
+        "name": group.name,
+        "description": group.description,
+        "is_active": group.is_active,
+        "plan_template_no": group.plan_template_no,
+        "last_applied_at": group.last_applied_at.isoformat() if group.last_applied_at else None,
+        "last_apply_status": group.last_apply_status,
+        "last_apply_message": group.last_apply_message,
+        "doors": [{"device_id": d.device_id, "door_no": d.door_no} for d in details["doors"]],
+        "members": [{"id": p.id, "employee_no": p.employee_no, "full_name": p.full_name} for p in details["members"]],
+        "member_ids": sorted(member_ids),
+    }
+    return templates.TemplateResponse(request, "access_groups/form.html", {
+        "user_role": current_user.role,
+        "group": payload,
+        "devices": serialized,
+        "areas": areas,
+        "devices_by_area": devices_by_area,
+        "folders": folders,
+        "persons": serialized_persons,
+        "form_mode": "edit",
+    })
+
+
+@router.post("/access-groups/{group_id}/remove", dependencies=[Depends(require_csrf)])
+async def access_group_remove_page(
+    request: Request,
+    group_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user_from_cookie),
+):
+    _require_admin_page(current_user)
+    details = await access_group_service.get_group_details(db, group_id)
+    if details is not None:
+        name = details["group"].name
+        await access_group_service.delete_group(db, group_id)
+        await audit_service.log(
+            db, current_user.username, "GROUP_DELETE", "access_group", str(group_id),
+            name, request.client.host if request.client else None,
+        )
+        await db.commit()
+    return RedirectResponse(url="/access-groups", status_code=303)
+
+
+@router.get("/devices", response_class=HTMLResponse)
+async def devices_page(
+    request: Request,
+    area: str | None = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user_from_cookie),
+):
+    devices = await device_service.get_devices(db)
+    serialized = [device_service.serialize_device(d) for d in devices]
+    areas, devices_by_area = _group_devices_by_area(serialized)
+    selected_area = (area or "").strip()
+    if selected_area:
+        devices_by_area = [g for g in devices_by_area if g["area_name"] == selected_area]
+    stats = await device_service.get_device_count(db)
+    return templates.TemplateResponse(request, "devices/list.html", {
+        "user_role": current_user.role,
+        "devices": serialized,
+        "areas": areas,
+        "selected_area": selected_area,
+        "devices_by_area": devices_by_area,
+        "stats": stats,
+    })
+
+
+@router.get("/devices/new", response_class=HTMLResponse)
+async def device_new_page(
+    request: Request,
+    current_user: User = Depends(get_current_user_from_cookie),
+):
+    from app.services.factory_catalog import AREA_NAMES
+
+    _require_admin_page(current_user)
+    return templates.TemplateResponse(request, "devices/form.html", {
+        "user_role": current_user.role,
+        "device": None,
+        "area_options": AREA_NAMES,
+        "form_mode": "new",
+    })
+
+
+@router.get("/devices/{device_id}/edit", response_class=HTMLResponse)
+async def device_edit_page(
+    request: Request,
+    device_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user_from_cookie),
+):
+    from app.services.factory_catalog import AREA_NAMES
+
+    _require_admin_page(current_user)
+    device = await device_service.get_device(db, device_id)
+    if device is None:
+        return RedirectResponse(url="/devices", status_code=303)
+    return templates.TemplateResponse(request, "devices/form.html", {
+        "user_role": current_user.role,
+        "device": device_service.serialize_device(device),
+        "area_options": AREA_NAMES,
+        "form_mode": "edit",
+    })
+
+
+@router.get("/devices/{device_id}/users", response_class=HTMLResponse)
+async def device_users_page(
+    request: Request,
+    device_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user_from_cookie),
+):
+    device = await device_service.get_device(db, device_id)
+    if device is None:
+        return RedirectResponse(url="/devices", status_code=303)
+    return templates.TemplateResponse(request, "devices/users.html", {
+        "user_role": current_user.role,
+        "device": device_service.serialize_device(device),
+        "can_write": current_user.role in ("ADMIN", "HR"),
+    })
+
+
+@router.get("/events", response_class=HTMLResponse)
+async def events_page(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user_from_cookie),
+):
+    devices = await device_service.get_devices(db)
+    return templates.TemplateResponse(request, "events/index.html", {
+        "user_role": current_user.role,
+        "devices": [device_service.serialize_device(d) for d in devices],
+    })
+
+
+@router.get("/doors", response_class=HTMLResponse)
+async def doors_page(
+    request: Request,
+    area: str | None = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user_from_cookie),
+):
+    devices = await device_service.get_devices(db)
+    serialized = [device_service.serialize_device(d) for d in devices]
+    areas, devices_by_area = _group_devices_by_area(serialized)
+    selected_area = (area or "").strip()
+    if selected_area:
+        devices_by_area = [g for g in devices_by_area if g["area_name"] == selected_area]
+    return templates.TemplateResponse(request, "doors/index.html", {
+        "user_role": current_user.role,
+        "devices": serialized,
+        "areas": areas,
+        "selected_area": selected_area,
+        "devices_by_area": devices_by_area,
+    })
+
+
+@router.get("/backup", response_class=HTMLResponse)
+async def backup_page(
+    request: Request,
+    current_user: User = Depends(get_current_user_from_cookie),
+):
+    _require_admin_page(current_user)
+    return templates.TemplateResponse(request, "backup/index.html", {
+        "user_role": current_user.role,
+    })
+
+
+@router.get("/api-integration", response_class=HTMLResponse)
+async def api_integration_page(
+    request: Request,
+    current_user: User = Depends(get_current_user_from_cookie),
+):
+    _require_admin_page(current_user)
+    from app.api.v1.integrations import detect_lan_ips
+
+    lan_ips = detect_lan_ips()
+    primary_ip = lan_ips[0] if lan_ips else "127.0.0.1"
+    port = request.url.port or 8000
+    return templates.TemplateResponse(request, "integrations/index.html", {
+        "user_role": current_user.role,
+        "primary_lan_ip": primary_ip,
+        "lan_ips": lan_ips,
+        "port": port,
+        "lan_url": f"http://{primary_ip}:{port}",
+    })
 
 
 @router.get("/audit-logs", response_class=HTMLResponse)
-async def audit_logs_page(request: Request, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user_from_cookie)):
+async def audit_logs_page(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user_from_cookie),
+):
+    _require_admin_page(current_user)
     logs = await get_logs(db)
     return templates.TemplateResponse(request, "audit_logs/list.html", {"user_role": current_user.role, "logs": logs})
-
-
-@router.get("/device/config", response_class=HTMLResponse)
-async def device_config_page(request: Request, current_user: User = Depends(get_current_user_from_cookie)):
-    import xml.etree.ElementTree as ET
-    import httpx
-    config = None
-    try:
-        base = f"{'https' if settings.device_use_https else 'http'}://{settings.device_host}:{settings.device_port}"
-        auth = httpx.DigestAuth(settings.device_username, settings.device_password)
-        async with httpx.AsyncClient(verify=False, timeout=5) as client:
-            r = await client.get(f"{base}/ISAPI/System/deviceInfo", auth=auth)
-            if r.is_success:
-                root = ET.fromstring(r.text)
-                config = {}
-                for child in root:
-                    tag = child.tag.split('}')[-1] if '}' in child.tag else child.tag
-                    config[tag] = child.text or ""
-    except Exception:
-        pass
-    return templates.TemplateResponse(request, "device/config.html", {"user_role": current_user.role, "config": config})
-
-
-@router.get("/device/users", response_class=HTMLResponse)
-async def device_users_page(request: Request, current_user: User = Depends(get_current_user_from_cookie)):
-    from app.adapters.hikvision_adapter import HikvisionAdapter
-    adapter = HikvisionAdapter()
-    users = []
-    try:
-        users = await adapter.fetch_persons()
-    except Exception:
-        pass
-    return templates.TemplateResponse(request, "device/users.html", {"user_role": current_user.role, "users": users})
-
-
-@router.get("/device/match-report", response_class=HTMLResponse)
-async def device_match_report_page(request: Request, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user_from_cookie)):
-    from app.adapters.hikvision_adapter import HikvisionAdapter
-    from app.models.employee import Employee as EmployeeModel
-    adapter = HikvisionAdapter()
-    device_users = []
-    db_employees = []
-    try:
-        device_users = await adapter.fetch_persons()
-        result = await db.execute(select(EmployeeModel).where(EmployeeModel.status == "active"))
-        db_employees = list(result.scalars().all())
-    except Exception:
-        pass
-    device_nos = {u.get("employeeNo", "") for u in device_users}
-    db_nos = {e.employee_number for e in db_employees}
-    total_on_device = len(device_users)
-    total_in_db = len(db_employees)
-    matched = len(device_nos & db_nos)
-    only_in_db = [e for e in db_employees if e.employee_number not in device_nos]
-    only_on_device = [u for u in device_users if u.get("employeeNo", "") not in db_nos]
-    return templates.TemplateResponse(request, "device/match_report.html", {
-        "user_role": current_user.role,
-        "total_on_device": total_on_device,
-        "total_in_db": total_in_db,
-        "matched": matched,
-        "only_in_db": only_in_db,
-        "only_on_device": only_on_device,
-    })
-
-
-@router.get("/camera/live", response_class=HTMLResponse)
-async def camera_live_page(request: Request, current_user: User = Depends(get_current_user_from_cookie)):
-    return templates.TemplateResponse(request, "camera/live.html", {"user_role": current_user.role})
 
 
 @router.get("/settings", response_class=HTMLResponse)
@@ -420,9 +577,45 @@ async def settings_page(request: Request, current_user: User = Depends(get_curre
     return templates.TemplateResponse(request, "settings/index.html", {"user_role": current_user.role})
 
 
+@router.get("/sql-server", response_class=HTMLResponse)
+async def sql_server_page(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user_from_cookie),
+):
+    from app.services import sql_server_service
+
+    stats = await device_service.get_device_count(db)
+    device_count = stats.get("active") or stats.get("total") or 0
+    cfg = await sql_server_service.get_or_create_config(db)
+    await db.commit()
+    sch = cfg.schema_name or "dbo"
+    tbl = cfg.table_name or settings.sql_server_default_table or "access_events_log"
+    full_tbl = f"{cfg.database}.{sch}.{tbl}" if cfg.database else f"{sch}.{tbl}"
+    target_label = f"{cfg.host} / {full_tbl}" if cfg.host else full_tbl
+    return templates.TemplateResponse(request, "sql_server/index.html", {
+        "user_role": current_user.role,
+        "device_count": device_count,
+        "sql_target_label": target_label,
+        "default_table_name": tbl,
+        "default_schema_table": f"{sch}.{tbl}",
+        "default_full_table": full_tbl,
+    })
+
+
 @router.get("/health", response_class=HTMLResponse)
-async def health_page(request: Request, current_user: User = Depends(get_current_user_from_cookie)):
-    return templates.TemplateResponse(request, "health/index.html", {"user_role": current_user.role})
+async def health_page(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user_from_cookie),
+):
+    devices = await device_service.get_devices(db)
+    stats = await device_service.get_device_count(db)
+    return templates.TemplateResponse(request, "health/index.html", {
+        "user_role": current_user.role,
+        "devices": [device_service.serialize_device(d) for d in devices],
+        "stats": stats,
+    })
 
 
 @router.get("/setup", response_class=HTMLResponse)

@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.csrf import require_csrf
 from app.core.database import get_db
 from app.core.deps import require_role
 from app.models.user import User
@@ -25,7 +26,9 @@ router = APIRouter(prefix="/api/v1/settings", tags=["Settings"])
 
 
 @router.get("/categories")
-async def list_categories():
+async def list_categories(
+    current_user: User = Depends(require_role("ADMIN")),
+):
     defs = get_all_category_defs()
     return [
         {"key": k, "label": v["label"], "fields": list(v["fields"].keys())}
@@ -34,7 +37,9 @@ async def list_categories():
 
 
 @router.get("/definitions")
-async def get_field_definitions():
+async def get_field_definitions(
+    current_user: User = Depends(require_role("ADMIN")),
+):
     return get_all_category_defs()
 
 
@@ -53,7 +58,7 @@ async def read_settings(
     return {"category": category, "settings": settings}
 
 
-@router.put("/{category}")
+@router.put("/{category}", dependencies=[Depends(require_csrf)])
 async def write_settings(
     category: str,
     body: dict,
@@ -70,7 +75,7 @@ async def write_settings(
         raise HTTPException(status_code=400, detail=str(e))
 
 
-@router.post("/export")
+@router.post("/export", dependencies=[Depends(require_csrf)])
 async def export_settings_json(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_role("ADMIN")),
@@ -79,7 +84,7 @@ async def export_settings_json(
     return {"settings": raw}
 
 
-@router.post("/import")
+@router.post("/import", dependencies=[Depends(require_csrf)])
 async def import_settings_json(
     body: dict,
     db: AsyncSession = Depends(get_db),
@@ -102,7 +107,7 @@ class TestConnectionRequest(BaseModel):
     model: str | None = None
 
 
-@router.post("/test/device")
+@router.post("/test/device", dependencies=[Depends(require_csrf)])
 async def test_device(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_role("ADMIN")),
@@ -111,7 +116,7 @@ async def test_device(
     return result
 
 
-@router.post("/test/ai")
+@router.post("/test/ai", dependencies=[Depends(require_csrf)])
 async def test_ai(
     body: TestConnectionRequest,
     current_user: User = Depends(require_role("ADMIN")),
@@ -120,7 +125,7 @@ async def test_ai(
     return result
 
 
-@router.post("/test/teams")
+@router.post("/test/teams", dependencies=[Depends(require_csrf)])
 async def test_teams(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_role("ADMIN")),
@@ -129,7 +134,7 @@ async def test_teams(
     return result
 
 
-@router.post("/test/database")
+@router.post("/test/database", dependencies=[Depends(require_csrf)])
 async def test_database(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_role("ADMIN")),
@@ -179,7 +184,7 @@ async def system_health(
 
 # ── Backup & Restore ────────────────────────────────────────────────────
 
-@router.post("/backup")
+@router.post("/backup", dependencies=[Depends(require_csrf)])
 async def create_backup(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_role("ADMIN")),
@@ -195,7 +200,7 @@ class RestoreRequest(BaseModel):
     backup: str
 
 
-@router.post("/restore")
+@router.post("/restore", dependencies=[Depends(require_csrf)])
 async def restore_backup(
     body: RestoreRequest,
     db: AsyncSession = Depends(get_db),

@@ -1,0 +1,1113 @@
+{% extends "base.html" %}
+{% block title %}Access Groups - Hik Access System{% endblock %}
+{% block page_title %}Access Groups{% endblock %}
+{% block head_extra %}
+<style>
+  .ivms-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: .5rem;
+    padding: .55rem .75rem;
+    border-bottom: 1px solid var(--bs-border-color);
+  }
+  .ivms-toolbar-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: .35rem;
+  }
+  .ivms-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: .35rem;
+    font-size: .84rem;
+    padding: .32rem .68rem;
+    border-radius: .35rem;
+    white-space: nowrap;
+  }
+  .ivms-table thead th {
+    font-weight: 600;
+    font-size: .84rem;
+    white-space: nowrap;
+    vertical-align: middle;
+  }
+  .ivms-table tbody td {
+    font-size: .875rem;
+    vertical-align: middle;
+  }
+  .ivms-sortable {
+    cursor: pointer;
+    user-select: none;
+  }
+  .ivms-sortable:hover {
+    color: var(--bs-primary);
+  }
+  .sort-caret {
+    font-size: .72rem;
+    opacity: .65;
+    margin-left: .25rem;
+  }
+  .status-all-applied {
+    color: #22c55e;
+    font-weight: 600;
+  }
+  .status-to-be-applied {
+    color: #f59e0b;
+    font-weight: 600;
+  }
+  .status-apply-failed,
+  .status-partially-applied {
+    color: #ef4444;
+    font-weight: 600;
+  }
+  .op-edit-btn {
+    color: var(--bs-body-color);
+    opacity: .8;
+    padding: .2rem .45rem;
+    border-radius: .25rem;
+    text-decoration: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .op-edit-btn:hover {
+    opacity: 1;
+    background: rgba(var(--bs-primary-rgb), .12);
+    color: var(--bs-primary);
+  }
+</style>
+{% endblock %}
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+  <div class="d-flex align-items-center gap-2">
+    <h2 class="mb-0"><i class="bi bi-diagram-3"></i> Access Groups</h2>
+    <span class="badge bg-primary" id="totalGroupBadge">Tổng: {{ groups|length }} nhóm</span>
+  </div>
+  <div class="d-flex flex-wrap gap-2 align-items-center">
+    <input id="groupSearch" type="search" class="form-control form-control-sm" style="width:280px" placeholder="Tìm tên nhóm, mã cửa R.xxx, tên/mã NV..." oninput="filterGroups()">
+    <select id="deptFilter" class="form-select form-select-sm" style="width:auto;min-width:190px" onchange="filterGroups()">
+      <option value="">Tất cả bộ phận</option>
+    </select>
+    <select id="statusFilter" class="form-select form-select-sm" style="width:auto" onchange="filterGroups()">
+      <option value="">Tất cả trạng thái</option>
+      <option value="all_applied">All applied</option>
+      <option value="to_be_applied">To be applied</option>
+      <option value="apply_failed">Apply failed</option>
+      <option value="partially_applied">Partially applied</option>
+    </select>
+  </div>
+</div>
+
+<div id="pageAlert" class="alert d-none"></div>
+
+{% if user_role == 'ADMIN' %}
+<!-- Import directly from Devices (Read-only ISAPI) -->
+<div class="collapse mb-3" id="deviceImportPanel">
+  <div class="card border-info">
+    <div class="card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
+      <span><i class="bi bi-hdd-network text-info"></i> <strong>Import nhân sự, thẻ &amp; nhóm quyền cửa từ thiết bị</strong></span>
+      <div class="d-flex align-items-center gap-2">
+        <span class="badge bg-success"><i class="bi bi-shield-check"></i> Chỉ đọc ISAPI — KHÔNG ghi lên thiết bị</span>
+        <button type="button" class="btn-close btn-sm" data-bs-toggle="collapse" data-bs-target="#deviceImportPanel" aria-label="Close"></button>
+      </div>
+    </div>
+    <div class="card-body">
+      <p class="small text-muted mb-2">
+        Đọc trực tiếp <code>UserInfo</code> / <code>CardInfo</code> / <code>doorRight</code> từ các thiết bị đang online để đồng bộ <strong>Nhân sự &amp; Thẻ</strong> vào DB web và <strong>tự động gán thành viên vào các Access Group hiện có</strong> (chỉ gán khi nhân sự có đủ toàn bộ cửa của nhóm trên phần cứng). Mặc định <strong>không tự tạo</strong> thêm Access Group rác để giữ nguyên 54 nhóm chuẩn nhà máy.
+      </p>
+      <div class="mb-3">
+        <div class="d-flex flex-wrap gap-2 align-items-center mb-2">
+          <button class="btn btn-sm btn-outline-secondary" type="button" onclick="toggleDevChecks(true)">Chọn tất cả</button>
+          <button class="btn btn-sm btn-outline-secondary" type="button" onclick="toggleDevChecks(false)">Bỏ chọn</button>
+          <div class="form-check form-check-inline ms-2 mb-0">
+            <input class="form-check-input" type="checkbox" id="chkIncludeTa">
+            <label class="form-check-label small" for="chkIncludeTa">Gom cả thiết bị chấm công T&amp;A (<code>door_count=0</code>) vào cửa của nhóm quyền</label>
+          </div>
+        </div>
+        <div class="row g-1">
+          {% for d in devices %}
+          <div class="col-md-4 col-lg-3">
+            <label class="border rounded px-2 py-1 d-flex align-items-center gap-2 small">
+              <input type="checkbox" class="form-check-input dev-scan-chk m-0" value="{{ d.id }}" {% if d.is_active %}checked{% endif %}>
+              <span class="text-truncate">
+                <strong>{{ d.name }}</strong>
+                <span class="text-muted">({{ d.host }})</span>
+                {% if d.door_count > 0 %}<span class="badge bg-primary">{{ d.door_count }}C</span>{% else %}<span class="badge bg-secondary">T&amp;A</span>{% endif %}
+              </span>
+            </label>
+          </div>
+          {% endfor %}
+        </div>
+      </div>
+      <button class="btn btn-primary btn-sm" type="button" id="btnScanDevices" onclick="previewFromDevices()">
+        <i class="bi bi-radar"></i> Quét &amp; Xem trước từ thiết bị (Chỉ đọc)
+      </button>
+
+      <div id="deviceScanSummary" class="mt-3 d-none"></div>
+
+      <!-- Preview & Commit Area -->
+      <div id="devicePreviewBox" class="mt-4 pt-3 border-top d-none">
+        <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+          <h5 class="mb-0"><i class="bi bi-eye text-info"></i> Xem trước dữ liệu sẽ Import vào DB Web</h5>
+          <div class="d-flex flex-wrap gap-3 small">
+            <span>Nhân sự: <strong id="prevPersonCnt">0</strong></span>
+            <span>Thẻ: <strong id="prevCardCnt">0</strong></span>
+            <span>Lượt gán vào nhóm hiện có: <strong id="prevAssignCnt" class="text-success">0</strong></span>
+            <span>Nhóm đề xuất mới: <strong id="prevGroupCnt">0</strong></span>
+          </div>
+        </div>
+
+        <div id="prevExistingWrap" class="mb-3 d-none">
+          <div class="small fw-semibold mb-1"><i class="bi bi-person-check text-success"></i> Đối chiếu thành viên vào các Access Group hiện có (chỉ gán khi đủ toàn bộ cửa của nhóm):</div>
+          <div class="table-responsive" style="max-height:320px">
+            <table class="table table-sm table-striped align-middle mb-0">
+              <thead><tr><th>Access Group hiện có</th><th>Số cửa</th><th>Khớp đủ cửa</th><th>Sẽ gán mới</th><th>Giao 1 phần (bỏ qua)</th></tr></thead>
+              <tbody id="prevExistingRows"></tbody>
+            </table>
+          </div>
+          <div id="prevPartialNotice" class="mt-2 d-none"></div>
+        </div>
+
+        <div id="prevGroupsWrap" class="mb-3 d-none">
+          <div class="small fw-semibold mb-1"><i class="bi bi-diagram-3"></i> Danh sách Access Group đề xuất tạo mới (mặc định tắt — chỉ lưu nếu bạn chủ động tích chọn):</div>
+          <div class="table-responsive" style="max-height:300px">
+            <table class="table table-sm table-striped align-middle mb-0">
+              <thead><tr><th style="width:36px">Chọn</th><th>Tên nhóm (có thể sửa)</th><th>Cửa (Thiết bị + Cửa)</th><th>Thành viên</th><th>Plan</th></tr></thead>
+              <tbody id="prevGroupRows"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div id="prevPersonsWrap" class="mb-3 d-none">
+          <div class="small fw-semibold mb-1"><i class="bi bi-people"></i> Nhân sự đọc từ thiết bị (hiển thị tối đa 25 dòng đầu):</div>
+          <div class="table-responsive" style="max-height:240px">
+            <table class="table table-sm table-striped align-middle mb-0">
+              <thead><tr><th>Mã NV</th><th>Họ tên</th><th>Thẻ</th><th>Trạng thái DB</th></tr></thead>
+              <tbody id="prevPersonRows"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mt-3">
+          <div class="d-flex flex-wrap gap-3 small">
+            <label class="form-check-label"><input type="checkbox" id="optImpPersons" class="form-check-input me-1" checked> Import nhân sự &amp; thẻ</label>
+            <label class="form-check-label"><input type="checkbox" id="optAssignExisting" class="form-check-input me-1" checked> Gán nhân sự vào các Access Group hiện có theo quyền cửa trên thiết bị</label>
+            <label class="form-check-label"><input type="checkbox" id="optImpGroups" class="form-check-input me-1" onchange="toggleImportGroups(this.checked)"> Tạo thêm Access Groups tự động từ thiết bị <span class="text-muted">(mặc định tắt)</span></label>
+            <label class="form-check-label"><input type="checkbox" id="optUpdGroups" class="form-check-input me-1"> Cập nhật nhóm trùng tên</label>
+          </div>
+          <button class="btn btn-success btn-sm" type="button" id="btnCommitDeviceImport" onclick="commitDeviceImport()">
+            <i class="bi bi-check2-circle"></i> Xác nhận Import vào hệ thống (chỉ lưu DB web)
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+{% endif %}
+
+<div class="card">
+  <!-- iVMS-4200 style Toolbar -->
+  <div class="ivms-toolbar">
+    <div class="ivms-toolbar-actions">
+      {% if user_role == 'ADMIN' %}
+      <a href="/access-groups/new" class="btn btn-outline-secondary ivms-btn" id="btnAddGroup">
+        <i class="bi bi-plus-lg"></i> Add
+      </a>
+      <button type="button" class="btn btn-outline-secondary ivms-btn" id="btnBulkDelete" onclick="bulkDeleteSelected()" disabled title="Xóa các nhóm đã tick chọn">
+        <i class="bi bi-trash"></i> Delete
+      </button>
+      <button type="button" class="btn btn-outline-secondary ivms-btn" id="btnApplyAll" onclick="applyAllToDevice()" title="Đẩy toàn bộ nhóm đang chọn (hoặc tất cả nhóm) xuống thiết bị">
+        <i class="bi bi-database-down"></i> Apply All to Device
+      </button>
+      <button type="button" class="btn btn-outline-secondary ivms-btn" id="btnApplyChanges" onclick="applyChangesToDevice()" title="Chỉ đẩy những nhóm có trạng thái To be applied / Apply failed xuống thiết bị">
+        <i class="bi bi-hdd-stack"></i><i class="bi bi-arrow-down-short" style="margin-left:-4px"></i> Apply Changes to Device
+      </button>
+      {% endif %}
+      <button type="button" class="btn btn-outline-secondary ivms-btn" id="btnApplyingStatus" onclick="openApplyingStatusModal()" title="Xem trạng thái & lịch sử Apply xuống thiết bị">
+        <i class="bi bi-arrow-down-circle"></i> Applying Status
+      </button>
+      <span class="small text-muted ms-1 d-none" id="selectedCountLabel"></span>
+    </div>
+
+    {% if user_role == 'ADMIN' %}
+    <div class="dropdown">
+      <button class="btn btn-outline-secondary ivms-btn dropdown-toggle" type="button" data-bs-toggle="dropdown" aria-expanded="false" id="btnDeviceTools">
+        <i class="bi bi-gear"></i> Công cụ thiết bị
+      </button>
+      <ul class="dropdown-menu dropdown-menu-end">
+        <li>
+          <button class="dropdown-item small" type="button" id="btnSyncMembers" onclick="syncMembersFromDevices()">
+            <i class="bi bi-people text-primary me-1"></i> Đồng bộ thành viên từ thiết bị
+          </button>
+        </li>
+        <li>
+          <button class="dropdown-item small" type="button" id="btnRescanDoors" onclick="rescanDoorsFromDevices()">
+            <i class="bi bi-broadcast text-success me-1"></i> Quét &amp; đối chiếu lại cửa
+          </button>
+        </li>
+        <li><hr class="dropdown-divider"></li>
+        <li>
+          <button class="dropdown-item small" type="button" data-bs-toggle="collapse" data-bs-target="#deviceImportPanel" aria-expanded="false">
+            <i class="bi bi-hdd-network text-info me-1"></i> Import từ thiết bị
+          </button>
+        </li>
+      </ul>
+    </div>
+    {% endif %}
+  </div>
+
+  <div class="card-body p-0">
+    <div class="table-responsive">
+      <table class="table table-hover align-middle mb-0 ivms-table">
+        <thead>
+          <tr>
+            <th style="width:42px" class="text-center">
+              <input type="checkbox" class="form-check-input" id="chkSelectAll" onchange="toggleSelectAll(this.checked)" aria-label="Select all">
+            </th>
+            <th class="ivms-sortable" onclick="toggleSortName()">
+              Name <span id="nameSortCaret" class="sort-caret">&#9650;&#9660;</span>
+            </th>
+            <th>Schedule Template</th>
+            <th class="text-center">Number of Persons</th>
+            <th class="text-center">Access Control Points</th>
+            <th>Status</th>
+            <th class="text-center" style="width:90px">Operation</th>
+          </tr>
+        </thead>
+        <tbody id="groupTableBody">
+        {% for r in groups %}
+        {% set g = r.group %}
+        {% set st = r.sync_status %}
+        {% set name_tooltip = (g.description or '') ~ ((' | Cửa: ' ~ r.door_codes_text) if r.door_codes_text else '') %}
+        <tr data-id="{{ g.id }}"
+            data-name="{{ (g.name or '')|lower }}"
+            data-search="{{ ((g.name or '') ~ ' ' ~ (g.description or '') ~ ' ' ~ (r.door_codes_text or '') ~ ' ' ~ (r.member_search_text or ''))|lower }}"
+            data-desc="{{ g.description or '' }}"
+            data-sync-status="{{ st }}">
+          <td class="text-center">
+            <input type="checkbox" class="form-check-input group-row-chk" value="{{ g.id }}" data-name="{{ g.name|e }}" onchange="updateSelectionState()">
+          </td>
+          <td title="{{ name_tooltip|e }}" style="cursor:pointer" onclick="openGroupDetailDrawer({{ g.id }})">
+            <span class="fw-medium text-decoration-none">{{ g.name }}</span>
+            {% if not g.is_active %}<span class="badge bg-secondary ms-1">inactive</span>{% endif %}
+            {% if r.door_codes_text %}
+            <div class="text-muted text-truncate" style="font-size:.73rem;max-width:340px">{{ r.door_codes_text }}</div>
+            {% endif %}
+          </td>
+          <td>{{ r.schedule_template }}</td>
+          <td class="text-center">
+            <button type="button" class="btn btn-sm btn-outline-primary py-0 px-2" onclick="openGroupDetailDrawer({{ g.id }}, 'members')" title="Xem / quản lý thành viên">
+              <i class="bi bi-people"></i> {{ r.member_count }}
+            </button>
+          </td>
+          <td class="text-center" title="{{ r.door_codes_text or 'Chưa gắn cửa' }}">
+            <button type="button" class="btn btn-sm btn-outline-info py-0 px-2" onclick="openGroupDetailDrawer({{ g.id }}, 'doors')" title="Xem danh sách cửa">
+              <i class="bi bi-door-open"></i> {{ r.door_count }}
+            </button>
+          </td>
+          <td title="{{ g.last_apply_message or '' }}">
+            {% if st == 'all_applied' %}
+              <span class="status-all-applied">All applied</span>
+            {% elif st == 'to_be_applied' %}
+              <span class="status-to-be-applied">To be applied</span>
+            {% elif st == 'partially_applied' %}
+              <span class="status-partially-applied">Partially applied</span>
+            {% else %}
+              <span class="status-apply-failed">Apply failed</span>
+            {% endif %}
+          </td>
+          <td class="text-center text-nowrap">
+            <button type="button" class="btn btn-sm btn-link op-edit-btn" onclick="openGroupDetailDrawer({{ g.id }})" title="Xem nhanh chi tiết">
+              <i class="bi bi-eye"></i>
+            </button>
+            <a href="/access-groups/{{ g.id }}/edit" class="op-edit-btn" title="Edit {{ g.name|e }}">
+              <i class="bi bi-pencil-square"></i>
+            </a>
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="7" class="text-center text-muted py-4">Chưa có nhóm truy cập nào</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<!-- Quick Detail Drawer (Offcanvas) -->
+<div class="offcanvas offcanvas-end" tabindex="-1" id="groupDetailDrawer" style="width:620px;max-width:95vw">
+  <div class="offcanvas-header border-bottom">
+    <div>
+      <h5 class="offcanvas-title mb-0" id="drawerGroupName">Chi tiết Access Group</h5>
+      <div class="small text-muted" id="drawerGroupMeta"></div>
+    </div>
+    <button type="button" class="btn-close" data-bs-dismiss="offcanvas"></button>
+  </div>
+  <div class="offcanvas-body d-flex flex-column gap-3">
+    <div id="drawerAlert" class="alert d-none py-2 small mb-0"></div>
+    <div class="d-flex flex-wrap gap-2 align-items-center">
+      {% if user_role == 'ADMIN' %}
+      <button type="button" class="btn btn-primary btn-sm" id="btnDrawerApplyOne" onclick="applyDrawerGroup()">
+        <i class="bi bi-database-down"></i> Apply riêng nhóm này
+      </button>
+      <a href="#" id="drawerEditLink" class="btn btn-outline-secondary btn-sm">
+        <i class="bi bi-pencil-square"></i> Chỉnh sửa đầy đủ (Dual-Pane)
+      </a>
+      {% endif %}
+      <span class="ms-auto small" id="drawerStatusBadge"></span>
+    </div>
+
+    <ul class="nav nav-tabs" role="tablist">
+      <li class="nav-item" role="presentation">
+        <button class="nav-link active" id="drawerTabDoorsBtn" data-bs-toggle="tab" data-bs-target="#drawerTabDoors" type="button">
+          <i class="bi bi-door-open me-1"></i> Cửa (<span id="drawerDoorCnt">0</span>)
+        </button>
+      </li>
+      <li class="nav-item" role="presentation">
+        <button class="nav-link" id="drawerTabMembersBtn" data-bs-toggle="tab" data-bs-target="#drawerTabMembers" type="button">
+          <i class="bi bi-people me-1"></i> Thành viên (<span id="drawerMemberCnt">0</span>)
+        </button>
+      </li>
+    </ul>
+
+    <div class="tab-content flex-grow-1">
+      <div class="tab-pane fade show active" id="drawerTabDoors">
+        <div class="table-responsive">
+          <table class="table table-sm table-striped align-middle mb-0">
+            <thead><tr><th>Mã cửa</th><th>Tên cửa</th><th>Bộ AC</th><th>Trạng thái</th></tr></thead>
+            <tbody id="drawerDoorRows"><tr><td colspan="4" class="text-center text-muted py-3">Đang tải...</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="tab-pane fade" id="drawerTabMembers">
+        {% if user_role == 'ADMIN' %}
+        <div class="input-group input-group-sm mb-2">
+          <input id="drawerQuickAddSearch" class="form-control" placeholder="Tìm nhanh Mã NV / Họ tên để thêm vào nhóm..." onkeydown="if(event.key==='Enter'){searchPersonsForDrawer();event.preventDefault();}">
+          <button class="btn btn-outline-primary" type="button" onclick="searchPersonsForDrawer()"><i class="bi bi-person-plus"></i> Tìm &amp; Thêm</button>
+        </div>
+        <div id="drawerQuickAddResults" class="border rounded p-2 mb-2 d-none small" style="max-height:140px;overflow-y:auto"></div>
+        {% endif %}
+
+        <div class="d-flex flex-wrap gap-2 align-items-center mb-2">
+          <input id="drawerMemberFilter" type="search" class="form-control form-control-sm" style="max-width:220px" placeholder="Lọc thành viên trong nhóm..." oninput="filterDrawerMembers()">
+          {% if user_role == 'ADMIN' %}
+          <button type="button" class="btn btn-outline-danger btn-sm ms-auto" id="btnDrawerRemoveSel" onclick="removeSelectedDrawerMembers()" disabled>
+            <i class="bi bi-person-dash"></i> Gỡ đã chọn
+          </button>
+          {% endif %}
+        </div>
+
+        <div class="table-responsive" style="max-height:420px">
+          <table class="table table-sm table-hover align-middle mb-0">
+            <thead>
+              <tr>
+                {% if user_role == 'ADMIN' %}<th style="width:30px"><input type="checkbox" class="form-check-input" id="drawerChkAll" onchange="toggleDrawerAll(this.checked)"></th>{% endif %}
+                <th>Mã NV</th>
+                <th>Họ tên</th>
+                <th>Phòng ban</th>
+                {% if user_role == 'ADMIN' %}<th style="width:40px"></th>{% endif %}
+              </tr>
+            </thead>
+            <tbody id="drawerMemberRows"><tr><td colspan="5" class="text-center text-muted py-3">Đang tải...</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Applying Status Modal -->
+<div class="modal fade" id="applyingStatusModal" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-xl modal-dialog-scrollable">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title"><i class="bi bi-arrow-down-circle text-primary me-1"></i> Applying Status</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+      </div>
+      <div class="modal-body">
+        <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+          <div class="d-flex flex-wrap gap-2" id="applySummaryBadges">
+            <span class="badge bg-secondary">Đang tải...</span>
+          </div>
+          <button type="button" class="btn btn-sm btn-outline-primary" onclick="loadApplyingStatus()">
+            <i class="bi bi-arrow-clockwise"></i> Làm mới
+          </button>
+        </div>
+
+        <ul class="nav nav-tabs mb-3" role="tablist">
+          <li class="nav-item" role="presentation">
+            <button class="nav-link active" data-bs-toggle="tab" data-bs-target="#tabApplyHistory" type="button" role="tab">
+              Lịch sử tiến trình Apply
+            </button>
+          </li>
+          <li class="nav-item" role="presentation">
+            <button class="nav-link" data-bs-toggle="tab" data-bs-target="#tabGroupStates" type="button" role="tab">
+              Trạng thái hiện tại từng nhóm
+            </button>
+          </li>
+        </ul>
+
+        <div class="tab-content">
+          <div class="tab-pane fade show active" id="tabApplyHistory" role="tabpanel">
+            <div class="table-responsive" style="max-height:420px">
+              <table class="table table-sm table-striped align-middle mb-0">
+                <thead>
+                  <tr>
+                    <th>Tên nhóm</th>
+                    <th>Thiết bị</th>
+                    <th>Tiến độ / Trạng thái</th>
+                    <th>Thời gian</th>
+                    <th>Thông báo chi tiết</th>
+                  </tr>
+                </thead>
+                <tbody id="applyingHistoryRows">
+                  <tr><td colspan="5" class="text-center text-muted py-3">Đang tải...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <div class="tab-pane fade" id="tabGroupStates" role="tabpanel">
+            <div class="table-responsive" style="max-height:420px">
+              <table class="table table-sm table-striped align-middle mb-0">
+                <thead>
+                  <tr>
+                    <th>Tên nhóm</th>
+                    <th class="text-center">Thành viên</th>
+                    <th class="text-center">Cửa</th>
+                    <th>Trạng thái</th>
+                    <th>Lần Apply cuối</th>
+                    <th>Thông báo</th>
+                  </tr>
+                </thead>
+                <tbody id="applyingGroupStateRows">
+                  <tr><td colspan="6" class="text-center text-muted py-3">Đang tải...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal">Đóng</button>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+let CURRENT_PREVIEW = null;
+let NAME_SORT_DIR = 0; // 0 = default, 1 = asc, -1 = desc
+
+function esc(s){if(s==null)return '';return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+function getCsrfToken(){
+  const m = document.cookie.match(/(?:^|;\s*)csrf_token=([^;]+)/);
+  return m ? decodeURIComponent(m[1]) : '';
+}
+function showAlert(msg,type){
+  const el=document.getElementById('pageAlert');
+  el.className='alert alert-'+type+' alert-dismissible fade show';
+  el.innerHTML=esc(msg)+'<button type="button" class="btn-close" data-bs-dismiss="alert"></button>';
+  window.scrollTo({top:0,behavior:'smooth'});
+}
+async function api(url,opts={}){
+  const headers = Object.assign({}, opts.headers || {});
+  if (opts.method && opts.method !== 'GET') {
+    headers['X-CSRF-Token'] = getCsrfToken();
+  }
+  const r=await fetch(url,Object.assign({}, opts, {headers}));
+  let data=null; try{data=await r.json();}catch(e){}
+  if(!r.ok) throw new Error((data&&data.detail)||('HTTP '+r.status)); return data;
+}
+
+// -------- Selection & Toolbar State --------
+function getVisibleCheckboxes(){
+  return Array.from(document.querySelectorAll('#groupTableBody tr[data-id]'))
+    .filter(tr => tr.style.display !== 'none')
+    .map(tr => tr.querySelector('.group-row-chk'))
+    .filter(Boolean);
+}
+
+function getSelectedIds(){
+  return Array.from(document.querySelectorAll('.group-row-chk:checked'))
+    .map(c => parseInt(c.value, 10))
+    .filter(n => !isNaN(n));
+}
+
+function updateSelectionState(){
+  const selected = getSelectedIds();
+  const btnDel = document.getElementById('btnBulkDelete');
+  if (btnDel) btnDel.disabled = selected.length === 0;
+  const lbl = document.getElementById('selectedCountLabel');
+  if (lbl) {
+    if (selected.length > 0) {
+      lbl.textContent = 'Đã chọn ' + selected.length + ' nhóm';
+      lbl.classList.remove('d-none');
+    } else {
+      lbl.textContent = '';
+      lbl.classList.add('d-none');
+    }
+  }
+  const visible = getVisibleCheckboxes();
+  const allChk = document.getElementById('chkSelectAll');
+  if (allChk) {
+    allChk.checked = visible.length > 0 && visible.every(c => c.checked);
+    allChk.indeterminate = visible.some(c => c.checked) && !allChk.checked;
+  }
+}
+
+function toggleSelectAll(checked){
+  getVisibleCheckboxes().forEach(c => { c.checked = !!checked; });
+  updateSelectionState();
+}
+
+// -------- Name Column Sorting --------
+function toggleSortName(){
+  NAME_SORT_DIR = NAME_SORT_DIR === 1 ? -1 : 1;
+  const tbody = document.getElementById('groupTableBody');
+  const rows = Array.from(tbody.querySelectorAll('tr[data-id]'));
+  rows.sort((a, b) => {
+    const na = a.dataset.name || '';
+    const nb = b.dataset.name || '';
+    return NAME_SORT_DIR * na.localeCompare(nb, 'vi');
+  });
+  rows.forEach(r => tbody.appendChild(r));
+  const caret = document.getElementById('nameSortCaret');
+  if (caret) caret.innerHTML = NAME_SORT_DIR === 1 ? '&#9650;' : '&#9660;';
+}
+
+// -------- Bulk Delete / Apply All / Apply Changes / Applying Status --------
+async function bulkDeleteSelected(){
+  const ids = getSelectedIds();
+  if (!ids.length) return;
+  const names = Array.from(document.querySelectorAll('.group-row-chk:checked')).map(c => c.dataset.name || ('#' + c.value));
+  const preview = names.slice(0, 5).join(', ') + (names.length > 5 ? ' ...' : '');
+  if (!confirm('Xóa ' + ids.length + ' Access Group đã chọn (' + preview + ')?\n(Thao tác chỉ xóa trong DB web, không xóa nhân sự hay dữ liệu trên thiết bị)')) return;
+  const btn = document.getElementById('btnBulkDelete');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api('/api/v1/access-groups/bulk-delete', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({group_ids: ids}),
+    });
+    showAlert('Đã xóa ' + (res.deleted || 0) + ' nhóm truy cập.', 'success');
+    setTimeout(() => location.reload(), 800);
+  } catch (e) {
+    showAlert('Lỗi xóa nhóm: ' + e.message, 'danger');
+    updateSelectionState();
+  }
+}
+
+async function applyAllToDevice(){
+  const ids = getSelectedIds();
+  const msg = ids.length
+    ? ('Áp dụng ' + ids.length + ' nhóm đang chọn xuống các thiết bị của nhóm? Thao tác này ghi quyền cửa lên thiết bị.')
+    : 'Chưa tick chọn nhóm riêng lẻ. Bạn có muốn áp dụng TOÀN BỘ các Access Group đang kích hoạt xuống thiết bị không?';
+  if (!confirm(msg)) return;
+  const btn = document.getElementById('btnApplyAll');
+  const orig = btn ? btn.innerHTML : '';
+  if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Applying...'; }
+  try {
+    const res = await api('/api/v1/access-groups/apply-all', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({group_ids: ids.length ? ids : null}),
+    });
+    showAlert(res.message || 'Đã hoàn tất Apply All', res.ok ? 'success' : 'warning');
+    setTimeout(() => location.reload(), 1200);
+  } catch (e) {
+    showAlert('Lỗi Apply All: ' + e.message, 'danger');
+  }
+  if (btn) { btn.disabled = false; btn.innerHTML = orig; }
+}
+
+async function applyChangesToDevice(){
+  const ids = getSelectedIds();
+  const msg = ids.length
+    ? ('Chỉ áp dụng các nhóm có thay đổi (To be applied / Apply failed) trong ' + ids.length + ' nhóm đang chọn xuống thiết bị?')
+    : 'Áp dụng tất cả các nhóm có thay đổi chưa đồng bộ (To be applied / Apply failed) xuống thiết bị? Các nhóm All applied sẽ được bỏ qua.';
+  if (!confirm(msg)) return;
+  const btn = document.getElementById('btnApplyChanges');
+  const orig = btn ? btn.innerHTML : '';
+  if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Applying Changes...'; }
+  try {
+    const res = await api('/api/v1/access-groups/apply-changes', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({group_ids: ids.length ? ids : null}),
+    });
+    showAlert(res.message || 'Đã hoàn tất Apply Changes', res.ok ? 'success' : 'warning');
+    if ((res.total_candidates || 0) > 0) {
+      setTimeout(() => location.reload(), 1200);
+    }
+  } catch (e) {
+    showAlert('Lỗi Apply Changes: ' + e.message, 'danger');
+  }
+  if (btn) { btn.disabled = false; btn.innerHTML = orig; }
+}
+
+function openApplyingStatusModal(){
+  const modalEl = document.getElementById('applyingStatusModal');
+  const modal = bootstrap.Modal.getOrCreateInstance(modalEl);
+  modal.show();
+  loadApplyingStatus();
+}
+
+function formatStatusHtml(st, label){
+  if (st === 'all_applied') return '<span class="status-all-applied">' + esc(label || 'All applied') + '</span>';
+  if (st === 'to_be_applied') return '<span class="status-to-be-applied">' + esc(label || 'To be applied') + '</span>';
+  if (st === 'partially_applied') return '<span class="status-partially-applied">' + esc(label || 'Partially applied') + '</span>';
+  return '<span class="status-apply-failed">' + esc(label || 'Apply failed') + '</span>';
+}
+
+async function loadApplyingStatus(){
+  const histEl = document.getElementById('applyingHistoryRows');
+  const stateEl = document.getElementById('applyingGroupStateRows');
+  const sumEl = document.getElementById('applySummaryBadges');
+  if (histEl) histEl.innerHTML = '<tr><td colspan="5" class="text-center text-muted py-3">Đang tải...</td></tr>';
+  try {
+    const data = await api('/api/v1/access-groups/applying-status?limit=120');
+    const s = data.summary || {};
+    if (sumEl) {
+      sumEl.innerHTML =
+        '<span class="badge bg-primary">Tổng: ' + (s.total || 0) + '</span>' +
+        '<span class="badge bg-success">All applied: ' + (s.all_applied || 0) + '</span>' +
+        '<span class="badge bg-warning text-dark">To be applied: ' + (s.to_be_applied || 0) + '</span>' +
+        '<span class="badge bg-danger">Failed / Partial: ' + ((s.apply_failed || 0) + (s.partially_applied || 0)) + '</span>';
+    }
+    const logs = data.logs || [];
+    if (!logs.length) {
+      histEl.innerHTML = '<tr><td colspan="5" class="text-center text-muted py-4">Chưa có lịch sử Apply xuống thiết bị nào.</td></tr>';
+    } else {
+      histEl.innerHTML = logs.map(l => {
+        const up = String(l.status || '').toUpperCase();
+        const badge = up === 'SUCCESS' ? 'success' : (up === 'PARTIAL' ? 'warning text-dark' : (up === 'FAILED' ? 'danger' : 'secondary'));
+        const ts = (l.created_at || '').replace('T', ' ').slice(0, 19);
+        return '<tr>' +
+          '<td class="fw-medium">' + esc(l.group_name) + '</td>' +
+          '<td class="small">' + esc(l.device_name) + '</td>' +
+          '<td><span class="badge bg-' + badge + '">' + esc(up || '--') + '</span></td>' +
+          '<td class="small text-nowrap font-monospace">' + esc(ts || '--') + '</td>' +
+          '<td class="small">' + esc(l.message) + '</td>' +
+          '</tr>';
+      }).join('');
+    }
+    const groups = data.groups || [];
+    if (stateEl) {
+      stateEl.innerHTML = groups.map(g => {
+        const ts = (g.last_applied_at || '').replace('T', ' ').slice(0, 19) || '--';
+        return '<tr>' +
+          '<td class="fw-medium">' + esc(g.name) + '</td>' +
+          '<td class="text-center">' + (g.member_count || 0) + '</td>' +
+          '<td class="text-center">' + (g.door_count || 0) + '</td>' +
+          '<td>' + formatStatusHtml(g.sync_status, g.sync_status_label) + '</td>' +
+          '<td class="small text-nowrap font-monospace">' + esc(ts) + '</td>' +
+          '<td class="small text-muted">' + esc(g.last_apply_message || '--') + '</td>' +
+          '</tr>';
+      }).join('') || '<tr><td colspan="6" class="text-center text-muted py-3">Không có nhóm</td></tr>';
+    }
+  } catch (e) {
+    if (histEl) histEl.innerHTML = '<tr><td colspan="5" class="text-center text-danger py-3">Lỗi tải trạng thái: ' + esc(e.message) + '</td></tr>';
+  }
+}
+
+// -------- Device Tools --------
+async function rescanDoorsFromDevices(){
+  const btn=document.getElementById('btnRescanDoors');
+  if(btn){ btn.disabled=true; }
+  showAlert('Đang quét chỉ đọc ISAPI 26 thiết bị để đối chiếu cửa...', 'info');
+  try{
+    const res=await api('/api/v1/access-groups/rescan-doors',{
+      method:'POST',headers:{'Content-Type':'application/json'},body:'{}'
+    });
+    showAlert(res.message||'Đã quét & đối chiếu lại cửa từ thiết bị', res.ok?'success':'warning');
+    setTimeout(()=>location.reload(), 1200);
+  }catch(e){showAlert('Lỗi quét ISAPI: '+e.message,'danger');}
+  if(btn){ btn.disabled=false; }
+}
+
+async function syncMembersFromDevices(){
+  if(!confirm('Quét chỉ đọc ISAPI UserInfo/CardInfo/doorRight từ tất cả thiết bị đang online để cập nhật nhân sự và gán thành viên vào các Access Group hiện có? Thao tác này KHÔNG ghi lên thiết bị.')) return;
+  const btn=document.getElementById('btnSyncMembers');
+  if(btn){ btn.disabled=true; }
+  showAlert('Đang quét chỉ đọc ISAPI để đồng bộ thành viên từ thiết bị...', 'info');
+  try{
+    const res=await api('/api/v1/access-groups/sync-members-from-devices',{
+      method:'POST',headers:{'Content-Type':'application/json'},body:'{}'
+    });
+    showAlert(res.message||'Đã đồng bộ thành viên từ thiết bị', res.ok?'success':'warning');
+    setTimeout(()=>location.reload(), 1500);
+  }catch(e){showAlert('Lỗi đồng bộ thành viên: '+e.message,'danger');}
+  if(btn){ btn.disabled=false; }
+}
+
+// -------- Search, Department & Status Filter --------
+(function initDeptFilter(){
+  const sel = document.getElementById('deptFilter');
+  if (!sel) return;
+  const depts = new Set();
+  document.querySelectorAll('#groupTableBody tr[data-desc]').forEach(tr => {
+    const m = (tr.dataset.desc || '').match(/Bộ phận:\s*([^|\]]+)/);
+    if (m) {
+      const d = m[1].trim();
+      tr.dataset.dept = d;
+      depts.add(d);
+    } else {
+      tr.dataset.dept = '';
+    }
+  });
+  Array.from(depts).sort((a, b) => a.localeCompare(b, 'vi')).forEach(d => {
+    const opt = document.createElement('option');
+    opt.value = d;
+    opt.textContent = d;
+    sel.appendChild(opt);
+  });
+})();
+
+function filterGroups(){
+  const q = (document.getElementById('groupSearch')?.value || '').trim().toLowerCase();
+  const dept = document.getElementById('deptFilter')?.value || '';
+  const st = document.getElementById('statusFilter')?.value || '';
+  let visibleCount = 0;
+  document.querySelectorAll('#groupTableBody tr[data-search]').forEach(tr => {
+    const matchQ = !q || (tr.dataset.search || '').includes(q);
+    const matchD = !dept || (tr.dataset.dept || '') === dept;
+    const matchS = !st || (tr.dataset.syncStatus || '') === st;
+    const show = matchQ && matchD && matchS;
+    tr.style.display = show ? '' : 'none';
+    if (show) visibleCount += 1;
+  });
+  const badge = document.getElementById('totalGroupBadge');
+  if (badge) badge.textContent = 'Tổng: ' + visibleCount + ' nhóm';
+  updateSelectionState();
+}
+
+function toggleImportGroups(enabled){
+  const wrap = document.getElementById('prevGroupsWrap');
+  if (wrap) wrap.style.opacity = enabled ? '1' : '0.55';
+  document.querySelectorAll('.prev-grp-chk').forEach(chk => { chk.checked = !!enabled; });
+}
+
+// -------- Import directly from Devices (Read-only ISAPI) --------
+function toggleDevChecks(val){
+  document.querySelectorAll('.dev-scan-chk').forEach(c => { c.checked = !!val; });
+}
+
+function renderPreview(preview, summary){
+  CURRENT_PREVIEW = preview;
+  const box = document.getElementById('devicePreviewBox');
+  const persons = preview.persons || [];
+  const groups = preview.access_groups || [];
+  const existingAssigns = preview.existing_group_assignments || [];
+  const partial = preview.partial_matches || {};
+  const sum = summary || {};
+  if (!persons.length && !groups.length && !existingAssigns.length) {
+    box.classList.add('d-none');
+    return;
+  }
+  box.classList.remove('d-none');
+  document.getElementById('prevPersonCnt').textContent = persons.length;
+  document.getElementById('prevCardCnt').textContent = preview.cards_count || 0;
+  const totalAssigns = sum.member_assignments_total != null ? sum.member_assignments_total : existingAssigns.reduce((a, x) => a + (x.matched_count || 0), 0);
+  const newAssigns = sum.member_assignments_new != null ? sum.member_assignments_new : existingAssigns.reduce((a, x) => a + (x.new_members_count || 0), 0);
+  document.getElementById('prevAssignCnt').textContent = '+' + newAssigns + ' mới / ' + totalAssigns + ' khớp (' + existingAssigns.length + '/' + (sum.total_existing_groups || existingAssigns.length) + ' nhóm)';
+  document.getElementById('prevGroupCnt').textContent = groups.length;
+
+  const exWrap = document.getElementById('prevExistingWrap');
+  if (existingAssigns.length || (partial.total_pairs || 0) > 0) {
+    exWrap.classList.remove('d-none');
+    document.getElementById('prevExistingRows').innerHTML = existingAssigns.map(a =>
+      '<tr>' +
+      '<td><strong>' + esc(a.group_name) + '</strong></td>' +
+      '<td><span class="badge bg-primary">' + a.door_count + '</span></td>' +
+      '<td><span class="badge bg-info text-dark">' + a.matched_count + '</span></td>' +
+      '<td>' + (a.new_members_count > 0 ? '<span class="badge bg-success">+' + a.new_members_count + '</span>' : '<span class="text-muted small">0</span>') + '</td>' +
+      '<td>' + (a.partial_count > 0 ? '<span class="badge bg-warning text-dark">' + a.partial_count + '</span>' : '<span class="text-muted small">0</span>') + '</td>' +
+      '</tr>'
+    ).join('') || '<tr><td colspan="5" class="text-muted text-center small">Không có nhóm hiện có nào khớp đủ toàn bộ cửa</td></tr>';
+    const pNotice = document.getElementById('prevPartialNotice');
+    if ((partial.total_pairs || 0) > 0) {
+      pNotice.classList.remove('d-none');
+      const detailsRows = (partial.by_group || []).map(g =>
+        '<li><strong>' + esc(g.group_name) + '</strong> (' + g.door_count + ' cửa): ' + g.partial_count + ' nhân sự chỉ có một phần cửa trên thiết bị</li>'
+      ).join('');
+      pNotice.innerHTML = '<div class="alert alert-warning py-2 small mb-0"><i class="bi bi-exclamation-triangle"></i> Phát hiện <strong>' + partial.total_pairs + '</strong> trường hợp giao một phần trên <strong>' + partial.groups_affected + '</strong> nhóm nhiều cửa (' + partial.unique_persons + ' nhân sự). Hệ thống <strong>không tự động gán</strong> để tránh mở rộng quyền cửa ngoài ý muốn.<details class="mt-1"><summary>Xem chi tiết theo nhóm</summary><ul class="mb-0 mt-1">' + detailsRows + '</ul></details></div>';
+    } else {
+      pNotice.classList.add('d-none');
+      pNotice.innerHTML = '';
+    }
+  } else {
+    exWrap.classList.add('d-none');
+  }
+
+  const gWrap = document.getElementById('prevGroupsWrap');
+  const impGroupsOn = !!document.getElementById('optImpGroups')?.checked;
+  if (groups.length) {
+    gWrap.classList.remove('d-none');
+    gWrap.style.opacity = impGroupsOn ? '1' : '0.55';
+    document.getElementById('prevGroupRows').innerHTML = groups.map((g, i) => {
+      const doorsText = g.door_summary || (g.doors || []).map(d => (d.device_name || ('#' + d.device_id)) + ':C' + d.door_no).join(', ') || '--';
+      const folderBadge = g.matched_folder ? ' <span class="badge bg-info text-dark">' + esc(g.matched_folder) + '</span>' : '';
+      return '<tr>' +
+        '<td class="text-center"><input type="checkbox" class="form-check-input prev-grp-chk" data-idx="' + i + '" ' + (impGroupsOn ? 'checked' : '') + '></td>' +
+        '<td><input type="text" class="form-control form-control-sm prev-grp-name" data-idx="' + i + '" value="' + esc(g.name) + '">' + folderBadge + '</td>' +
+        '<td class="small">' + esc(doorsText) + '</td>' +
+        '<td><span class="badge bg-primary">' + (g.member_count || (g.member_employee_nos || []).length) + '</span></td>' +
+        '<td><code>' + esc(g.plan_template_no || '1') + '</code></td>' +
+        '</tr>';
+    }).join('');
+  } else { gWrap.classList.add('d-none'); }
+
+  const pWrap = document.getElementById('prevPersonsWrap');
+  if (persons.length) {
+    pWrap.classList.remove('d-none');
+    document.getElementById('prevPersonRows').innerHTML = persons.slice(0, 25).map(p =>
+      '<tr><td class="font-monospace small">' + esc(p.employee_no) + '</td><td>' + esc(p.full_name) + '</td><td class="small">' + esc((p.cards || []).join(', ') || '--') + '</td>' +
+      '<td>' + (p.already_in_db ? '<span class="badge bg-secondary">Đã có</span>' : '<span class="badge bg-success">Mới</span>') + '</td></tr>'
+    ).join('');
+  } else { pWrap.classList.add('d-none'); }
+}
+
+async function previewFromDevices(){
+  const ids = Array.from(document.querySelectorAll('.dev-scan-chk:checked')).map(c => parseInt(c.value, 10));
+  if (!ids.length) { showAlert('Chọn ít nhất 1 thiết bị để quét', 'warning'); return; }
+  const includeTa = document.getElementById('chkIncludeTa').checked;
+  const btn = document.getElementById('btnScanDevices');
+  btn.disabled = true; btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Đang quét chỉ đọc ISAPI...';
+  try {
+    const res = await api('/api/v1/access-groups/import-from-devices/preview', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({device_ids: ids, include_ta_devices: includeTa}),
+    });
+    const sum = res.summary || {};
+    const box = document.getElementById('deviceScanSummary');
+    box.classList.remove('d-none');
+    let html = '<div class="alert alert-info py-2 small mb-2">Đã quét <strong>' + sum.devices_ok + '/' + sum.devices_scanned + '</strong> thiết bị · Phát hiện <strong>' + sum.total_persons_discovered + '</strong> nhân sự (' + sum.new_persons_count + ' mới), <strong>' + sum.total_cards_discovered + '</strong> thẻ · Khớp <strong>' + (sum.member_assignments_total || 0) + '</strong> lượt thành viên (<strong>+' + (sum.member_assignments_new || 0) + '</strong> mới) vào <strong>' + (sum.existing_groups_matched || 0) + '/' + (sum.total_existing_groups || 0) + '</strong> Access Groups hiện có (' + (sum.unique_persons_matched || 0) + ' nhân sự).' + ((sum.partial_matches_count || 0) > 0 ? ' · Giao 1 phần (bỏ qua): <strong>' + sum.partial_matches_count + '</strong>.' : '') + '</div>';
+    html += '<details><summary class="small text-muted">Chi tiết từng thiết bị đã quét</summary><div class="table-responsive mt-2"><table class="table table-sm table-bordered mb-0 small"><thead><tr><th>Thiết bị</th><th>Model</th><th>Trạng thái</th><th>Nhân sự</th><th>Thẻ</th><th>Gom nhóm</th></tr></thead><tbody>' +
+      (res.scanned_devices || []).map(d => '<tr><td>' + esc(d.device_name) + '</td><td>' + esc(d.model || '') + '</td><td>' + (d.ok ? '<span class="badge bg-success">OK</span>' : '<span class="badge bg-danger">' + esc(d.error || 'Lỗi') + '</span>') + '</td><td>' + d.users_found + '</td><td>' + d.cards_found + '</td><td>' + (d.included_in_groups ? 'Có' : 'Chỉ lấy nhân sự') + '</td></tr>').join('') +
+      '</tbody></table></div></details>';
+    box.innerHTML = html;
+    renderPreview(res.preview || {}, sum);
+  } catch(e) { showAlert('Lỗi quét thiết bị: ' + e.message, 'danger'); }
+  btn.disabled = false; btn.innerHTML = '<i class="bi bi-radar"></i> Quét &amp; Xem trước từ thiết bị (Chỉ đọc)';
+}
+
+async function commitDeviceImport(){
+  if (!CURRENT_PREVIEW) return;
+  const selectedGroups = [];
+  const rawGroups = CURRENT_PREVIEW.access_groups || [];
+  document.querySelectorAll('.prev-grp-chk').forEach(chk => {
+    if (!chk.checked) return;
+    const idx = parseInt(chk.dataset.idx, 10);
+    const g = Object.assign({}, rawGroups[idx]);
+    const nameInp = document.querySelector('.prev-grp-name[data-idx="' + idx + '"]');
+    if (nameInp && nameInp.value.trim()) g.name = nameInp.value.trim();
+    selectedGroups.push(g);
+  });
+  const assignExisting = !!document.getElementById('optAssignExisting')?.checked;
+  const payload = {
+    persons: CURRENT_PREVIEW.persons || [],
+    existing_group_assignments: assignExisting ? (CURRENT_PREVIEW.existing_group_assignments || []) : [],
+    access_groups: rawGroups.length ? selectedGroups : [],
+    import_persons: document.getElementById('optImpPersons').checked,
+    assign_existing_groups: assignExisting,
+    import_groups: document.getElementById('optImpGroups').checked,
+    update_existing_groups: document.getElementById('optUpdGroups').checked,
+  };
+  if (!confirm('Lưu dữ liệu đã chọn vào DB web (hikaccess.db)? Thao tác này KHÔNG ghi lên thiết bị.')) return;
+  const btn = document.getElementById('btnCommitDeviceImport');
+  btn.disabled = true; btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Đang lưu...';
+  try {
+    const res = await api('/api/v1/access-groups/import-from-devices/commit', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+    });
+    showAlert(
+      'Đã nhập thành công từ thiết bị: ' +
+      res.persons_created + ' nhân sự mới, ' + res.persons_updated + ' cập nhật, ' +
+      res.cards_added + ' thẻ mới · Gán +' + (res.members_assigned || 0) + ' lượt thành viên mới vào ' +
+      (res.existing_groups_touched || 0) + ' Access Groups hiện có (' +
+      (res.members_already_present || 0) + ' đã tồn tại), ' +
+      res.groups_created + ' nhóm tạo mới, ' + res.groups_updated + ' nhóm cập nhật.',
+      'success'
+    );
+    setTimeout(() => location.reload(), 1400);
+  } catch(e) { showAlert('Lỗi lưu Import: ' + e.message, 'danger'); }
+  btn.disabled = false; btn.innerHTML = '<i class="bi bi-check2-circle"></i> Xác nhận Import vào hệ thống (chỉ lưu DB web)';
+}
+
+if (window.location.hash === '#device-import') {
+  const panel = document.getElementById('deviceImportPanel');
+  if (panel) new bootstrap.Collapse(panel, {show: true});
+}
+
+// -------- Quick Detail Drawer (Offcanvas) --------
+const IS_ADMIN = {{ 'true' if user_role == 'ADMIN' else 'false' }};
+let DRAWER_GROUP_ID = null;
+let DRAWER_GROUP_DATA = null;
+
+function showDrawerAlert(msg, type) {
+  const el = document.getElementById('drawerAlert');
+  if (!el) return;
+  el.className = 'alert alert-' + type + ' py-2 small mb-0';
+  el.textContent = msg;
+}
+
+async function openGroupDetailDrawer(groupId, defaultTab = 'doors') {
+  DRAWER_GROUP_ID = groupId;
+  document.getElementById('drawerAlert').classList.add('d-none');
+  document.getElementById('drawerQuickAddResults')?.classList.add('d-none');
+  const editLink = document.getElementById('drawerEditLink');
+  if (editLink) editLink.href = '/access-groups/' + groupId + '/edit';
+
+  const oc = bootstrap.Offcanvas.getOrCreateInstance(document.getElementById('groupDetailDrawer'));
+  oc.show();
+  if (defaultTab === 'members') {
+    bootstrap.Tab.getOrCreateInstance(document.getElementById('drawerTabMembersBtn')).show();
+  } else {
+    bootstrap.Tab.getOrCreateInstance(document.getElementById('drawerTabDoorsBtn')).show();
+  }
+  await loadGroupDetailDrawer(groupId);
+}
+
+async function loadGroupDetailDrawer(groupId) {
+  document.getElementById('drawerDoorRows').innerHTML = '<tr><td colspan="4" class="text-center text-muted py-3">Đang tải...</td></tr>';
+  document.getElementById('drawerMemberRows').innerHTML = '<tr><td colspan="5" class="text-center text-muted py-3">Đang tải...</td></tr>';
+  try {
+    const g = await api('/api/v1/access-groups/' + groupId);
+    DRAWER_GROUP_DATA = g;
+    document.getElementById('drawerGroupName').textContent = g.name;
+    document.getElementById('drawerGroupMeta').textContent = (g.schedule_template || 'All-Day Authorized') + (g.description ? (' · ' + g.description) : '');
+    document.getElementById('drawerStatusBadge').innerHTML = formatStatusHtml(g.sync_status, g.sync_status_label);
+    document.getElementById('drawerDoorCnt').textContent = String((g.doors || []).length);
+    document.getElementById('drawerMemberCnt').textContent = String((g.members || []).length);
+
+    const doorRows = (g.doors || []).map(d =>
+      '<tr><td class="font-monospace fw-semibold">' + esc(d.door_code || ('C' + d.door_no)) + '</td>' +
+      '<td class="small">' + esc(d.door_label || d.isapi_door_name || ('Cửa ' + d.door_no)) + '</td>' +
+      '<td class="small">' + esc(d.device_name) + ' <span class="text-muted">(' + esc(d.device_host || '') + ')</span></td>' +
+      '<td><span class="badge bg-' + (d.device_online ? 'success' : 'secondary') + '">' + (d.device_online ? 'Online' : 'Offline') + '</span></td></tr>'
+    ).join('');
+    document.getElementById('drawerDoorRows').innerHTML = doorRows || '<tr><td colspan="4" class="text-center text-muted py-3">Nhóm chưa gắn cửa nào</td></tr>';
+
+    renderDrawerMembers();
+  } catch (e) {
+    showDrawerAlert('Lỗi tải chi tiết nhóm: ' + e.message, 'danger');
+  }
+}
+
+function renderDrawerMembers() {
+  const members = (DRAWER_GROUP_DATA && DRAWER_GROUP_DATA.members) || [];
+  const q = (document.getElementById('drawerMemberFilter')?.value || '').trim().toLowerCase();
+  const filtered = members.filter(m => !q || ((m.employee_no + ' ' + m.full_name + ' ' + (m.folder_name || '')).toLowerCase().includes(q)));
+  const tbody = document.getElementById('drawerMemberRows');
+  if (!filtered.length) {
+    tbody.innerHTML = '<tr><td colspan="5" class="text-center text-muted py-3">Không có thành viên nào</td></tr>';
+    updateDrawerRemoveBtn();
+    return;
+  }
+  tbody.innerHTML = filtered.map(m =>
+    '<tr>' +
+    (IS_ADMIN ? '<td><input type="checkbox" class="form-check-input drawer-m-chk" value="' + m.id + '" onchange="updateDrawerRemoveBtn()"></td>' : '') +
+    '<td class="font-monospace small"><a href="/persons/' + m.id + '/edit" class="text-decoration-none">' + esc(m.employee_no) + '</a></td>' +
+    '<td class="small fw-medium">' + esc(m.full_name) + '</td>' +
+    '<td class="small text-muted">' + esc(m.folder_name || '--') + '</td>' +
+    (IS_ADMIN ? '<td class="text-end"><button type="button" class="btn btn-sm btn-link text-danger p-0" title="Gỡ khỏi nhóm" onclick="removeSingleDrawerMember(' + m.id + ')"><i class="bi bi-x-lg"></i></button></td>' : '') +
+    '</tr>'
+  ).join('');
+  updateDrawerRemoveBtn();
+}
+
+function filterDrawerMembers() { renderDrawerMembers(); }
+
+function toggleDrawerAll(checked) {
+  document.querySelectorAll('.drawer-m-chk').forEach(c => { c.checked = !!checked; });
+  updateDrawerRemoveBtn();
+}
+
+function updateDrawerRemoveBtn() {
+  const btn = document.getElementById('btnDrawerRemoveSel');
+  if (btn) btn.disabled = document.querySelectorAll('.drawer-m-chk:checked').length === 0;
+}
+
+async function removeSingleDrawerMember(personId) {
+  if (!DRAWER_GROUP_ID) return;
+  try {
+    await api('/api/v1/access-groups/' + DRAWER_GROUP_ID + '/members/' + personId, {method: 'DELETE'});
+    showDrawerAlert('Đã gỡ thành viên khỏi nhóm', 'success');
+    await loadGroupDetailDrawer(DRAWER_GROUP_ID);
+  } catch (e) { showDrawerAlert('Lỗi: ' + e.message, 'danger'); }
+}
+
+async function removeSelectedDrawerMembers() {
+  if (!DRAWER_GROUP_ID) return;
+  const ids = Array.from(document.querySelectorAll('.drawer-m-chk:checked')).map(c => parseInt(c.value, 10));
+  if (!ids.length) return;
+  try {
+    const res = await api('/api/v1/access-groups/' + DRAWER_GROUP_ID + '/members/remove-bulk', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({person_ids: ids}),
+    });
+    showDrawerAlert('Đã gỡ ' + (res.removed || 0) + ' thành viên khỏi nhóm', 'success');
+    await loadGroupDetailDrawer(DRAWER_GROUP_ID);
+  } catch (e) { showDrawerAlert('Lỗi: ' + e.message, 'danger'); }
+}
+
+async function searchPersonsForDrawer() {
+  const q = (document.getElementById('drawerQuickAddSearch')?.value || '').trim();
+  const box = document.getElementById('drawerQuickAddResults');
+  if (!q) { box.classList.add('d-none'); return; }
+  box.classList.remove('d-none');
+  box.innerHTML = '<div class="text-muted">Đang tìm...</div>';
+  try {
+    const res = await api('/api/v1/persons?per_page=15&q=' + encodeURIComponent(q));
+    const existingIds = new Set(((DRAWER_GROUP_DATA && DRAWER_GROUP_DATA.members) || []).map(m => m.id));
+    const items = (res.items || []).filter(p => !existingIds.has(p.id));
+    if (!items.length) {
+      box.innerHTML = '<div class="text-muted">Không tìm thấy nhân sự mới phù hợp.</div>';
+      return;
+    }
+    box.innerHTML = items.map(p =>
+      '<div class="d-flex justify-content-between align-items-center py-1 border-bottom">' +
+      '<span><code class="me-1">' + esc(p.employee_no) + '</code> ' + esc(p.full_name) + ' <span class="text-muted">(' + esc(p.folder_name || '--') + ')</span></span>' +
+      '<button type="button" class="btn btn-sm btn-outline-success py-0 px-2" onclick="quickAddMemberToDrawer(' + p.id + ')">+ Thêm</button></div>'
+    ).join('');
+  } catch (e) { box.innerHTML = '<div class="text-danger">' + esc(e.message) + '</div>'; }
+}
+
+async function quickAddMemberToDrawer(personId) {
+  if (!DRAWER_GROUP_ID) return;
+  try {
+    await api('/api/v1/access-groups/' + DRAWER_GROUP_ID + '/members', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({person_ids: [personId]}),
+    });
+    showDrawerAlert('Đã thêm thành viên vào nhóm', 'success');
+    await loadGroupDetailDrawer(DRAWER_GROUP_ID);
+    await searchPersonsForDrawer();
+  } catch (e) { showDrawerAlert('Lỗi: ' + e.message, 'danger'); }
+}
+
+async function applyDrawerGroup() {
+  if (!DRAWER_GROUP_ID) return;
+  if (!confirm('Áp dụng riêng Access Group này xuống các bộ điều khiển cửa của nhóm?')) return;
+  const btn = document.getElementById('btnDrawerApplyOne');
+  const orig = btn.innerHTML;
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Applying...';
+  try {
+    const res = await api('/api/v1/access-groups/' + DRAWER_GROUP_ID + '/apply', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}',
+    });
+    showDrawerAlert(res.message || 'Đã áp dụng', res.ok ? 'success' : 'warning');
+    await loadGroupDetailDrawer(DRAWER_GROUP_ID);
+  } catch (e) { showDrawerAlert('Lỗi Apply: ' + e.message, 'danger'); }
+  btn.disabled = false;
+  btn.innerHTML = orig;
+}
+</script>
+{% endblock %}

@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.csrf import require_csrf
 from app.core.database import get_db
 from app.core.deps import require_role
 from app.models.user import User
@@ -19,7 +20,7 @@ async def list_holidays(
     return await holiday_service.get_all(db, year)
 
 
-@router.post("", response_model=HolidayResponse, status_code=status.HTTP_201_CREATED)
+@router.post("", response_model=HolidayResponse, status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_csrf)])
 async def create_holiday(
     body: HolidayCreate,
     request: Request,
@@ -31,7 +32,7 @@ async def create_holiday(
     return h
 
 
-@router.delete("/{holiday_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/{holiday_id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require_csrf)])
 async def delete_holiday(
     holiday_id: int,
     request: Request,

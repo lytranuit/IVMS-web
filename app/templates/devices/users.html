@@ -1,0 +1,91 @@
+{% extends "base.html" %}
+{% block title %}Người dùng trên thiết bị - {{ device.name }}{% endblock %}
+{% block page_title %}Devices · {{ device.name }}{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-3">
+  <h2 class="mb-0"><i class="bi bi-people"></i> {{ device.name }} <span class="text-muted fs-6">{{ device.host }}:{{ device.port }}</span></h2>
+  <div class="d-flex gap-2">
+    <button class="btn btn-outline-secondary btn-sm" onclick="loadUsers()"><i class="bi bi-arrow-clockwise"></i> Tải lại</button>
+    {% if can_write %}
+    <button class="btn btn-outline-info btn-sm" id="btnImport" onclick="importUsers()"><i class="bi bi-download"></i> Nhập vào DB (chỉ đọc thiết bị)</button>
+    {% endif %}
+    <a href="/devices" class="btn btn-outline-secondary btn-sm"><i class="bi bi-arrow-left"></i> Thiết bị</a>
+  </div>
+</div>
+<div id="pageAlert" class="alert d-none"></div>
+<div class="row g-3">
+  <div class="col-lg-7">
+    <div class="card">
+      <div class="card-header"><i class="bi bi-person-lines-fill"></i> Người dùng trên thiết bị (<span id="userCount">...</span>)</div>
+      <div class="card-body p-0">
+        <div class="table-responsive" style="max-height:600px;overflow-y:auto">
+          <table class="table table-sm table-striped mb-0">
+            <thead><tr><th>#</th><th>Mã NV</th><th>Họ tên</th><th>Door right</th><th>Hiệu lực</th></tr></thead>
+            <tbody id="userRows"><tr><td colspan="5" class="text-muted text-center py-3">Đang tải...</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="col-lg-5">
+    <div class="card">
+      <div class="card-header"><i class="bi bi-credit-card-2-front"></i> Thẻ trên thiết bị (<span id="cardCount">...</span>)</div>
+      <div class="card-body p-0">
+        <div class="table-responsive" style="max-height:600px;overflow-y:auto">
+          <table class="table table-sm table-striped mb-0">
+            <thead><tr><th>Mã NV</th><th>Số thẻ</th><th>Loại</th></tr></thead>
+            <tbody id="cardRows"><tr><td colspan="3" class="text-muted text-center py-3">Đang tải...</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+const DEVICE_ID = {{ device.id }};
+function esc(s){if(s==null)return '';return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+function showAlert(msg,type){
+  const el=document.getElementById('pageAlert');
+  el.className='alert alert-'+type+' alert-dismissible fade show';
+  el.innerHTML=esc(msg)+'<button type="button" class="btn-close" data-bs-dismiss="alert"></button>';
+  window.scrollTo({top:0,behavior:'smooth'});
+}
+async function api(url,opts={}){
+  const r=await fetch(url,opts); let data=null; try{data=await r.json();}catch(e){}
+  if(!r.ok) throw new Error((data&&data.detail)||('HTTP '+r.status)); return data;
+}
+async function loadUsers(){
+  document.getElementById('userRows').innerHTML='<tr><td colspan="5" class="text-muted text-center py-3">Đang tải...</td></tr>';
+  document.getElementById('cardRows').innerHTML='<tr><td colspan="3" class="text-muted text-center py-3">Đang tải...</td></tr>';
+  try{
+    const data=await api('/api/v1/devices/'+DEVICE_ID+'/users');
+    const users=data.users||[];
+    const cards=data.cards||[];
+    document.getElementById('userCount').textContent=users.length;
+    document.getElementById('cardCount').textContent=cards.length;
+    document.getElementById('userRows').innerHTML = users.length ? users.map((u,i)=>{
+      const valid=u.Valid||{};
+      return '<tr><td>'+(i+1)+'</td><td class="font-monospace">'+esc(u.employeeNo||u.employeeNoString||'')+'</td><td>'+esc(u.name||'')+'</td><td>'+esc(u.doorRight||'--')+'</td><td class="small">'+esc(valid.beginTime||'')+' → '+esc(valid.endTime||'')+'</td></tr>';
+    }).join('') : '<tr><td colspan="5" class="text-muted text-center py-3">Không có người dùng hoặc thiết bị không hỗ trợ</td></tr>';
+    document.getElementById('cardRows').innerHTML = cards.length ? cards.map(c=>'<tr><td class="font-monospace small">'+esc(c.employeeNo||c.employeeNoString||'')+'</td><td>'+esc(c.cardNo||'')+'</td><td class="small">'+esc(c.cardType||'')+'</td></tr>').join('') : '<tr><td colspan="3" class="text-muted text-center py-3">Không có thẻ</td></tr>';
+  }catch(e){
+    document.getElementById('userRows').innerHTML='<tr><td colspan="5" class="text-danger text-center py-3">Lỗi: '+esc(e.message)+'</td></tr>';
+    document.getElementById('cardRows').innerHTML='<tr><td colspan="3" class="text-muted text-center py-3">--</td></tr>';
+  }
+}
+async function importUsers(){
+  if(!confirm('Đọc người dùng và thẻ từ thiết bị và nhập vào DB? (chỉ đọc, không ghi gì lên thiết bị)')) return;
+  const btn=document.getElementById('btnImport');
+  btn.disabled=true; btn.innerHTML='<span class="spinner-border spinner-border-sm"></span> Đang nhập...';
+  try{
+    const res=await api('/api/v1/devices/'+DEVICE_ID+'/import-users',{method:'POST'});
+    if(res.error) showAlert(res.error,'warning');
+    else showAlert('Đã nhập: '+(res.created||0)+' mới, '+(res.updated||0)+' cập nhật, '+(res.cards_added||0)+' thẻ mới. '+(res.message||''),'success');
+  }catch(e){showAlert('Lỗi: '+e.message,'danger');}
+  btn.disabled=false; btn.innerHTML='<i class="bi bi-download"></i> Nhập vào DB (chỉ đọc thiết bị)';
+}
+loadUsers();
+</script>
+{% endblock %}

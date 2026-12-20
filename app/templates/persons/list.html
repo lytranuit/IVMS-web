@@ -1,0 +1,1328 @@
+{% extends "base.html" %}
+{% block title %}Persons - Hik Access System{% endblock %}
+{% block page_title %}Persons{% endblock %}
+{% block head_extra %}
+<style>
+  .split-card {
+    border-radius: .6rem;
+    overflow: hidden;
+  }
+  .org-toolbar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: .3rem;
+    padding: .5rem .65rem;
+    border-bottom: 1px solid var(--bs-border-color);
+  }
+  .org-toolbar .btn {
+    padding: .24rem .48rem;
+    font-size: .78rem;
+  }
+  .org-search-wrap {
+    padding: .5rem .65rem .35rem .65rem;
+  }
+  .org-sub-toggle {
+    padding: .3rem .65rem .5rem .65rem;
+    border-bottom: 1px solid var(--bs-border-color);
+  }
+  .org-sub-toggle .form-check-input {
+    border-color: #dc3545;
+    cursor: pointer;
+  }
+  .org-sub-toggle .form-check-input:checked {
+    background-color: #dc3545;
+    border-color: #dc3545;
+  }
+  .org-sub-toggle .form-check-label {
+    font-size: .8rem;
+    font-weight: 500;
+    cursor: pointer;
+    user-select: none;
+  }
+  .folder-item {
+    border-radius: .35rem;
+    padding: .32rem .42rem;
+    margin-bottom: 2px;
+    font-size: .84rem;
+    transition: background-color .12s ease;
+  }
+  .folder-item:hover {
+    background: rgba(var(--bs-primary-rgb), .1);
+  }
+  .folder-item.active {
+    background: rgba(220, 53, 69, .15);
+    border-left: 3px solid #dc3545;
+    font-weight: 600;
+  }
+  .folder-chevron {
+    width: 18px;
+    height: 18px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 0;
+    background: transparent;
+    color: var(--bs-secondary-color);
+    padding: 0;
+    font-size: .72rem;
+    cursor: pointer;
+  }
+  .folder-chevron:hover {
+    color: var(--bs-body-color);
+  }
+  .person-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: .35rem;
+    padding: .55rem .75rem;
+    border-bottom: 1px solid var(--bs-border-color);
+  }
+  .person-toolbar .btn {
+    font-size: .82rem;
+    padding: .3rem .62rem;
+    display: inline-flex;
+    align-items: center;
+    gap: .3rem;
+  }
+  .person-filters {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: .45rem;
+    padding: .5rem .75rem;
+    border-bottom: 1px solid var(--bs-border-color);
+    background: rgba(var(--bs-secondary-rgb), .05);
+  }
+  .person-avatar {
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
+    object-fit: cover;
+    border: 1px solid var(--bs-border-color);
+    flex-shrink: 0;
+  }
+  .person-initials {
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: .74rem;
+    font-weight: 700;
+    background: rgba(var(--bs-primary-rgb), .18);
+    color: var(--bs-primary);
+    flex-shrink: 0;
+  }
+  .sortable-th {
+    cursor: pointer;
+    user-select: none;
+    white-space: nowrap;
+  }
+  .sortable-th:hover {
+    color: var(--bs-primary);
+  }
+  .sort-arrow {
+    font-size: .7rem;
+    opacity: .6;
+    margin-left: 2px;
+  }
+  .validity-ok {
+    color: #22c55e;
+    background: rgba(34, 197, 94, .12);
+    border: 1px solid rgba(34, 197, 94, .3);
+    font-weight: 600;
+    font-size: .74rem;
+    padding: .2rem .5rem;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+  .validity-expired {
+    color: #ef4444;
+    background: rgba(239, 68, 68, .12);
+    border: 1px solid rgba(239, 68, 68, .3);
+    font-weight: 600;
+    font-size: .74rem;
+    padding: .2rem .5rem;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+  .card-pill {
+    font-family: var(--bs-font-monospace);
+    font-size: .74rem;
+    padding: .16rem .42rem;
+    border-radius: .3rem;
+    background: rgba(var(--bs-secondary-rgb), .18);
+    display: inline-block;
+  }
+  .person-table thead th {
+    font-size: .8rem;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .person-table tbody td {
+    font-size: .84rem;
+    vertical-align: middle;
+  }
+  .assign-group-list {
+    max-height: 300px;
+    overflow-y: auto;
+    border: 1px solid var(--bs-border-color);
+    border-radius: .4rem;
+    padding: .35rem;
+  }
+</style>
+{% endblock %}
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+  <div class="d-flex align-items-center gap-2">
+    <h2 class="mb-0"><i class="bi bi-people"></i> Person Management</h2>
+    <span class="badge bg-primary" id="headerTotalBadge">{{ total_persons }} nhân sự</span>
+  </div>
+  <div class="small text-muted">
+    <span id="currentFolderLabel" class="fw-semibold text-body">Tất cả nhân sự</span>
+    <span id="subOrgModeBadge" class="badge bg-secondary-subtle text-secondary-emphasis ms-1 d-none"></span>
+  </div>
+</div>
+
+<div id="pageAlert" class="alert d-none"></div>
+
+<div class="row g-3">
+  <!-- LEFT PANE: Organization Tree -->
+  <div class="col-lg-3">
+    <div class="card split-card h-100">
+      <div class="org-toolbar">
+        {% if user_role == 'ADMIN' %}
+        <button class="btn btn-outline-secondary" type="button" id="btnAddFolder" onclick="openFolderModal('create')" title="Thêm thư mục con/gốc">
+          <i class="bi bi-plus-lg"></i> Add
+        </button>
+        <button class="btn btn-outline-secondary" type="button" id="btnEditFolder" onclick="openFolderModal('edit')" disabled title="Đổi tên / chuyển thư mục cha">
+          <i class="bi bi-pencil"></i> Edit
+        </button>
+        <button class="btn btn-outline-secondary" type="button" id="btnDeleteFolder" onclick="deleteSelectedFolder()" disabled title="Xóa thư mục đang chọn">
+          <i class="bi bi-x-lg"></i> Delete
+        </button>
+        {% else %}
+        <span class="small fw-semibold text-muted"><i class="bi bi-diagram-2"></i> Organization</span>
+        {% endif %}
+        <div class="ms-auto btn-group btn-group-sm">
+          <button class="btn btn-outline-secondary" type="button" onclick="expandCollapseAll(true)" title="Mở rộng toàn bộ cây">
+            <i class="bi bi-arrows-expand"></i>
+          </button>
+          <button class="btn btn-outline-secondary" type="button" onclick="expandCollapseAll(false)" title="Thu gọn cây">
+            <i class="bi bi-arrows-collapse"></i>
+          </button>
+        </div>
+      </div>
+
+      <div class="org-search-wrap">
+        <div class="input-group input-group-sm">
+          <input id="folderSearch" type="search" class="form-control" placeholder="Tìm phòng ban / tổ chức..." oninput="renderTree()" aria-label="Search folders">
+          <span class="input-group-text"><i class="bi bi-search"></i></span>
+        </div>
+      </div>
+
+      <div class="org-sub-toggle">
+        <div class="form-check m-0" title="Hiển thị nhân sự trong cả các thư mục con của thư mục đang chọn">
+          <input class="form-check-input" type="checkbox" id="chkIncludeSubfolders" checked onchange="toggleIncludeSubfolders(this.checked)">
+          <label class="form-check-label" for="chkIncludeSubfolders">
+            Show Persons in Sub Organization
+          </label>
+        </div>
+      </div>
+
+      <div class="card-body p-2" id="folderTree" style="max-height:640px;overflow-y:auto"></div>
+    </div>
+  </div>
+
+  <!-- RIGHT PANE: Toolbar + Smart Filters + Person Table -->
+  <div class="col-lg-9">
+    <div class="card split-card">
+      <!-- iVMS-4200 Action Toolbar -->
+      <div class="person-toolbar">
+        {% if user_role in ('ADMIN', 'HR') %}
+        <a href="/persons/new" class="btn btn-primary" id="btnAddPerson">
+          <i class="bi bi-person-plus"></i> Add
+        </a>
+        <button class="btn btn-outline-danger" type="button" id="btnBulkDelete" onclick="openBulkDeleteModal()" disabled>
+          <i class="bi bi-trash"></i> Delete
+        </button>
+        <button class="btn btn-outline-secondary" type="button" id="btnBulkFolder" onclick="openBulkFolderModal()" disabled>
+          <i class="bi bi-folder-symlink"></i> Change Organization
+        </button>
+        <button class="btn btn-outline-secondary" type="button" id="btnBulkGroup" onclick="openBulkGroupModal()" disabled>
+          <i class="bi bi-key"></i> Assign Access Group
+        </button>
+        <button class="btn btn-outline-info" type="button" id="btnGetFromDevice" onclick="openGetFromDeviceModal()">
+          <i class="bi bi-download"></i> Get from Device
+        </button>
+        {% endif %}
+
+        <div class="dropdown">
+          <button class="btn btn-outline-secondary dropdown-toggle" type="button" data-bs-toggle="dropdown" aria-expanded="false">
+            <i class="bi bi-arrow-left-right"></i> Import / Export
+          </button>
+          <ul class="dropdown-menu">
+            <li>
+              <a class="dropdown-item small" href="#" onclick="exportFilteredCsv();return false;">
+                <i class="bi bi-file-earmark-spreadsheet text-success me-1"></i> Export CSV (danh sách đang lọc)
+              </a>
+            </li>
+            {% if user_role in ('ADMIN', 'HR') %}
+            <li><hr class="dropdown-divider"></li>
+            <li>
+              <a class="dropdown-item small" href="/api/v1/persons/import-template.csv">
+                <i class="bi bi-file-earmark-arrow-down text-info me-1"></i> Tải file mẫu CSV
+              </a>
+            </li>
+            <li>
+              <button class="dropdown-item small" type="button" onclick="openImportCsvModal()">
+                <i class="bi bi-upload text-primary me-1"></i> Import nhân sự từ CSV
+              </button>
+            </li>
+            {% endif %}
+          </ul>
+        </div>
+
+        <span class="badge bg-warning text-dark ms-auto d-none" id="selectedBadge">0 đã chọn</span>
+      </div>
+
+      <!-- Smart Search & Filter Bar -->
+      <div class="person-filters">
+        <div class="input-group input-group-sm" style="max-width:250px">
+          <span class="input-group-text"><i class="bi bi-search"></i></span>
+          <input id="searchBox" type="search" class="form-control" placeholder="Mã NV, Họ tên, Số thẻ, SĐT..." onkeydown="if(event.key==='Enter'){loadPersons(1)}">
+        </div>
+
+        <select id="filterGroup" class="form-select form-select-sm" style="width:auto;max-width:200px" onchange="loadPersons(1)" title="Lọc theo Access Group">
+          <option value="">Tất cả Access Group</option>
+          {% for g in groups %}
+          <option value="{{ g.id }}">{{ g.name }}</option>
+          {% endfor %}
+        </select>
+
+        <select id="filterCredential" class="form-select form-select-sm" style="width:auto" onchange="loadPersons(1)" title="Lọc theo thông tin xác thực">
+          <option value="">Tất cả xác thực</option>
+          <option value="has_card">Có thẻ từ</option>
+          <option value="no_card">Chưa có thẻ</option>
+          <option value="has_fp">Có vân tay</option>
+          <option value="no_fp">Chưa có vân tay</option>
+          <option value="has_face">Có ảnh khuôn mặt</option>
+          <option value="no_face">Chưa có ảnh mặt</option>
+        </select>
+
+        <select id="filterValidity" class="form-select form-select-sm" style="width:auto" onchange="loadPersons(1)" title="Lọc theo hiệu lực">
+          <option value="">Tất cả hiệu lực</option>
+          <option value="not_expired">Not Expired</option>
+          <option value="expired">Expired</option>
+        </select>
+
+        <select id="perPageSelect" class="form-select form-select-sm" style="width:auto" onchange="loadPersons(1)" title="Số dòng / trang">
+          <option value="25" selected>25 / trang</option>
+          <option value="50">50 / trang</option>
+          <option value="100">100 / trang</option>
+          <option value="200">200 / trang</option>
+        </select>
+
+        <button class="btn btn-sm btn-primary" type="button" onclick="loadPersons(1)">Lọc</button>
+        <button class="btn btn-sm btn-outline-secondary" type="button" onclick="resetFilters()" title="Xóa bộ lọc"><i class="bi bi-arrow-counterclockwise"></i></button>
+      </div>
+
+      <!-- Table -->
+      <div class="card-body p-0">
+        <div class="table-responsive">
+          <table class="table table-hover table-striped mb-0 align-middle person-table">
+            <thead>
+              <tr>
+                <th style="width:36px" class="text-center">
+                  <input type="checkbox" class="form-check-input" id="chkSelectAll" onchange="toggleSelectAll(this.checked)" aria-label="Select all">
+                </th>
+                <th class="sortable-th" onclick="toggleSort('employee_no')">Person ID <span class="sort-arrow" id="sort_employee_no"></span></th>
+                <th class="sortable-th" onclick="toggleSort('full_name')">Name <span class="sort-arrow" id="sort_full_name"></span></th>
+                <th class="sortable-th" onclick="toggleSort('folder_name')">Organization <span class="sort-arrow" id="sort_folder_name"></span></th>
+                <th>Card</th>
+                <th class="text-center">Fingerprint</th>
+                <th class="text-center">Face</th>
+                <th class="text-center">Access Groups</th>
+                <th>Validity Status</th>
+                <th class="text-end">Operation</th>
+              </tr>
+            </thead>
+            <tbody id="personRows">
+              <tr><td colspan="10" class="text-center text-muted py-4">Đang tải danh sách nhân sự...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card-footer d-flex flex-wrap justify-content-between align-items-center gap-2">
+        <span class="small text-muted" id="pagerInfo"></span>
+        <div class="btn-group btn-group-sm">
+          <button class="btn btn-outline-secondary" id="firstPage" onclick="loadPersons(1)">&laquo;&laquo;</button>
+          <button class="btn btn-outline-secondary" id="prevPage" onclick="loadPersons(currentPage - 1)">&laquo;</button>
+          <button class="btn btn-outline-secondary disabled" id="pageIndicator">1 / 1</button>
+          <button class="btn btn-outline-secondary" id="nextPage" onclick="loadPersons(currentPage + 1)">&raquo;</button>
+          <button class="btn btn-outline-secondary" id="lastPage" onclick="loadPersons(currentPages)">&raquo;&raquo;</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: Add / Edit Organization Folder -->
+<div class="modal fade" id="folderModal" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="folderModalTitle"><i class="bi bi-folder-plus text-warning me-1"></i> Organization</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="folderModalMode" value="create">
+        <input type="hidden" id="folderModalId" value="">
+        <div class="mb-3">
+          <label class="form-label small fw-semibold">Tên phòng ban / thư mục *</label>
+          <input id="folderModalName" class="form-control form-control-sm" placeholder="Ví dụ: Phòng Kiểm nghiệm">
+        </div>
+        <div class="mb-2">
+          <label class="form-label small fw-semibold">Thư mục cha (Parent Organization)</label>
+          <select id="folderModalParent" class="form-select form-select-sm"></select>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal">Hủy</button>
+        <button type="button" class="btn btn-primary btn-sm" onclick="submitFolderModal()"><i class="bi bi-check-lg"></i> Lưu</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: Bulk Delete Persons -->
+<div class="modal fade" id="bulkDeleteModal" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title text-danger"><i class="bi bi-exclamation-triangle me-1"></i> Xác nhận xóa nhân sự</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+      </div>
+      <div class="modal-body">
+        <p class="mb-2">Bạn chắc chắn muốn xóa <strong id="bulkDeleteCount">0</strong> nhân sự đã chọn khỏi cơ sở dữ liệu?</p>
+        {% if user_role == 'ADMIN' %}
+        <div class="form-check border rounded p-2 bg-danger-subtle">
+          <input class="form-check-input" type="checkbox" id="chkDeleteOnDevices">
+          <label class="form-check-label small fw-semibold" for="chkDeleteOnDevices">
+            Đồng thời xóa nhân sự này khỏi tất cả thiết bị AC (thu hồi hoàn toàn trên phần cứng)
+          </label>
+        </div>
+        {% endif %}
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal">Hủy</button>
+        <button type="button" class="btn btn-danger btn-sm" id="btnConfirmBulkDelete" onclick="confirmBulkDelete()">
+          <i class="bi bi-trash"></i> Xóa ngay
+        </button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: Bulk Change Organization -->
+<div class="modal fade" id="bulkFolderModal" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title"><i class="bi bi-folder-symlink text-primary me-1"></i> Change Organization</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+      </div>
+      <div class="modal-body">
+        <p class="small text-muted mb-2">Chuyển <strong id="bulkFolderCount">0</strong> nhân sự đã chọn sang thư mục:</p>
+        <select id="bulkFolderSelect" class="form-select form-select-sm"></select>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal">Hủy</button>
+        <button type="button" class="btn btn-primary btn-sm" onclick="confirmBulkFolder()">Chuyển ngay</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: Bulk Assign Access Groups -->
+<div class="modal fade" id="bulkGroupModal" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-lg modal-dialog-centered">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title"><i class="bi bi-key text-primary me-1"></i> Assign Access Group</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+      </div>
+      <div class="modal-body">
+        <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+          <span class="small">Gán <strong id="bulkGroupPersonCount">0</strong> nhân sự đã chọn vào các Access Group:</span>
+          <input id="bulkGroupSearch" type="search" class="form-control form-control-sm" style="max-width:260px" placeholder="Tìm nhanh trong 54 nhóm cửa..." oninput="filterBulkGroupList()">
+        </div>
+        <div class="assign-group-list" id="bulkGroupList">
+          {% for g in groups %}
+          <label class="d-flex align-items-start gap-2 p-1 rounded border-bottom small bulk-grp-item" data-search="{{ (g.name ~ ' ' ~ (g.door_codes_text or ''))|lower }}" style="cursor:pointer">
+            <input type="checkbox" class="form-check-input bulk-grp-chk mt-1" value="{{ g.id }}">
+            <span>
+              <span class="fw-semibold">{{ g.name }}</span>
+              <span class="badge bg-secondary ms-1">{{ g.door_count }} cửa</span>
+              {% if g.door_codes_text %}<div class="text-muted" style="font-size:.75rem">{{ g.door_codes_text }}</div>{% endif %}
+            </span>
+          </label>
+          {% endfor %}
+        </div>
+        <div class="d-flex flex-wrap gap-3 mt-3">
+          <div class="form-check">
+            <input class="form-check-input" type="checkbox" id="chkBulkGroupSync" checked>
+            <label class="form-check-label small fw-semibold text-primary" for="chkBulkGroupSync">
+              <i class="bi bi-lightning-charge"></i> Đồng bộ ngay xuống thiết bị AC
+            </label>
+          </div>
+          <div class="form-check">
+            <input class="form-check-input" type="checkbox" id="chkBulkGroupReplace">
+            <label class="form-check-label small" for="chkBulkGroupReplace">
+              Thay thế toàn bộ nhóm cũ (thay vì gán thêm)
+            </label>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal">Hủy</button>
+        <button type="button" class="btn btn-primary btn-sm" id="btnConfirmBulkGroup" onclick="confirmBulkGroup()">
+          <i class="bi bi-check2-circle"></i> Gán quyền
+        </button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: Get from Device (Persons + Cards + Fingerprints) -->
+<div class="modal fade" id="getFromDeviceModal" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-lg modal-dialog-centered modal-dialog-scrollable">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title"><i class="bi bi-download text-info me-1"></i> Đồng bộ từ thiết bị (Nhân sự + Thẻ + Vân tay)</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+      </div>
+      <div class="modal-body">
+        <div class="alert alert-info py-2 small mb-3">
+          <i class="bi bi-shield-check"></i> <strong>100% Chỉ đọc (Read-only ISAPI):</strong> Kéo dữ liệu Nhân sự, Thẻ từ và Dấu vân tay từ thiết bị về phần mềm — tuyệt đối không ghi đè hay xóa dữ liệu trên thiết bị.
+        </div>
+
+        <div class="row g-3 mb-3">
+          <div class="col-md-6">
+            <label class="form-label small fw-semibold">Dữ liệu cần đồng bộ</label>
+            <div class="border rounded p-2 d-flex flex-column gap-1">
+              <label class="form-check small m-0">
+                <input class="form-check-input" type="checkbox" id="chkImpPersons" checked>
+                <span class="form-check-label">Đồng bộ Nhân sự (<code>UserInfo</code>)</span>
+              </label>
+              <label class="form-check small m-0">
+                <input class="form-check-input" type="checkbox" id="chkImpCards" checked>
+                <span class="form-check-label">Đồng bộ Thẻ từ (<code>CardInfo</code>)</span>
+              </label>
+              <label class="form-check small m-0">
+                <input class="form-check-input" type="checkbox" id="chkImpFingerprints" checked>
+                <span class="form-check-label">Đồng bộ Dấu vân tay (<code>FingerPrintUpload</code>)</span>
+              </label>
+            </div>
+          </div>
+          <div class="col-md-6">
+            <label class="form-label small fw-semibold">Thư mục lưu nhân sự mới</label>
+            <select id="impTargetFolder" class="form-select form-select-sm mb-2"></select>
+            <div class="small text-muted">Nhân sự đã có trong DB sẽ giữ nguyên thư mục hiện tại.</div>
+          </div>
+        </div>
+
+        <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+          <label class="form-label small fw-semibold mb-0">Chọn thiết bị nguồn ({{ devices|length }} thiết bị):</label>
+          <div class="btn-group btn-group-sm">
+            <button type="button" class="btn btn-outline-secondary" onclick="selectImpDevices('all')">Tất cả Online</button>
+            <button type="button" class="btn btn-outline-primary" onclick="selectImpDevices('terminals')">Máy chấm công / Vân tay</button>
+            <button type="button" class="btn btn-outline-secondary" onclick="selectImpDevices('none')">Bỏ chọn</button>
+          </div>
+        </div>
+        <div class="row g-1 border rounded p-2" style="max-height:240px;overflow-y:auto">
+          {% for d in devices %}
+          {% set is_term = (d.door_count == 0) or ('K1A' in (d.model or '')|upper) or ('K1T' in (d.model or '')|upper) %}
+          <div class="col-md-6">
+            <label class="d-flex align-items-center gap-2 small p-1 rounded" style="cursor:pointer">
+              <input type="checkbox" class="form-check-input imp-dev-chk m-0" value="{{ d.id }}"
+                data-online="{{ '1' if d.is_online else '0' }}"
+                data-terminal="{{ '1' if is_term else '0' }}"
+                {% if d.is_active and d.is_online %}checked{% endif %}>
+              <span class="badge bg-{{ 'success' if d.is_online else 'secondary' }}" style="width:8px;height:8px;padding:0;border-radius:50%"></span>
+              <span class="text-truncate">
+                <strong>{{ d.name }}</strong> <span class="text-muted">({{ d.host }})</span>
+                {% if is_term %}<span class="badge bg-info text-dark">FP/T&amp;A</span>{% else %}<span class="badge bg-secondary">{{ d.door_count }}C</span>{% endif %}
+              </span>
+            </label>
+          </div>
+          {% endfor %}
+        </div>
+
+        <div id="getFromDeviceResult" class="mt-3 d-none"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal">Đóng</button>
+        <button type="button" class="btn btn-info btn-sm" id="btnRunGetFromDevice" onclick="runGetFromDevice()">
+          <i class="bi bi-cloud-download"></i> Bắt đầu kéo dữ liệu
+        </button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: Import CSV -->
+<div class="modal fade" id="importCsvModal" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title"><i class="bi bi-file-earmark-arrow-up text-primary me-1"></i> Import nhân sự từ CSV</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+      </div>
+      <div class="modal-body">
+        <p class="small text-muted mb-2">
+          Hỗ trợ các cột: <code>employee_no</code>, <code>full_name</code>, <code>gender</code>, <code>organization</code>, <code>cards</code> (cách nhau bằng <code>;</code>), <code>phone</code>, <code>email</code>, <code>status</code>, <code>validity_start</code>, <code>validity_end</code>, <code>access_groups</code>, <code>note</code>.
+        </p>
+        <input type="file" id="csvFileInput" class="form-control form-control-sm mb-2" accept=".csv,text/csv">
+        <div id="csvImportResult" class="small d-none"></div>
+      </div>
+      <div class="modal-footer">
+        <a href="/api/v1/persons/import-template.csv" class="btn btn-outline-secondary btn-sm me-auto"><i class="bi bi-download"></i> File mẫu</a>
+        <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal">Đóng</button>
+        <button type="button" class="btn btn-primary btn-sm" id="btnSubmitCsv" onclick="submitCsvImport()">Import ngay</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: Person Access Groups & Doors Summary Popup -->
+<div class="modal fade" id="personAccessModal" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-lg modal-dialog-centered modal-dialog-scrollable">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="personAccessTitle"><i class="bi bi-door-open text-info me-1"></i> Quyền ra vào</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+      </div>
+      <div class="modal-body" id="personAccessBody">
+        <div class="text-center text-muted py-3">Đang tải...</div>
+      </div>
+      <div class="modal-footer">
+        <a href="#" id="personAccessEditLink" class="btn btn-outline-primary btn-sm"><i class="bi bi-pencil"></i> Sửa phân quyền</a>
+        <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal">Đóng</button>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+const USER_ROLE = "{{ user_role }}";
+const CAN_WRITE = USER_ROLE === 'ADMIN' || USER_ROLE === 'HR';
+const SUB_ORG_STORAGE_KEY = 'hik_persons_include_subfolders';
+let folderTreeData = {{ folder_tree|tojson }};
+let unclassifiedCount = {{ unclassified_count }};
+let totalPersonsCount = {{ total_persons }};
+let collapsedFolders = new Set();
+let currentFolderId = null;
+let currentUnassigned = false;
+let includeSubfolders = true;
+let currentPage = 1;
+let currentPages = 1;
+let sortBy = 'id';
+let sortDir = 'desc';
+let singleDeleteTargetId = null;
+
+try {
+  const savedSub = localStorage.getItem(SUB_ORG_STORAGE_KEY);
+  if (savedSub === 'false') includeSubfolders = false;
+  else if (savedSub === 'true') includeSubfolders = true;
+} catch (e) {}
+const subChkEl = document.getElementById('chkIncludeSubfolders');
+if (subChkEl) subChkEl.checked = includeSubfolders;
+
+function esc(s) { if (s == null) return ''; return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+function getCsrfToken() {
+  const m = document.cookie.match(/(?:^|;\s*)csrf_token=([^;]+)/);
+  return m ? decodeURIComponent(m[1]) : '';
+}
+function showAlert(msg, type) {
+  const el = document.getElementById('pageAlert');
+  el.className = 'alert alert-' + type + ' alert-dismissible fade show';
+  el.innerHTML = esc(msg) + '<button type="button" class="btn-close" data-bs-dismiss="alert"></button>';
+}
+async function api(url, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {});
+  if (opts.method && opts.method !== 'GET') headers['X-CSRF-Token'] = getCsrfToken();
+  const r = await fetch(url, Object.assign({}, opts, {headers}));
+  let data = null;
+  try { data = await r.json(); } catch (e) {}
+  if (!r.ok) throw new Error((data && data.detail) || ('HTTP ' + r.status));
+  return data;
+}
+
+// ---------- Organization Tree ----------
+function flattenFolders(nodes, out = []) {
+  for (const n of nodes || []) {
+    out.push(n);
+    flattenFolders(n.children || [], out);
+  }
+  return out;
+}
+
+function populateFolderSelect(selectEl, includeRootLabel, excludeId = null) {
+  if (!selectEl) return;
+  const flat = flattenFolders(folderTreeData);
+  let html = '<option value="">' + esc(includeRootLabel) + '</option>';
+  flat.forEach(f => {
+    if (excludeId !== null && f.id === excludeId) return;
+    const indent = '&nbsp;&nbsp;'.repeat(f.depth || 0);
+    html += '<option value="' + f.id + '">' + indent + esc(f.name) + '</option>';
+  });
+  selectEl.innerHTML = html;
+}
+
+function updateFolderToolbarState() {
+  const isFolder = currentFolderId !== null && !currentUnassigned;
+  const delBtn = document.getElementById('btnDeleteFolder');
+  const editBtn = document.getElementById('btnEditFolder');
+  if (delBtn) delBtn.disabled = !isFolder;
+  if (editBtn) editBtn.disabled = !isFolder;
+  const badge = document.getElementById('subOrgModeBadge');
+  if (badge) {
+    if (isFolder) {
+      badge.textContent = includeSubfolders ? 'Gồm thư mục con' : 'Chỉ thư mục hiện tại';
+      badge.classList.remove('d-none');
+    } else {
+      badge.classList.add('d-none');
+    }
+  }
+}
+
+function toggleIncludeSubfolders(checked) {
+  includeSubfolders = !!checked;
+  try { localStorage.setItem(SUB_ORG_STORAGE_KEY, includeSubfolders ? 'true' : 'false'); } catch (e) {}
+  renderTree();
+  updateFolderToolbarState();
+  loadPersons(1);
+}
+
+function toggleFolderCollapse(id, ev) {
+  if (ev) ev.stopPropagation();
+  if (collapsedFolders.has(id)) collapsedFolders.delete(id);
+  else collapsedFolders.add(id);
+  renderTree();
+}
+
+function expandCollapseAll(expand) {
+  collapsedFolders.clear();
+  if (!expand) {
+    flattenFolders(folderTreeData).forEach(f => {
+      if ((f.children || []).length) collapsedFolders.add(f.id);
+    });
+  }
+  renderTree();
+}
+
+function filterTreeNodes(nodes, q) {
+  if (!q) return nodes;
+  const out = [];
+  for (const n of nodes) {
+    const matchedChildren = filterTreeNodes(n.children || [], q);
+    const selfMatch = (n.name || '').toLowerCase().includes(q);
+    if (selfMatch || matchedChildren.length) {
+      out.push(Object.assign({}, n, {children: matchedChildren}));
+    }
+  }
+  return out;
+}
+
+function renderTree() {
+  const el = document.getElementById('folderTree');
+  const q = (document.getElementById('folderSearch')?.value || '').trim().toLowerCase();
+  const visibleTree = filterTreeNodes(folderTreeData, q);
+  let html = '';
+
+  if (!q) {
+    html += '<div class="folder-item ' + (currentFolderId === null && !currentUnassigned ? 'active' : '') + '">' +
+      '<a href="#" class="text-decoration-none text-reset d-flex align-items-center justify-content-between" onclick="selectFolder(null, false);return false;">' +
+      '<span><i class="bi bi-building text-primary me-1"></i> Tất cả nhân sự</span>' +
+      '<span class="badge bg-secondary">' + totalPersonsCount + '</span></a></div>';
+    html += '<div class="folder-item ' + (currentUnassigned ? 'active' : '') + '">' +
+      '<a href="#" class="text-decoration-none text-reset d-flex align-items-center justify-content-between" onclick="selectFolder(0, true);return false;">' +
+      '<span><i class="bi bi-inbox text-muted me-1"></i> Chưa phân phòng ban</span>' +
+      '<span class="badge bg-secondary">' + unclassifiedCount + '</span></a></div>';
+  }
+
+  function node(f) {
+    const active = currentFolderId === f.id ? ' active' : '';
+    const cnt = includeSubfolders ? (f.total_count || 0) : (f.person_count || 0);
+    const hasChildren = (f.children || []).length > 0;
+    const isCollapsed = !q && collapsedFolders.has(f.id);
+    const icon = hasChildren ? (isCollapsed ? 'bi-folder-fill' : 'bi-folder2-open') : 'bi-folder';
+    const chev = hasChildren
+      ? '<button type="button" class="folder-chevron" onclick="toggleFolderCollapse(' + f.id + ', event)"><i class="bi bi-chevron-' + (isCollapsed ? 'right' : 'down') + '"></i></button>'
+      : '<span class="folder-chevron"></span>';
+    let h = '<div class="folder-item' + active + '" style="padding-left:' + (4 + (f.depth || 0) * 14) + 'px">' +
+      '<div class="d-flex align-items-center gap-1">' +
+      chev +
+      '<a href="#" class="text-decoration-none text-reset flex-grow-1 text-truncate d-flex align-items-center justify-content-between gap-1" onclick="selectFolder(' + f.id + ', false);return false;" title="' + esc(f.name) + '">' +
+      '<span class="text-truncate"><i class="bi ' + icon + ' text-warning me-1"></i>' + esc(f.name) + '</span>' +
+      '<span class="badge bg-secondary">' + cnt + '</span></a>' +
+      '</div></div>';
+    if (hasChildren && !isCollapsed) {
+      f.children.forEach(c => { h += node(c); });
+    }
+    return h;
+  }
+
+  if (visibleTree.length) {
+    visibleTree.forEach(f => { html += node(f); });
+  } else if (q) {
+    html = '<div class="text-center text-muted small py-3">Không tìm thấy thư mục khớp "' + esc(q) + '"</div>';
+  }
+  el.innerHTML = html;
+  document.getElementById('headerTotalBadge').textContent = totalPersonsCount + ' nhân sự';
+  updateFolderToolbarState();
+}
+
+async function reloadTree() {
+  const data = await api('/api/v1/folders/tree');
+  folderTreeData = data.tree;
+  unclassifiedCount = data.unclassified_count;
+  totalPersonsCount = data.total_count;
+  renderTree();
+}
+
+function findFolder(nodes, id) {
+  for (const n of nodes || []) {
+    if (n.id === id) return n;
+    const r = findFolder(n.children || [], id);
+    if (r) return r;
+  }
+  return null;
+}
+
+function selectFolder(id, unassigned) {
+  currentFolderId = unassigned ? null : id;
+  currentUnassigned = !!unassigned;
+  currentPage = 1;
+  renderTree();
+  const label = unassigned ? 'Chưa phân phòng ban' : (currentFolderId === null ? 'Tất cả nhân sự' : (findFolder(folderTreeData, currentFolderId)?.name || 'Thư mục'));
+  document.getElementById('currentFolderLabel').textContent = label;
+  updateFolderToolbarState();
+  loadPersons(1);
+}
+
+function openFolderModal(mode) {
+  document.getElementById('folderModalMode').value = mode;
+  const nameEl = document.getElementById('folderModalName');
+  const parentEl = document.getElementById('folderModalParent');
+  const titleEl = document.getElementById('folderModalTitle');
+  if (mode === 'edit') {
+    if (currentFolderId === null || currentUnassigned) return;
+    const f = findFolder(folderTreeData, currentFolderId);
+    if (!f) return;
+    document.getElementById('folderModalId').value = String(f.id);
+    titleEl.innerHTML = '<i class="bi bi-pencil text-warning me-1"></i> Sửa thư mục Tổ chức';
+    nameEl.value = f.name || '';
+    populateFolderSelect(parentEl, '-- Thư mục gốc (Root) --', f.id);
+    parentEl.value = f.parent_id != null ? String(f.parent_id) : '';
+  } else {
+    document.getElementById('folderModalId').value = '';
+    titleEl.innerHTML = '<i class="bi bi-folder-plus text-warning me-1"></i> Thêm thư mục Tổ chức';
+    nameEl.value = '';
+    populateFolderSelect(parentEl, '-- Thư mục gốc (Root) --', null);
+    if (currentFolderId !== null && !currentUnassigned) parentEl.value = String(currentFolderId);
+  }
+  bootstrap.Modal.getOrCreateInstance(document.getElementById('folderModal')).show();
+  setTimeout(() => nameEl.focus(), 200);
+}
+
+async function submitFolderModal() {
+  const mode = document.getElementById('folderModalMode').value;
+  const fid = document.getElementById('folderModalId').value;
+  const name = document.getElementById('folderModalName').value.trim();
+  const parentVal = document.getElementById('folderModalParent').value;
+  const parentId = parentVal ? parseInt(parentVal, 10) : null;
+  if (!name) { showAlert('Tên thư mục là bắt buộc', 'warning'); return; }
+  try {
+    if (mode === 'edit' && fid) {
+      await api('/api/v1/folders/' + fid, {
+        method: 'PUT',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({name, parent_id: parentId}),
+      });
+      showAlert('Đã cập nhật thư mục "' + name + '"', 'success');
+    } else {
+      await api('/api/v1/folders', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({name, parent_id: parentId}),
+      });
+      showAlert('Đã tạo thư mục "' + name + '"', 'success');
+    }
+    bootstrap.Modal.getInstance(document.getElementById('folderModal'))?.hide();
+    await reloadTree();
+    loadPersons(currentPage);
+  } catch (e) { showAlert('Lỗi: ' + e.message, 'danger'); }
+}
+
+async function deleteSelectedFolder() {
+  if (currentFolderId === null || currentUnassigned) return;
+  const f = findFolder(folderTreeData, currentFolderId);
+  const name = f ? f.name : ('#' + currentFolderId);
+  if (!confirm('Xóa thư mục "' + name + '"? (Chỉ xóa được thư mục rỗng)')) return;
+  try {
+    await api('/api/v1/folders/' + currentFolderId, {method: 'DELETE'});
+    selectFolder(null, false);
+    await reloadTree();
+    showAlert('Đã xóa thư mục "' + name + '"', 'success');
+  } catch (e) { showAlert('Lỗi: ' + e.message, 'danger'); }
+}
+
+// ---------- Person Selection & Sorting ----------
+function getSelectedPersonIds() {
+  return Array.from(document.querySelectorAll('.person-row-chk:checked'))
+    .map(c => parseInt(c.value, 10))
+    .filter(n => !isNaN(n));
+}
+
+function updateSelectionUI() {
+  const ids = getSelectedPersonIds();
+  const hasAny = ids.length > 0;
+  ['btnBulkDelete', 'btnBulkFolder', 'btnBulkGroup'].forEach(id => {
+    const b = document.getElementById(id);
+    if (b) b.disabled = !hasAny;
+  });
+  const badge = document.getElementById('selectedBadge');
+  if (badge) {
+    badge.textContent = ids.length + ' đã chọn';
+    badge.classList.toggle('d-none', !hasAny);
+  }
+  const all = Array.from(document.querySelectorAll('.person-row-chk'));
+  const chkAll = document.getElementById('chkSelectAll');
+  if (chkAll) {
+    chkAll.checked = all.length > 0 && all.every(c => c.checked);
+    chkAll.indeterminate = all.some(c => c.checked) && !chkAll.checked;
+  }
+}
+
+function toggleSelectAll(checked) {
+  document.querySelectorAll('.person-row-chk').forEach(c => { c.checked = !!checked; });
+  updateSelectionUI();
+}
+
+function toggleSort(col) {
+  if (sortBy === col) {
+    sortDir = sortDir === 'asc' ? 'desc' : 'asc';
+  } else {
+    sortBy = col;
+    sortDir = 'asc';
+  }
+  ['employee_no', 'full_name', 'folder_name'].forEach(c => {
+    const el = document.getElementById('sort_' + c);
+    if (el) el.innerHTML = c === sortBy ? (sortDir === 'asc' ? '&#9650;' : '&#9660;') : '';
+  });
+  loadPersons(1);
+}
+
+function buildFilterParams(page) {
+  const params = new URLSearchParams();
+  if (page != null) params.set('page', page);
+  params.set('per_page', document.getElementById('perPageSelect')?.value || '25');
+  params.set('sort_by', sortBy);
+  params.set('sort_dir', sortDir);
+  if (currentUnassigned) {
+    params.set('unassigned', 'true');
+  } else if (currentFolderId !== null) {
+    params.set('folder_id', currentFolderId);
+    params.set('include_subfolders', includeSubfolders ? 'true' : 'false');
+  }
+  const q = (document.getElementById('searchBox')?.value || '').trim();
+  if (q) params.set('q', q);
+  const gid = document.getElementById('filterGroup')?.value || '';
+  if (gid) params.set('group_id', gid);
+  const cred = document.getElementById('filterCredential')?.value || '';
+  if (cred) params.set('credential', cred);
+  const val = document.getElementById('filterValidity')?.value || '';
+  if (val) params.set('validity', val);
+  return params;
+}
+
+function resetFilters() {
+  document.getElementById('searchBox').value = '';
+  document.getElementById('filterGroup').value = '';
+  document.getElementById('filterCredential').value = '';
+  document.getElementById('filterValidity').value = '';
+  loadPersons(1);
+}
+
+function initialsOf(name) {
+  const parts = String(name || '?').trim().split(/\s+/);
+  if (parts.length >= 2) return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+  return (parts[0] || '?').slice(0, 2).toUpperCase();
+}
+
+// ---------- Load Persons Table ----------
+async function loadPersons(page) {
+  page = Math.max(1, page || 1);
+  const params = buildFilterParams(page);
+  const tbody = document.getElementById('personRows');
+  try {
+    const data = await api('/api/v1/persons?' + params.toString());
+    currentPage = data.page;
+    currentPages = data.pages;
+    document.getElementById('pagerInfo').textContent =
+      'Hiển thị ' + data.items.length + ' / ' + data.total + ' nhân sự (Trang ' + data.page + '/' + data.pages + ')';
+    document.getElementById('pageIndicator').textContent = data.page + ' / ' + data.pages;
+    document.getElementById('firstPage').disabled = data.page <= 1;
+    document.getElementById('prevPage').disabled = data.page <= 1;
+    document.getElementById('nextPage').disabled = data.page >= data.pages;
+    document.getElementById('lastPage').disabled = data.page >= data.pages;
+    document.getElementById('chkSelectAll').checked = false;
+    document.getElementById('chkSelectAll').indeterminate = false;
+
+    if (!data.items.length) {
+      tbody.innerHTML = '<tr><td colspan="10" class="text-center text-muted py-4">Không có nhân sự khớp điều kiện lọc</td></tr>';
+      updateSelectionUI();
+      return;
+    }
+
+    tbody.innerHTML = data.items.map(p => {
+      const avatar = p.face_image_path
+        ? '<img src="/' + esc(p.face_image_path) + '" class="person-avatar" alt="">'
+        : '<span class="person-initials">' + esc(initialsOf(p.full_name)) + '</span>';
+
+      const cardsArr = p.cards || [];
+      let cardsHtml = '<span class="text-muted small">--</span>';
+      if (cardsArr.length) {
+        const preview = '<span class="card-pill">' + esc(cardsArr[0].card_no) + '</span>';
+        const extra = cardsArr.length > 1 ? ' <span class="badge bg-secondary">+' + (cardsArr.length - 1) + '</span>' : '';
+        cardsHtml = '<span title="' + esc(cardsArr.map(c => c.card_no).join(', ')) + '">' + preview + extra + '</span>';
+      }
+
+      const fpCount = p.fingerprint_count != null ? p.fingerprint_count : (p.fingerprints || []).length;
+      const fpHtml = fpCount > 0
+        ? '<span class="badge bg-primary"><i class="bi bi-fingerprint"></i> ' + fpCount + '</span>'
+        : '<span class="text-muted small">0</span>';
+
+      const faceHtml = p.face_image_path
+        ? '<span class="badge bg-info text-dark"><i class="bi bi-person-bounding-box"></i> Có</span>'
+        : '<span class="text-muted small">--</span>';
+
+      const grps = p.groups || [];
+      const grpHtml = grps.length
+        ? '<button type="button" class="btn btn-sm btn-outline-info py-0 px-2" onclick="openPersonAccessModal(' + p.id + ')" title="' + esc(grps.map(g => g.name).join(', ')) + '">' +
+          '<i class="bi bi-diagram-3"></i> ' + grps.length + ' nhóm</button>'
+        : '<button type="button" class="btn btn-sm btn-link text-muted py-0 px-1 text-decoration-none" onclick="openPersonAccessModal(' + p.id + ')">0 nhóm</button>';
+
+      const valHtml = p.is_expired
+        ? '<span class="validity-expired"><i class="bi bi-x-circle me-1"></i>Expired</span>'
+        : '<span class="validity-ok"><i class="bi bi-check-circle me-1"></i>Not Expired</span>';
+
+      let actions = '<a class="btn btn-sm btn-outline-secondary" href="/persons/' + p.id + '/edit" title="' + (CAN_WRITE ? 'Sửa hồ sơ' : 'Xem') + '"><i class="bi bi-pencil"></i></a>';
+      if (CAN_WRITE) {
+        actions += ' <button class="btn btn-sm btn-outline-primary" onclick="syncPerson(' + p.id + ', this)" title="Đồng bộ riêng người này xuống AC"><i class="bi bi-lightning-charge"></i></button>';
+        actions += ' <button class="btn btn-sm btn-outline-danger" onclick="openSingleDelete(' + p.id + ')" title="Xóa"><i class="bi bi-trash"></i></button>';
+      }
+
+      return '<tr>' +
+        '<td class="text-center"><input type="checkbox" class="form-check-input person-row-chk" value="' + p.id + '" onchange="updateSelectionUI()"></td>' +
+        '<td class="font-monospace fw-semibold">' + esc(p.employee_no) + '</td>' +
+        '<td><div class="d-flex align-items-center gap-2">' + avatar + '<div><div class="fw-medium">' + esc(p.full_name) + '</div>' +
+          (p.phone ? '<div class="text-muted" style="font-size:.73rem">' + esc(p.phone) + '</div>' : '') + '</div></div></td>' +
+        '<td class="small">' + esc(p.folder_name || 'Chưa phân phòng ban') + '</td>' +
+        '<td>' + cardsHtml + '</td>' +
+        '<td class="text-center">' + fpHtml + '</td>' +
+        '<td class="text-center">' + faceHtml + '</td>' +
+        '<td class="text-center">' + grpHtml + '</td>' +
+        '<td>' + valHtml + '</td>' +
+        '<td class="text-end text-nowrap">' + actions + '</td></tr>';
+    }).join('');
+    updateSelectionUI();
+  } catch (e) {
+    tbody.innerHTML = '<tr><td colspan="10" class="text-danger text-center py-3">Lỗi: ' + esc(e.message) + '</td></tr>';
+  }
+}
+
+// ---------- Person Access Summary Popup ----------
+async function openPersonAccessModal(personId) {
+  const modal = bootstrap.Modal.getOrCreateInstance(document.getElementById('personAccessModal'));
+  document.getElementById('personAccessBody').innerHTML = '<div class="text-center text-muted py-3">Đang tải thông tin quyền cửa...</div>';
+  document.getElementById('personAccessEditLink').href = '/persons/' + personId + '/edit';
+  modal.show();
+  try {
+    const data = await api('/api/v1/persons/' + personId + '/access-summary');
+    document.getElementById('personAccessTitle').innerHTML =
+      '<i class="bi bi-door-open text-info me-1"></i> Quyền ra vào: ' + esc(data.full_name) + ' (' + esc(data.employee_no) + ')';
+    let html = '<div class="d-flex gap-2 mb-3">' +
+      '<span class="badge bg-info text-dark">' + data.groups.length + ' Access Group</span>' +
+      '<span class="badge bg-primary">' + data.total_doors + ' Cửa được phép vào</span></div>';
+    if (!data.groups.length) {
+      html += '<div class="alert alert-secondary small mb-0">Nhân sự này chưa thuộc Access Group nào.</div>';
+    } else {
+      html += '<h6 class="small fw-bold text-uppercase text-muted">Danh sách Access Groups</h6><div class="d-flex flex-wrap gap-1 mb-3">';
+      data.groups.forEach(g => {
+        html += '<a href="/access-groups/' + g.id + '/edit" class="badge bg-info-subtle text-info-emphasis border text-decoration-none p-2">' +
+          esc(g.name) + ' (' + g.door_count + ' cửa)</a>';
+      });
+      html += '</div><h6 class="small fw-bold text-uppercase text-muted">Chi tiết các Cửa được phép vào</h6>';
+      html += '<div class="table-responsive"><table class="table table-sm table-striped align-middle mb-0">' +
+        '<thead><tr><th>Mã cửa</th><th>Tên cửa</th><th>Bộ điều khiển</th><th>Khu vực</th><th>Trạng thái AC</th></tr></thead><tbody>';
+      data.doors.forEach(d => {
+        html += '<tr><td class="font-monospace fw-semibold">' + esc(d.door_code) + '</td>' +
+          '<td class="small">' + esc(d.door_label || ('Cửa ' + d.door_no)) + '</td>' +
+          '<td class="small">' + esc(d.device_name) + ' <span class="text-muted">(' + esc(d.device_host) + ')</span></td>' +
+          '<td class="small">' + esc(d.area_name || '--') + '</td>' +
+          '<td><span class="badge bg-' + (d.device_online ? 'success' : 'secondary') + '">' + (d.device_online ? 'Online' : 'Offline') + '</span></td></tr>';
+      });
+      html += '</tbody></table></div>';
+    }
+    document.getElementById('personAccessBody').innerHTML = html;
+  } catch (e) {
+    document.getElementById('personAccessBody').innerHTML = '<div class="alert alert-danger small">' + esc(e.message) + '</div>';
+  }
+}
+
+// ---------- Bulk Actions ----------
+function openSingleDelete(id) {
+  singleDeleteTargetId = id;
+  document.getElementById('bulkDeleteCount').textContent = '1';
+  const chk = document.getElementById('chkDeleteOnDevices');
+  if (chk) chk.checked = false;
+  bootstrap.Modal.getOrCreateInstance(document.getElementById('bulkDeleteModal')).show();
+}
+
+function openBulkDeleteModal() {
+  singleDeleteTargetId = null;
+  const ids = getSelectedPersonIds();
+  if (!ids.length) return;
+  document.getElementById('bulkDeleteCount').textContent = String(ids.length);
+  const chk = document.getElementById('chkDeleteOnDevices');
+  if (chk) chk.checked = false;
+  bootstrap.Modal.getOrCreateInstance(document.getElementById('bulkDeleteModal')).show();
+}
+
+async function confirmBulkDelete() {
+  const ids = singleDeleteTargetId !== null ? [singleDeleteTargetId] : getSelectedPersonIds();
+  if (!ids.length) return;
+  const delDev = document.getElementById('chkDeleteOnDevices')?.checked || false;
+  const btn = document.getElementById('btnConfirmBulkDelete');
+  btn.disabled = true;
+  try {
+    const res = await api('/api/v1/persons/bulk-delete', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({person_ids: ids, delete_on_devices: delDev}),
+    });
+    bootstrap.Modal.getInstance(document.getElementById('bulkDeleteModal'))?.hide();
+    showAlert('Đã xóa ' + (res.deleted || 0) + ' nhân sự' + (delDev ? ' (kèm xóa trên thiết bị AC)' : ''), 'success');
+    await reloadTree();
+    loadPersons(currentPage);
+  } catch (e) { showAlert('Lỗi xóa: ' + e.message, 'danger'); }
+  btn.disabled = false;
+  singleDeleteTargetId = null;
+}
+
+function openBulkFolderModal() {
+  const ids = getSelectedPersonIds();
+  if (!ids.length) return;
+  document.getElementById('bulkFolderCount').textContent = String(ids.length);
+  populateFolderSelect(document.getElementById('bulkFolderSelect'), '-- Chưa phân phòng ban --', null);
+  bootstrap.Modal.getOrCreateInstance(document.getElementById('bulkFolderModal')).show();
+}
+
+async function confirmBulkFolder() {
+  const ids = getSelectedPersonIds();
+  if (!ids.length) return;
+  const val = document.getElementById('bulkFolderSelect').value;
+  const folderId = val ? parseInt(val, 10) : null;
+  try {
+    const res = await api('/api/v1/persons/bulk-change-folder', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({person_ids: ids, folder_id: folderId}),
+    });
+    bootstrap.Modal.getInstance(document.getElementById('bulkFolderModal'))?.hide();
+    showAlert('Đã chuyển ' + res.updated + ' nhân sự sang "' + res.folder_name + '"', 'success');
+    await reloadTree();
+    loadPersons(currentPage);
+  } catch (e) { showAlert('Lỗi chuyển thư mục: ' + e.message, 'danger'); }
+}
+
+function openBulkGroupModal() {
+  const ids = getSelectedPersonIds();
+  if (!ids.length) return;
+  document.getElementById('bulkGroupPersonCount').textContent = String(ids.length);
+  document.getElementById('bulkGroupSearch').value = '';
+  document.querySelectorAll('.bulk-grp-chk').forEach(c => { c.checked = false; });
+  filterBulkGroupList();
+  bootstrap.Modal.getOrCreateInstance(document.getElementById('bulkGroupModal')).show();
+}
+
+function filterBulkGroupList() {
+  const q = (document.getElementById('bulkGroupSearch')?.value || '').trim().toLowerCase();
+  document.querySelectorAll('.bulk-grp-item').forEach(el => {
+    el.style.display = (!q || (el.dataset.search || '').includes(q)) ? '' : 'none';
+  });
+}
+
+async function confirmBulkGroup() {
+  const personIds = getSelectedPersonIds();
+  const groupIds = Array.from(document.querySelectorAll('.bulk-grp-chk:checked')).map(c => parseInt(c.value, 10));
+  const replace = document.getElementById('chkBulkGroupReplace').checked;
+  const syncNow = document.getElementById('chkBulkGroupSync').checked;
+  if (!groupIds.length && !replace) { showAlert('Vui lòng chọn ít nhất 1 Access Group', 'warning'); return; }
+  const btn = document.getElementById('btnConfirmBulkGroup');
+  const orig = btn.innerHTML;
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Đang xử lý...';
+  try {
+    const res = await api('/api/v1/persons/bulk-assign-groups', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({person_ids: personIds, group_ids: groupIds, replace, sync_to_devices: syncNow}),
+    });
+    bootstrap.Modal.getInstance(document.getElementById('bulkGroupModal'))?.hide();
+    const syncNote = syncNow
+      ? (' · Đã đồng bộ AC (' + (res.sync_results || []).filter(r => r.ok).length + '/' + (res.sync_results || []).length + ' OK)')
+      : '';
+    showAlert('Đã gán ' + res.updated_persons + ' nhân sự vào ' + groupIds.length + ' nhóm' + syncNote, res.ok ? 'success' : 'warning');
+    loadPersons(currentPage);
+  } catch (e) { showAlert('Lỗi gán nhóm: ' + e.message, 'danger'); }
+  btn.disabled = false;
+  btn.innerHTML = orig;
+}
+
+// ---------- Single Person Fast Sync ----------
+async function syncPerson(id, btnEl) {
+  const orig = btnEl ? btnEl.innerHTML : '';
+  if (btnEl) { btnEl.disabled = true; btnEl.innerHTML = '<span class="spinner-border spinner-border-sm"></span>'; }
+  try {
+    const res = await api('/api/v1/persons/' + id + '/sync-devices', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: '{}',
+    });
+    showAlert(res.employee_no + ': ' + (res.message || 'Đã đồng bộ'), res.ok ? 'success' : 'warning');
+    loadPersons(currentPage);
+  } catch (e) { showAlert('Lỗi đồng bộ: ' + e.message, 'danger'); }
+  if (btnEl) { btnEl.disabled = false; btnEl.innerHTML = orig; }
+}
+
+// ---------- Get from Device Modal (Persons + Cards + Fingerprints) ----------
+function openGetFromDeviceModal() {
+  populateFolderSelect(document.getElementById('impTargetFolder'), '-- Thư mục mặc định (Chưa phân loại) --', null);
+  if (currentFolderId !== null && !currentUnassigned) {
+    document.getElementById('impTargetFolder').value = String(currentFolderId);
+  }
+  document.getElementById('getFromDeviceResult').classList.add('d-none');
+  bootstrap.Modal.getOrCreateInstance(document.getElementById('getFromDeviceModal')).show();
+}
+
+function selectImpDevices(mode) {
+  document.querySelectorAll('.imp-dev-chk').forEach(chk => {
+    if (mode === 'all') chk.checked = chk.dataset.online === '1';
+    else if (mode === 'terminals') chk.checked = chk.dataset.terminal === '1';
+    else chk.checked = false;
+  });
+}
+
+async function runGetFromDevice() {
+  const deviceIds = Array.from(document.querySelectorAll('.imp-dev-chk:checked')).map(c => parseInt(c.value, 10));
+  if (!deviceIds.length) { showAlert('Vui lòng chọn ít nhất 1 thiết bị', 'warning'); return; }
+  const folderVal = document.getElementById('impTargetFolder').value;
+  const payload = {
+    device_ids: deviceIds,
+    folder_id: folderVal ? parseInt(folderVal, 10) : null,
+    include_persons: document.getElementById('chkImpPersons').checked,
+    include_cards: document.getElementById('chkImpCards').checked,
+    include_fingerprints: document.getElementById('chkImpFingerprints').checked,
+  };
+  const btn = document.getElementById('btnRunGetFromDevice');
+  const orig = btn.innerHTML;
+  const resBox = document.getElementById('getFromDeviceResult');
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Đang kéo từ ' + deviceIds.length + ' thiết bị...';
+  resBox.classList.remove('d-none');
+  resBox.innerHTML = '<div class="alert alert-secondary small py-2 mb-0"><span class="spinner-border spinner-border-sm me-1"></span> Đang đọc chỉ đọc ISAPI từ thiết bị, vui lòng chờ...</div>';
+  try {
+    const res = await api('/api/v1/persons/import', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+    });
+    const t = res.totals || {};
+    let html = '<div class="alert alert-success py-2 small mb-2">' +
+      '<strong>Hoàn tất đồng bộ từ ' + (res.devices || []).length + ' thiết bị:</strong> ' +
+      'Nhân sự mới: <strong>' + (t.created || 0) + '</strong> · Cập nhật: <strong>' + (t.updated || 0) + '</strong> · ' +
+      'Thẻ mới: <strong>' + (t.cards_added || 0) + '</strong> (tổng DB: ' + (t.db_total_cards || 0) + ') · ' +
+      'Vân tay mới: <strong>' + (t.fingerprints_added || 0) + '</strong> (tổng DB: ' + (t.db_total_fingerprints || 0) + ' mẫu / ' + (t.db_persons_with_fingerprints || 0) + ' người).' +
+      '</div>';
+    html += '<div class="table-responsive" style="max-height:180px"><table class="table table-sm mb-0 small">' +
+      '<thead><tr><th>Thiết bị</th><th>Mới/Cập nhật</th><th>Thẻ mới</th><th>Vân tay mới</th><th>Ghi chú</th></tr></thead><tbody>';
+    (res.devices || []).forEach(d => {
+      html += '<tr><td>' + esc(d.device_name) + '</td>' +
+        '<td>' + (d.created || 0) + ' / ' + (d.updated || 0) + '</td>' +
+        '<td>' + (d.cards_added || 0) + '</td>' +
+        '<td>' + (d.fingerprints_added || 0) + '</td>' +
+        '<td class="' + (d.error ? 'text-danger' : 'text-muted') + '">' + esc(d.error || d.message || 'OK') + '</td></tr>';
+    });
+    html += '</tbody></table></div>';
+    resBox.innerHTML = html;
+    await reloadTree();
+    loadPersons(1);
+  } catch (e) {
+    resBox.innerHTML = '<div class="alert alert-danger small py-2 mb-0">Lỗi: ' + esc(e.message) + '</div>';
+  }
+  btn.disabled = false;
+  btn.innerHTML = orig;
+}
+
+// ---------- CSV Import / Export ----------
+function exportFilteredCsv() {
+  const params = buildFilterParams(null);
+  params.delete('page');
+  params.delete('per_page');
+  window.location.href = '/api/v1/persons/export.csv?' + params.toString();
+}
+
+function openImportCsvModal() {
+  document.getElementById('csvFileInput').value = '';
+  document.getElementById('csvImportResult').classList.add('d-none');
+  bootstrap.Modal.getOrCreateInstance(document.getElementById('importCsvModal')).show();
+}
+
+async function submitCsvImport() {
+  const inp = document.getElementById('csvFileInput');
+  if (!inp.files.length) { showAlert('Chọn file CSV trước', 'warning'); return; }
+  const btn = document.getElementById('btnSubmitCsv');
+  btn.disabled = true;
+  const fd = new FormData();
+  fd.append('file', inp.files[0]);
+  try {
+    const res = await api('/api/v1/persons/import-csv', {method: 'POST', body: fd});
+    const box = document.getElementById('csvImportResult');
+    box.className = 'alert alert-success small mt-2 mb-0';
+    box.innerHTML = 'Import hoàn tất: <strong>' + res.created + '</strong> tạo mới, <strong>' + res.updated +
+      '</strong> cập nhật, <strong>' + res.cards_added + '</strong> thẻ mới, <strong>' + res.groups_assigned + '</strong> lượt gán nhóm.' +
+      ((res.errors && res.errors.length) ? '<div class="text-danger mt-1">Lỗi: ' + esc(res.errors.join('; ')) + '</div>' : '');
+    await reloadTree();
+    loadPersons(1);
+  } catch (e) {
+    const box = document.getElementById('csvImportResult');
+    box.className = 'alert alert-danger small mt-2 mb-0';
+    box.textContent = 'Lỗi: ' + e.message;
+  }
+  btn.disabled = false;
+}
+
+// Init
+renderTree();
+loadPersons(1);
+</script>
+{% endblock %}

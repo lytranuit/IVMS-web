@@ -5,6 +5,7 @@ from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.v1.events import _verify_webhook_source
 from app.core.database import get_db
 from app.core.datetime_utils import to_local
 from app.core.deps import require_role
@@ -19,6 +20,7 @@ router = APIRouter(prefix="/api/v1/access-events", tags=["Access Events"])
 
 @router.post("/webhook", status_code=status.HTTP_201_CREATED)
 async def webhook(request: Request, db: AsyncSession = Depends(get_db)):
+    await _verify_webhook_source(request, db)
     raw_body = await request.body()
     sig = request.headers.get("X-Event-Signature")
     if not verify_webhook_signature(raw_body, sig):

@@ -1,0 +1,633 @@
+{% extends "base.html" %}
+{% block title %}Doors / Control - Hik Access System{% endblock %}
+{% block page_title %}Doors / Control{% endblock %}
+{% block head_extra %}
+<style>
+  .door-kpi-card {
+    cursor: pointer;
+    transition: transform .12s ease, border-color .15s ease, box-shadow .15s ease;
+    user-select: none;
+  }
+  .door-kpi-card:hover {
+    transform: translateY(-1px);
+  }
+  .door-kpi-card.kpi-active {
+    border-width: 2px !important;
+    box-shadow: 0 0 0 0.15rem rgba(13, 110, 253, 0.25);
+  }
+  .door-status-dot {
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    margin-right: 4px;
+    vertical-align: middle;
+  }
+  .door-item {
+    transition: border-color .15s ease, opacity .15s ease, background-color .15s ease;
+  }
+  .door-item-spare {
+    opacity: 0.62;
+  }
+  .door-item-spare:hover {
+    opacity: 0.92;
+  }
+  .door-item-open {
+    border-color: var(--bs-info) !important;
+    background-color: rgba(13, 202, 240, 0.06);
+  }
+  .door-item-unlocked {
+    border-color: var(--bs-warning) !important;
+    background-color: rgba(255, 193, 7, 0.08);
+  }
+  .door-item-alarm {
+    border-color: var(--bs-danger) !important;
+    background-color: rgba(220, 53, 69, 0.08);
+  }
+  .door-item-remain-closed {
+    border-color: rgba(220, 53, 69, 0.55) !important;
+  }
+  .door-badges-wrap .badge {
+    font-weight: 500;
+    font-size: 0.74rem;
+  }
+</style>
+{% endblock %}
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+  <div>
+    <h2 class="mb-0"><i class="bi bi-unlock"></i> Điều khiển &amp; Trạng thái cửa</h2>
+    <div class="small text-muted mt-1">
+      <i class="bi bi-activity text-success"></i>
+      <span id="lastUpdatedLabel">Đang tải trạng thái thực tế từ thiết bị...</span>
+      <span class="ms-2 text-secondary d-none d-md-inline" id="autoRefreshHint">(Tự động cập nhật mỗi 9s khi đang mở tab)</span>
+    </div>
+  </div>
+  <div class="d-flex flex-wrap align-items-center gap-2">
+    <button class="btn btn-primary btn-sm" type="button" id="btnRefreshStatus" onclick="refreshAllDoorStatuses(true)" title="Đọc lại trạng thái thực tế (AcsWorkStatus) của toàn bộ cửa">
+      <i class="bi bi-arrow-clockwise"></i> Làm mới trạng thái
+    </button>
+    {% if user_role == 'ADMIN' %}
+    <button class="btn btn-outline-success btn-sm" type="button" id="btnRescanAllDoors" onclick="rescanAllDoors()" title="Quét chỉ đọc ISAPI toàn bộ thiết bị và đối chiếu lại cửa vào 54 Access Groups">
+      <i class="bi bi-broadcast"></i> Quét &amp; đối chiếu lại cửa từ thiết bị
+    </button>
+    {% endif %}
+    <select id="areaFilter" class="form-select form-select-sm" style="width:auto;min-width:220px" onchange="filterArea(this.value)">
+      <option value="">Tất cả khu vực ({{ devices|length }} thiết bị)</option>
+      {% for a in areas %}
+      <option value="{{ a }}" {% if selected_area == a %}selected{% endif %}>{{ a }}</option>
+      {% endfor %}
+    </select>
+    <button class="btn btn-outline-secondary btn-sm" onclick="location.reload()" title="Tải lại toàn trang"><i class="bi bi-arrow-repeat"></i></button>
+  </div>
+</div>
+
+<!-- Real-time Summary & Quick Status Filter Cards -->
+<div class="row g-2 mb-3" id="doorSummaryBar">
+  <div class="col-6 col-md-4 col-xl-2">
+    <div class="card door-kpi-card kpi-active h-100 border-primary" data-filter="all" onclick="setStatusFilter('all')">
+      <div class="card-body py-2 px-3">
+        <div class="small text-muted d-flex justify-content-between align-items-center">
+          <span>Cửa hoạt động</span>
+          <i class="bi bi-broadcast-pin text-primary"></i>
+        </div>
+        <div class="fs-4 fw-bold" id="kpiActiveDoors">--</div>
+        <div class="small text-muted" id="kpiTotalChannels">Tổng kênh: --</div>
+      </div>
+    </div>
+  </div>
+  <div class="col-6 col-md-4 col-xl-2">
+    <div class="card door-kpi-card h-100" data-filter="locked" onclick="setStatusFilter('locked')">
+      <div class="card-body py-2 px-3">
+        <div class="small text-muted d-flex justify-content-between align-items-center">
+          <span>Đang khóa / Đóng</span>
+          <i class="bi bi-lock-fill text-success"></i>
+        </div>
+        <div class="fs-4 fw-bold text-success" id="kpiLocked">--</div>
+        <div class="small text-muted">An toàn, cánh đóng</div>
+      </div>
+    </div>
+  </div>
+  <div class="col-6 col-md-4 col-xl-2">
+    <div class="card door-kpi-card h-100" data-filter="open" onclick="setStatusFilter('open')">
+      <div class="card-body py-2 px-3">
+        <div class="small text-muted d-flex justify-content-between align-items-center">
+          <span>Đang mở</span>
+          <i class="bi bi-door-open-fill text-info"></i>
+        </div>
+        <div class="fs-4 fw-bold text-info" id="kpiOpen">--</div>
+        <div class="small text-muted" id="kpiOpenDetail">Mở khóa / Cánh mở</div>
+      </div>
+    </div>
+  </div>
+  <div class="col-6 col-md-4 col-xl-2">
+    <div class="card door-kpi-card h-100" data-filter="special_mode" onclick="setStatusFilter('special_mode')">
+      <div class="card-body py-2 px-3">
+        <div class="small text-muted d-flex justify-content-between align-items-center">
+          <span>Luôn mở / Luôn đóng</span>
+          <i class="bi bi-lightning-charge-fill text-warning"></i>
+        </div>
+        <div class="fs-4 fw-bold text-warning" id="kpiSpecialMode">--</div>
+        <div class="small text-muted" id="kpiSpecialDetail">Chế độ giữ khóa</div>
+      </div>
+    </div>
+  </div>
+  <div class="col-6 col-md-4 col-xl-2">
+    <div class="card door-kpi-card h-100" data-filter="alarm" onclick="setStatusFilter('alarm')">
+      <div class="card-body py-2 px-3">
+        <div class="small text-muted d-flex justify-content-between align-items-center">
+          <span>Cảnh báo</span>
+          <i class="bi bi-exclamation-octagon-fill text-danger"></i>
+        </div>
+        <div class="fs-4 fw-bold text-danger" id="kpiAlarm">--</div>
+        <div class="small text-muted">Khóa / cảm biến từ</div>
+      </div>
+    </div>
+  </div>
+  <div class="col-6 col-md-4 col-xl-2">
+    <div class="card door-kpi-card h-100" data-filter="spare" onclick="setStatusFilter('spare')">
+      <div class="card-body py-2 px-3">
+        <div class="small text-muted d-flex justify-content-between align-items-center">
+          <span>Dự phòng / Chưa đấu</span>
+          <i class="bi bi-plug text-secondary"></i>
+        </div>
+        <div class="fs-4 fw-bold text-secondary" id="kpiSpare">--</div>
+        <div class="small text-muted">Đầu đọc chưa online</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="filterBanner" class="alert alert-info py-2 small d-none d-flex justify-content-between align-items-center">
+  <span id="filterBannerText"></span>
+  <button type="button" class="btn btn-sm btn-outline-info py-0 px-2" onclick="setStatusFilter('all')">Hiện tất cả</button>
+</div>
+
+<div class="alert alert-warning py-2 small">
+  <i class="bi bi-exclamation-triangle"></i>
+  Điều khiển cửa gửi lệnh <strong>thật</strong> tới thiết bị (RemoteControlDoor). Chỉ ADMIN được phép và mọi thao tác được ghi audit log.
+  {% if user_role != 'ADMIN' %}<strong>Bạn đang ở chế độ chỉ xem.</strong>{% endif %}
+</div>
+<div id="pageAlert" class="alert d-none"></div>
+
+{% for grp in devices_by_area %}
+<section class="area-group-section" data-area="{{ grp.area_name|e }}">
+  <h5 class="mt-3 mb-2 text-primary">
+    <i class="bi bi-geo-alt"></i> {{ grp.area_name }}
+    <span class="badge bg-secondary area-dev-count">{{ grp.devices|length }}</span>
+  </h5>
+  <div class="row g-3 mb-2">
+    {% for d in grp.devices %}
+    <div class="col-lg-6 device-card-col" data-device-id="{{ d.id }}" data-door-count="{{ d.door_count }}">
+      <div class="card h-100 {% if d.is_auth_error %}border-warning{% elif not d.supports_remote_door and d.door_count > 0 %}opacity-75{% endif %}">
+        <div class="card-header d-flex justify-content-between align-items-center gap-2">
+          <span><i class="bi bi-hdd-rack"></i> <strong>{{ d.name }}</strong> <span class="text-muted small">{{ d.host }}:{{ d.port }}</span></span>
+          <div class="d-flex align-items-center gap-1">
+            {% if d.door_count > 0 and d.is_online and not d.is_auth_error %}
+            <button class="btn btn-outline-secondary btn-sm py-0 px-2" type="button" onclick="refreshDeviceDoorStatus({{ d.id }}, this)" title="Cập nhật trạng thái cửa của thiết bị này">
+              <i class="bi bi-arrow-clockwise"></i>
+            </button>
+            {% endif %}
+            {% if d.door_count > 0 and user_role == 'ADMIN' and not d.is_auth_error %}
+            <button class="btn btn-outline-info btn-sm py-0 px-2" type="button" onclick="readIsapiDoorNames({{ d.id }}, '{{ d.name|e }}', this)" title="Đọc tên cửa gốc từ ISAPI (chỉ đọc, không ghi lên thiết bị)">
+              <i class="bi bi-broadcast"></i> Đọc tên cửa từ ISAPI
+            </button>
+            {% endif %}
+            {% if d.is_auth_error %}<span class="badge bg-warning text-dark">Lỗi 401</span>
+            {% elif d.is_online %}<span class="badge bg-success">Online</span>
+            {% else %}<span class="badge bg-danger">Offline</span>{% endif %}
+          </div>
+        </div>
+        <div class="card-body">
+          <div class="d-flex justify-content-between align-items-center small text-muted mb-2">
+            <span>{{ d.model or 'N/A' }} · {{ d.device_type or '' }} · {{ d.door_count }} cửa</span>
+            <span class="device-status-note small" id="dev-note-{{ d.id }}"></span>
+          </div>
+          {% if d.door_count > 0 %}
+            {% for dl in d.door_label_list %}
+            <div class="door-item border rounded p-2 mb-2" data-device-id="{{ d.id }}" data-door-no="{{ dl.door_no }}" id="door-box-{{ d.id }}-{{ dl.door_no }}">
+              <div class="d-flex flex-wrap justify-content-between align-items-start gap-2 mb-2">
+                <div class="small fw-semibold">
+                  {{ dl.display }}
+                  {% if dl.isapi_door_name %}
+                  <span class="badge bg-light text-secondary border fw-normal ms-1" title="Tên cửa gốc đọc từ ISAPI thiết bị">ISAPI: {{ dl.isapi_door_name }}</span>
+                  {% endif %}
+                </div>
+                <div class="door-badges-wrap d-flex flex-wrap align-items-center gap-1" id="door-status-{{ d.id }}-{{ dl.door_no }}">
+                  {% if d.is_auth_error %}
+                  <span class="badge bg-warning text-dark"><i class="bi bi-shield-exclamation"></i> Tạm dừng (401)</span>
+                  {% elif not d.is_online %}
+                  <span class="badge bg-secondary"><i class="bi bi-wifi-off"></i> Offline</span>
+                  {% else %}
+                  <span class="badge bg-secondary-subtle text-secondary border"><span class="spinner-border spinner-border-sm me-1" style="width:.65rem;height:.65rem"></span>Đang đọc...</span>
+                  {% endif %}
+                </div>
+              </div>
+              {% if d.supports_remote_door and user_role == 'ADMIN' and not d.is_auth_error %}
+              <div class="d-flex flex-wrap gap-1 door-ctrl-btns" id="door-btns-{{ d.id }}-{{ dl.door_no }}">
+                <button class="btn btn-sm btn-outline-success" data-cmd="open" onclick="doorCmd({{ d.id }}, {{ dl.door_no }}, 'open', '{{ d.name|e }}', '{{ dl.display|e }}')"><i class="bi bi-unlock"></i> Mở</button>
+                <button class="btn btn-sm btn-outline-warning" data-cmd="close" onclick="doorCmd({{ d.id }}, {{ dl.door_no }}, 'close', '{{ d.name|e }}', '{{ dl.display|e }}')"><i class="bi bi-lock"></i> Đóng</button>
+                <button class="btn btn-sm btn-outline-info" data-cmd="alwaysOpen" onclick="doorCmd({{ d.id }}, {{ dl.door_no }}, 'alwaysOpen', '{{ d.name|e }}', '{{ dl.display|e }}')"><i class="bi bi-lightning-charge"></i> Luôn mở</button>
+                <button class="btn btn-sm btn-outline-secondary" data-cmd="alwaysClose" onclick="doorCmd({{ d.id }}, {{ dl.door_no }}, 'alwaysClose', '{{ d.name|e }}', '{{ dl.display|e }}')"><i class="bi bi-slash-circle"></i> Luôn đóng</button>
+              </div>
+              {% elif d.is_auth_error %}
+              <span class="text-warning small">Đang tạm dừng do lỗi xác thực 401</span>
+              {% elif not d.supports_remote_door %}
+              <span class="text-muted small">Chưa xác nhận RemoteControlDoor — chạy Kiểm tra kết nối ở trang Devices trước.</span>
+              {% else %}
+              <span class="text-muted small">(Chỉ ADMIN điều khiển)</span>
+              {% endif %}
+            </div>
+            {% endfor %}
+          {% else %}
+            <div class="text-muted small d-flex align-items-center gap-2 py-1" id="ta-status-{{ d.id }}">
+              <span class="badge bg-secondary-subtle text-secondary-emphasis border"><i class="bi bi-clock-history"></i> Máy chấm công (không có relay cửa)</span>
+              {% if d.door_label_list %}<span>{{ d.door_label_list[0].display }}</span>{% endif %}
+            </div>
+          {% endif %}
+        </div>
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+</section>
+{% else %}
+<div class="alert alert-secondary">Chưa có thiết bị</div>
+{% endfor %}
+<div id="noFilterMatchMsg" class="alert alert-secondary d-none mt-2">
+  Không có cửa nào khớp bộ lọc trạng thái đang chọn.
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+const SELECTED_AREA = {{ (selected_area or '')|tojson }};
+const AUTO_REFRESH_MS = 9000;
+let activeStatusFilter = 'all';
+let isFetchingStatus = false;
+let lastFetchedAtMs = 0;
+// Map: deviceId -> device status payload from API
+const doorStatusByDevice = {};
+
+function filterArea(val){
+  const u=new URL(location.href);
+  if(val) u.searchParams.set('area', val); else u.searchParams.delete('area');
+  location.href=u.toString();
+}
+function esc(s){if(s==null)return '';return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+function getCsrfToken(){
+  const m=document.cookie.match(/(?:^|;\s*)csrf_token=([^;]+)/);
+  return m?decodeURIComponent(m[1]):'';
+}
+function showAlert(msg,type){
+  const el=document.getElementById('pageAlert');
+  el.className='alert alert-'+type+' alert-dismissible fade show';
+  el.innerHTML=esc(msg)+'<button type="button" class="btn-close" data-bs-dismiss="alert"></button>';
+  window.scrollTo({top:0,behavior:'smooth'});
+}
+function fmtClock(dateObj){
+  const d = dateObj || new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  return p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds());
+}
+
+function renderDoorBadges(door){
+  const parts = [];
+  // 1. Lock state
+  if(door.lock_state === 'locked'){
+    parts.push('<span class="badge bg-success-subtle text-success border border-success-subtle" title="Trạng thái chốt khóa"><span class="door-status-dot bg-success"></span><i class="bi bi-lock-fill"></i> Đang khóa</span>');
+  } else if(door.lock_state === 'unlocked'){
+    parts.push('<span class="badge bg-warning text-dark fw-semibold" title="Trạng thái chốt khóa"><span class="door-status-dot bg-dark"></span><i class="bi bi-unlock-fill"></i> Đang mở khóa</span>');
+  } else if(door.lock_state === 'alarm'){
+    parts.push('<span class="badge bg-danger" title="'+esc(door.lock_label)+'"><i class="bi bi-exclamation-octagon-fill"></i> '+esc(door.lock_label||'Cảnh báo khóa')+'</span>');
+  } else {
+    parts.push('<span class="badge bg-secondary-subtle text-secondary border"><i class="bi bi-question-circle"></i> Khóa: Không rõ</span>');
+  }
+
+  // 2. Magnetic sensor state
+  if(door.magnetic_state === 'closed'){
+    parts.push('<span class="badge bg-secondary-subtle text-secondary-emphasis border" title="Cảm biến từ cánh cửa"><i class="bi bi-door-closed"></i> Cánh đóng</span>');
+  } else if(door.magnetic_state === 'open'){
+    parts.push('<span class="badge bg-info text-dark fw-semibold" title="Cảm biến từ báo cánh cửa đang mở"><i class="bi bi-door-open-fill"></i> Cánh đang mở</span>');
+  } else if(door.magnetic_state === 'alarm'){
+    parts.push('<span class="badge bg-danger" title="'+esc(door.magnetic_label)+'"><i class="bi bi-exclamation-triangle-fill"></i> '+esc(door.magnetic_label||'Cảnh báo từ')+'</span>');
+  }
+
+  // 3. Operating mode
+  if(door.mode_state === 'remain_open'){
+    parts.push('<span class="badge bg-info text-dark fw-semibold" title="Chế độ cửa"><i class="bi bi-lightning-charge-fill"></i> Luôn mở</span>');
+  } else if(door.mode_state === 'remain_closed'){
+    parts.push('<span class="badge bg-danger-subtle text-danger border border-danger-subtle fw-semibold" title="Chế độ cửa"><i class="bi bi-slash-circle-fill"></i> Luôn đóng</span>');
+  } else if(door.mode_state === 'sleep'){
+    parts.push('<span class="badge bg-secondary" title="Chế độ cửa"><i class="bi bi-moon"></i> Ngủ</span>');
+  } else if(door.mode_state === 'normal'){
+    parts.push('<span class="badge bg-body-tertiary text-body-secondary border" title="Chế độ vận hành">Chế độ: Bình thường</span>');
+  }
+
+  // 4. Card reader online / spare channel
+  if(door.reader_online === true){
+    const rList = (door.online_readers && door.online_readers.length) ? (' (R'+door.online_readers.join(',')+')') : '';
+    parts.push('<span class="badge bg-success-subtle text-success border border-success-subtle" title="Đầu đọc thẻ đang trực tuyến'+esc(rList)+'"><i class="bi bi-broadcast-pin"></i> Reader Online</span>');
+  } else if(door.reader_online === false){
+    if(door.label_is_spare){
+      parts.push('<span class="badge bg-secondary-subtle text-muted border" title="Kênh chưa đấu đầu đọc / dự phòng"><i class="bi bi-plug"></i> Dự phòng / Chưa đấu reader</span>');
+    } else {
+      parts.push('<span class="badge bg-warning-subtle text-warning-emphasis border border-warning-subtle" title="Không phát hiện đầu đọc trực tuyến trên kênh này"><i class="bi bi-plug"></i> Đầu đọc Offline</span>');
+    }
+  }
+  return parts.join('');
+}
+
+function updateDoorControlButtons(deviceId, door){
+  const wrap = document.getElementById('door-btns-'+deviceId+'-'+door.door_no);
+  if(!wrap) return;
+  const map = {
+    open:        { off: 'btn-outline-success',   on: 'btn-success fw-semibold',             active: door.lock_state === 'unlocked' },
+    close:       { off: 'btn-outline-warning',   on: 'btn-warning text-dark fw-semibold',   active: false },
+    alwaysOpen:  { off: 'btn-outline-info',      on: 'btn-info text-dark fw-semibold',      active: door.mode_state === 'remain_open' },
+    alwaysClose: { off: 'btn-outline-secondary', on: 'btn-danger fw-semibold',              active: door.mode_state === 'remain_closed' },
+  };
+  wrap.querySelectorAll('button[data-cmd]').forEach((btn) => {
+    const cmd = btn.getAttribute('data-cmd');
+    const cfg = map[cmd];
+    if(!cfg) return;
+    btn.className = 'btn btn-sm ' + (cfg.active ? cfg.on : cfg.off);
+    btn.setAttribute('aria-pressed', cfg.active ? 'true' : 'false');
+  });
+}
+
+function applyDeviceDoorStatus(dev){
+  doorStatusByDevice[dev.device_id] = dev;
+  const noteEl = document.getElementById('dev-note-'+dev.device_id);
+  if(dev.is_attendance_only){
+    if(noteEl) noteEl.textContent = '';
+    return;
+  }
+  if(!dev.ok){
+    if(noteEl){
+      noteEl.innerHTML = dev.auth_error
+        ? '<span class="text-warning"><i class="bi bi-shield-exclamation"></i> Lỗi 401</span>'
+        : '<span class="text-danger">'+esc(dev.message||'Không đọc được')+'</span>';
+    }
+    document.querySelectorAll('.door-item[data-device-id="'+dev.device_id+'"]').forEach((box) => {
+      const dn = box.getAttribute('data-door-no');
+      const badgeEl = document.getElementById('door-status-'+dev.device_id+'-'+dn);
+      if(badgeEl){
+        badgeEl.innerHTML = dev.auth_error
+          ? '<span class="badge bg-warning text-dark"><i class="bi bi-shield-exclamation"></i> Lỗi 401</span>'
+          : '<span class="badge bg-secondary"><i class="bi bi-wifi-off"></i> '+esc(dev.message||'Offline')+'</span>';
+      }
+    });
+    return;
+  }
+  if(noteEl) noteEl.textContent = '';
+  (dev.doors || []).forEach((door) => {
+    const badgeEl = document.getElementById('door-status-'+dev.device_id+'-'+door.door_no);
+    const boxEl = document.getElementById('door-box-'+dev.device_id+'-'+door.door_no);
+    if(badgeEl) badgeEl.innerHTML = renderDoorBadges(door);
+    if(boxEl){
+      boxEl.classList.remove('door-item-spare', 'door-item-open', 'door-item-unlocked', 'door-item-alarm', 'door-item-remain-closed');
+      if(door.reader_online === false && door.label_is_spare){
+        boxEl.classList.add('door-item-spare');
+      }
+      if(door.is_alarm){
+        boxEl.classList.add('door-item-alarm');
+      } else if(door.lock_state === 'unlocked'){
+        boxEl.classList.add('door-item-unlocked');
+      } else if(door.magnetic_state === 'open' || door.mode_state === 'remain_open'){
+        boxEl.classList.add('door-item-open');
+      } else if(door.mode_state === 'remain_closed'){
+        boxEl.classList.add('door-item-remain-closed');
+      }
+      boxEl.dataset.lockState = door.lock_state || '';
+      boxEl.dataset.magneticState = door.magnetic_state || '';
+      boxEl.dataset.modeState = door.mode_state || '';
+      boxEl.dataset.readerOnline = door.reader_online === true ? '1' : (door.reader_online === false ? '0' : '');
+      boxEl.dataset.isAlarm = door.is_alarm ? '1' : '0';
+      boxEl.dataset.labelSpare = door.label_is_spare ? '1' : '0';
+    }
+    updateDoorControlButtons(dev.device_id, door);
+  });
+}
+
+function recomputeAndRenderSummary(){
+  let totalChannels = 0, activeDoors = 0, spareChannels = 0;
+  let locked = 0, unlocked = 0, magneticOpen = 0, openAny = 0;
+  let remainOpen = 0, remainClosed = 0, alarm = 0;
+
+  Object.values(doorStatusByDevice).forEach((dev) => {
+    if(!dev || !dev.ok || !dev.doors) return;
+    dev.doors.forEach((d) => {
+      totalChannels++;
+      const isActive = (d.reader_online === true) || (d.reader_online == null && !d.label_is_spare);
+      if(isActive) activeDoors++; else spareChannels++;
+      if(d.is_alarm) alarm++;
+      if(d.mode_state === 'remain_open') remainOpen++;
+      if(d.mode_state === 'remain_closed') remainClosed++;
+      if(d.lock_state === 'unlocked') unlocked++;
+      if(d.magnetic_state === 'open') magneticOpen++;
+      const isOpen = (d.lock_state === 'unlocked') || (d.magnetic_state === 'open');
+      if(isOpen) openAny++;
+      else if(isActive && d.lock_state === 'locked') locked++;
+    });
+  });
+
+  document.getElementById('kpiActiveDoors').textContent = activeDoors;
+  document.getElementById('kpiTotalChannels').textContent = 'Tổng kênh: ' + totalChannels;
+  document.getElementById('kpiLocked').textContent = locked;
+  document.getElementById('kpiOpen').textContent = openAny;
+  document.getElementById('kpiOpenDetail').textContent = unlocked + ' mở khóa · ' + magneticOpen + ' cánh mở';
+  document.getElementById('kpiSpecialMode').textContent = remainOpen + remainClosed;
+  document.getElementById('kpiSpecialDetail').textContent = remainOpen + ' luôn mở · ' + remainClosed + ' luôn đóng';
+  document.getElementById('kpiAlarm').textContent = alarm;
+  document.getElementById('kpiSpare').textContent = spareChannels;
+}
+
+function matchesStatusFilter(box, filter){
+  if(filter === 'all') return true;
+  const lockSt = box.dataset.lockState || '';
+  const magSt = box.dataset.magneticState || '';
+  const modeSt = box.dataset.modeState || '';
+  const readerOn = box.dataset.readerOnline || '';
+  const isAlarm = box.dataset.isAlarm === '1';
+  const isActive = readerOn === '1' || (readerOn === '' && box.dataset.labelSpare !== '1');
+
+  if(filter === 'locked') return isActive && lockSt === 'locked' && magSt !== 'open';
+  if(filter === 'open') return lockSt === 'unlocked' || magSt === 'open';
+  if(filter === 'special_mode') return modeSt === 'remain_open' || modeSt === 'remain_closed';
+  if(filter === 'alarm') return isAlarm;
+  if(filter === 'spare') return readerOn === '0';
+  return true;
+}
+
+const FILTER_LABELS = {
+  all: 'Tất cả cửa',
+  locked: 'Đang khóa / Đóng an toàn',
+  open: 'Đang mở (mở khóa hoặc cánh đang mở)',
+  special_mode: 'Chế độ Luôn mở / Luôn đóng',
+  alarm: 'Đang cảnh báo',
+  spare: 'Kênh dự phòng / Đầu đọc chưa online',
+};
+
+function applyStatusFilter(){
+  let visibleDoors = 0;
+  document.querySelectorAll('.area-group-section').forEach((sec) => {
+    let visibleDevs = 0;
+    sec.querySelectorAll('.device-card-col').forEach((col) => {
+      const doorCount = parseInt(col.getAttribute('data-door-count') || '0', 10);
+      if(doorCount <= 0){
+        const showTa = activeStatusFilter === 'all';
+        col.classList.toggle('d-none', !showTa);
+        if(showTa) visibleDevs++;
+        return;
+      }
+      let devVisibleDoors = 0;
+      col.querySelectorAll('.door-item').forEach((box) => {
+        const ok = matchesStatusFilter(box, activeStatusFilter);
+        box.classList.toggle('d-none', !ok);
+        if(ok){ devVisibleDoors++; visibleDoors++; }
+      });
+      col.classList.toggle('d-none', devVisibleDoors === 0);
+      if(devVisibleDoors > 0) visibleDevs++;
+    });
+    sec.classList.toggle('d-none', visibleDevs === 0);
+    const cntEl = sec.querySelector('.area-dev-count');
+    if(cntEl) cntEl.textContent = visibleDevs;
+  });
+
+  const banner = document.getElementById('filterBanner');
+  const bannerTxt = document.getElementById('filterBannerText');
+  const emptyMsg = document.getElementById('noFilterMatchMsg');
+  if(activeStatusFilter === 'all'){
+    banner.classList.add('d-none');
+    emptyMsg.classList.add('d-none');
+  } else {
+    banner.classList.remove('d-none');
+    bannerTxt.textContent = 'Đang lọc theo trạng thái: ' + (FILTER_LABELS[activeStatusFilter] || activeStatusFilter) + ' — ' + visibleDoors + ' cửa';
+    emptyMsg.classList.toggle('d-none', visibleDoors > 0);
+  }
+}
+
+function setStatusFilter(filter){
+  activeStatusFilter = (activeStatusFilter === filter && filter !== 'all') ? 'all' : filter;
+  document.querySelectorAll('#doorSummaryBar .door-kpi-card').forEach((card) => {
+    const isSel = card.getAttribute('data-filter') === activeStatusFilter;
+    card.classList.toggle('kpi-active', isSel);
+    card.classList.toggle('border-primary', isSel);
+  });
+  applyStatusFilter();
+}
+
+async function refreshAllDoorStatuses(manual){
+  if(isFetchingStatus) return;
+  isFetchingStatus = true;
+  const btn = document.getElementById('btnRefreshStatus');
+  if(btn && manual){
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Đang cập nhật...';
+  }
+  try{
+    let url = '/api/v1/devices/doors/status';
+    if(SELECTED_AREA) url += '?area_name=' + encodeURIComponent(SELECTED_AREA);
+    const r = await fetch(url, { credentials: 'same-origin' });
+    if(!r.ok) throw new Error('HTTP ' + r.status);
+    const data = await r.json();
+    (data.devices || []).forEach(applyDeviceDoorStatus);
+    recomputeAndRenderSummary();
+    applyStatusFilter();
+    lastFetchedAtMs = Date.now();
+    const lbl = document.getElementById('lastUpdatedLabel');
+    if(lbl){
+      const ms = data.elapsed_ms != null ? (' · ' + data.elapsed_ms + 'ms') : '';
+      lbl.textContent = 'Cập nhật lúc ' + fmtClock(new Date()) + ms;
+    }
+  } catch(e){
+    const lbl = document.getElementById('lastUpdatedLabel');
+    if(lbl) lbl.textContent = 'Lỗi đọc trạng thái (' + e.message + ')';
+  } finally {
+    isFetchingStatus = false;
+    if(btn && manual){
+      btn.disabled = false;
+      btn.innerHTML = '<i class="bi bi-arrow-clockwise"></i> Làm mới trạng thái';
+    }
+  }
+}
+
+async function refreshDeviceDoorStatus(deviceId, btn){
+  if(btn){ btn.disabled = true; btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span>'; }
+  try{
+    const r = await fetch('/api/v1/devices/' + deviceId + '/doors/status', { credentials: 'same-origin' });
+    if(!r.ok) throw new Error('HTTP ' + r.status);
+    const dev = await r.json();
+    applyDeviceDoorStatus(dev);
+    recomputeAndRenderSummary();
+    applyStatusFilter();
+    const lbl = document.getElementById('lastUpdatedLabel');
+    if(lbl) lbl.textContent = 'Cập nhật lúc ' + fmtClock(new Date()) + ' (' + esc(dev.device_name || ('#'+deviceId)) + ')';
+  } catch(e){
+    if(btn) showAlert('Không đọc được trạng thái cửa: ' + e.message, 'warning');
+  } finally {
+    if(btn){ btn.disabled = false; btn.innerHTML = '<i class="bi bi-arrow-clockwise"></i>'; }
+  }
+}
+
+const CMD_LABELS={open:'Mở cửa',close:'Đóng cửa',alwaysOpen:'Luôn mở',alwaysClose:'Luôn đóng'};
+async function doorCmd(deviceId, doorNo, cmd, deviceName, doorLabel){
+  if(!confirm((CMD_LABELS[cmd]||cmd)+' — '+deviceName+' ('+(doorLabel||('Cửa '+doorNo))+')?')) return;
+  try{
+    const r=await fetch('/api/v1/devices/'+deviceId+'/doors/'+doorNo+'/control',{
+      method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':getCsrfToken()},body:JSON.stringify({cmd:cmd})
+    });
+    let data={}; try{data=await r.json();}catch(e){}
+    if(!r.ok) throw new Error(data.detail||('HTTP '+r.status));
+    showAlert(deviceName+' · '+(doorLabel||('Cửa '+doorNo))+' · '+(CMD_LABELS[cmd]||cmd)+': '+(data.message||'OK'),'success');
+    // Immediately refresh that device's door status ~600ms after control command
+    setTimeout(() => refreshDeviceDoorStatus(deviceId), 600);
+  }catch(e){showAlert('Lỗi: '+e.message,'danger');}
+}
+async function readIsapiDoorNames(deviceId, deviceName, btn){
+  if(btn){ btn.disabled=true; btn.innerHTML='<span class="spinner-border spinner-border-sm"></span> Đang đọc...'; }
+  try{
+    const r=await fetch('/api/v1/devices/'+deviceId+'/read-door-names',{
+      method:'POST',headers:{'X-CSRF-Token':getCsrfToken()}
+    });
+    let data={}; try{data=await r.json();}catch(e){}
+    if(!r.ok) throw new Error(data.detail||('HTTP '+r.status));
+    if(!data.ok){
+      showAlert(deviceName+': '+(data.message||'Không đọc được tên cửa từ ISAPI'), data.auth_error?'warning':'danger');
+    } else {
+      showAlert(deviceName+': '+(data.message||'Đã đọc tên cửa từ ISAPI'), 'success');
+      setTimeout(()=>location.reload(), 900);
+    }
+  }catch(e){showAlert('Lỗi đọc ISAPI ('+deviceName+'): '+e.message,'danger');}
+  if(btn){ btn.disabled=false; btn.innerHTML='<i class="bi bi-broadcast"></i> Đọc tên cửa từ ISAPI'; }
+}
+async function rescanAllDoors(){
+  const btn=document.getElementById('btnRescanAllDoors');
+  if(btn){ btn.disabled=true; btn.innerHTML='<span class="spinner-border spinner-border-sm"></span> Đang quét ISAPI...'; }
+  try{
+    const r=await fetch('/api/v1/access-groups/rescan-doors',{
+      method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':getCsrfToken()},body:'{}'
+    });
+    let data={}; try{data=await r.json();}catch(e){}
+    if(!r.ok) throw new Error(data.detail||('HTTP '+r.status));
+    showAlert(data.message||'Đã quét & đối chiếu lại cửa từ thiết bị', data.ok?'success':'warning');
+    setTimeout(()=>location.reload(), 1200);
+  }catch(e){showAlert('Lỗi quét ISAPI: '+e.message,'danger');}
+  if(btn){ btn.disabled=false; btn.innerHTML='<i class="bi bi-broadcast"></i> Quét &amp; đối chiếu lại cửa từ thiết bị'; }
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  refreshAllDoorStatuses(false);
+  setInterval(() => {
+    if(document.visibilityState === 'visible'){
+      refreshAllDoorStatuses(false);
+    }
+  }, AUTO_REFRESH_MS);
+  document.addEventListener('visibilitychange', () => {
+    if(document.visibilityState === 'visible' && (Date.now() - lastFetchedAtMs) >= AUTO_REFRESH_MS){
+      refreshAllDoorStatuses(false);
+    }
+  });
+});
+</script>
+{% endblock %}

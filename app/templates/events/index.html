@@ -1,0 +1,171 @@
+{% extends "base.html" %}
+{% block title %}Events - Hik Access System{% endblock %}
+{% block page_title %}Events{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-3">
+  <h2 class="mb-0"><i class="bi bi-door-open"></i> Sự kiện truy cập</h2>
+  <div class="d-flex gap-2">
+    {% if user_role == 'ADMIN' %}
+    <button class="btn btn-primary btn-sm" id="btnSync" onclick="syncEvents()"><i class="bi bi-cloud-arrow-down"></i> Đồng bộ từ thiết bị</button>
+    {% endif %}
+    <a class="btn btn-outline-secondary btn-sm" id="btnExport" href="/api/v1/events/export.csv" download><i class="bi bi-download"></i> Xuất CSV</a>
+  </div>
+</div>
+<div id="pageAlert" class="alert d-none"></div>
+
+<div class="card mb-3">
+  <div class="card-body">
+    <div class="row g-2 align-items-end">
+      <div class="col-md-3">
+        <label class="form-label">Thiết bị</label>
+        <select id="fDevice" class="form-select form-select-sm">
+          <option value="">Tất cả thiết bị</option>
+          {% for d in devices %}<option value="{{ d.id }}">{{ d.name }} ({{ d.host }})</option>{% endfor %}
+        </select>
+      </div>
+      <div class="col-md-2">
+        <label class="form-label">Mã nhân viên</label>
+        <input id="fEmployee" class="form-control form-control-sm" placeholder="employeeNo">
+      </div>
+      <div class="col-md-2">
+        <label class="form-label">Từ thời gian</label>
+        <input id="fStart" type="datetime-local" class="form-control form-control-sm">
+      </div>
+      <div class="col-md-2">
+        <label class="form-label">Đến thời gian</label>
+        <input id="fEnd" type="datetime-local" class="form-control form-control-sm">
+      </div>
+      <div class="col-md-3">
+        <label class="form-label">Kết quả</label>
+        <select id="fResult" class="form-select form-select-sm">
+          <option value="">Tất cả</option>
+          <option value="granted">Được phép (granted)</option>
+          <option value="denied">Từ chối (denied)</option>
+          <option value="other">Khác</option>
+        </select>
+      </div>
+      <div class="col-md-4">
+        <label class="form-label">Tìm kiếm (người, thẻ, mô tả, mã NV)</label>
+        <input id="fQuery" class="form-control form-control-sm" placeholder="Từ khóa..." onkeydown="if(event.key==='Enter') loadEvents(1)">
+      </div>
+      <div class="col-md-3">
+        <label class="form-label">Số dòng / trang</label>
+        <select id="fPerPage" class="form-select form-select-sm">
+          <option value="50">50</option>
+          <option value="100">100</option>
+          <option value="200">200</option>
+        </select>
+      </div>
+      <div class="col-md-5 d-flex gap-2">
+        <button class="btn btn-primary btn-sm" onclick="loadEvents(1)"><i class="bi bi-funnel"></i> Lọc</button>
+        <button class="btn btn-outline-secondary btn-sm" onclick="resetFilters()"><i class="bi bi-arrow-counterclockwise"></i> Đặt lại</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-body p-0">
+    <div class="table-responsive">
+      <table class="table table-sm table-striped align-middle mb-0">
+        <thead><tr><th>Thời gian</th><th>Thiết bị</th><th>Mã NV</th><th>Họ tên</th><th>Thẻ</th><th>Cửa</th><th>Kết quả</th><th>Mô tả</th><th>Xác thực</th></tr></thead>
+        <tbody id="eventRows"><tr><td colspan="9" class="text-center text-muted py-4">Đang tải...</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+  <div class="card-footer d-flex justify-content-between align-items-center">
+    <span class="small text-muted" id="pagerInfo"></span>
+    <div class="btn-group btn-group-sm">
+      <button class="btn btn-outline-secondary" id="prevPage" onclick="loadEvents(currentPage - 1)">&laquo; Trước</button>
+      <button class="btn btn-outline-secondary" id="nextPage" onclick="loadEvents(currentPage + 1)">Sau &raquo;</button>
+    </div>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+let currentPage = 1;
+let currentPages = 1;
+function esc(s){if(s==null)return '';return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+function showAlert(msg,type){
+  const el=document.getElementById('pageAlert');
+  el.className='alert alert-'+type+' alert-dismissible fade show';
+  el.innerHTML=esc(msg)+'<button type="button" class="btn-close" data-bs-dismiss="alert"></button>';
+  window.scrollTo({top:0,behavior:'smooth'});
+}
+async function api(url,opts={}){
+  const r=await fetch(url,opts); let data=null; try{data=await r.json();}catch(e){}
+  if(!r.ok) throw new Error((data&&data.detail)||('HTTP '+r.status)); return data;
+}
+function toIso(v){
+  if(!v) return '';
+  const d=new Date(v);
+  return isNaN(d.getTime()) ? '' : d.toISOString();
+}
+function buildParams(){
+  const p=new URLSearchParams();
+  const dev=document.getElementById('fDevice').value; if(dev) p.set('device_id',dev);
+  const emp=document.getElementById('fEmployee').value.trim(); if(emp) p.set('employee_no',emp);
+  const q=document.getElementById('fQuery').value.trim(); if(q) p.set('q',q);
+  const start=toIso(document.getElementById('fStart').value); if(start) p.set('start',start);
+  const end=toIso(document.getElementById('fEnd').value); if(end) p.set('end',end);
+  const res=document.getElementById('fResult').value; if(res) p.set('result',res);
+  p.set('per_page',document.getElementById('fPerPage').value);
+  return p;
+}
+function updateExportLink(){
+  const p=buildParams(); p.delete('per_page');
+  document.getElementById('btnExport').href='/api/v1/events/export.csv?'+p.toString();
+}
+function resetFilters(){
+  ['fDevice','fEmployee','fStart','fEnd','fResult','fQuery'].forEach(id=>document.getElementById(id).value='');
+  loadEvents(1);
+}
+async function loadEvents(page){
+  page=Math.max(1,page||1);
+  const p=buildParams(); p.set('page',page);
+  updateExportLink();
+  const tbody=document.getElementById('eventRows');
+  try{
+    const data=await api('/api/v1/events?'+p.toString());
+    currentPage=data.page; currentPages=data.pages;
+    document.getElementById('pagerInfo').textContent='Trang '+data.page+'/'+data.pages+' · '+data.total+' sự kiện';
+    document.getElementById('prevPage').disabled=data.page<=1;
+    document.getElementById('nextPage').disabled=data.page>=data.pages;
+    if(!data.items.length){tbody.innerHTML='<tr><td colspan="9" class="text-center text-muted py-4">Không có sự kiện phù hợp</td></tr>';return;}
+    tbody.innerHTML=data.items.map(ev=>{
+      let badge='<span class="badge bg-secondary">'+esc(ev.event_label)+'</span>';
+      if(ev.event_type==='ACCESS_GRANTED') badge='<span class="badge bg-success">'+esc(ev.event_label)+'</span>';
+      else if(ev.event_type==='ACCESS_DENIED') badge='<span class="badge bg-danger">'+esc(ev.event_label)+'</span>';
+      return '<tr>'+
+        '<td class="small text-nowrap">'+esc(ev.event_time)+'</td>'+
+        '<td class="small">'+esc(ev.device_name||'--')+'</td>'+
+        '<td class="font-monospace small">'+esc(ev.employee_no||'--')+'</td>'+
+        '<td>'+esc(ev.person_name||'--')+'</td>'+
+        '<td class="small">'+esc(ev.card_no||'--')+'</td>'+
+        '<td class="small">'+esc(ev.door_no!=null?ev.door_no:'--')+'</td>'+
+        '<td>'+badge+'</td>'+
+        '<td class="small text-muted">major '+esc(ev.major)+' / minor '+esc(ev.minor)+'</td>'+
+        '<td class="small">'+esc(ev.verify_mode||'--')+'</td>'+
+        '</tr>';
+    }).join('');
+  }catch(e){
+    tbody.innerHTML='<tr><td colspan="9" class="text-danger text-center py-4">Lỗi: '+esc(e.message)+'</td></tr>';
+  }
+}
+async function syncEvents(){
+  const btn=document.getElementById('btnSync');
+  const hours=prompt('Đồng bộ sự kiện trong bao nhiêu giờ gần nhất? (tối đa 168)', '24');
+  if(hours===null) return;
+  btn.disabled=true; btn.innerHTML='<span class="spinner-border spinner-border-sm"></span> Đang đồng bộ...';
+  try{
+    const res=await api('/api/v1/events/sync',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({hours:parseFloat(hours)||24})});
+    const t=res.totals||{};
+    showAlert('Đồng bộ xong: '+t.synced+' sự kiện mới, '+t.skipped+' bỏ qua, '+t.failed_devices+' thiết bị lỗi', t.failed_devices?'warning':'success');
+    loadEvents(1);
+  }catch(e){showAlert('Lỗi: '+e.message,'danger');}
+  btn.disabled=false; btn.innerHTML='<i class="bi bi-cloud-arrow-down"></i> Đồng bộ từ thiết bị';
+}
+loadEvents(1);
+</script>
+{% endblock %}

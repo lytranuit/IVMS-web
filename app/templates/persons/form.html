@@ -1,0 +1,1238 @@
+{% extends "base.html" %}
+{% block title %}{{ 'Thêm nhân sự' if form_mode == 'new' else 'Hồ sơ nhân sự' }} - Hik Access System{% endblock %}
+{% block page_title %}Persons{% endblock %}
+{% block head_extra %}
+<style>
+  .cred-row-label {
+    font-size: .85rem;
+    font-weight: 600;
+    color: var(--bs-secondary-color);
+    margin-bottom: .45rem;
+  }
+  .cred-tile-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .65rem;
+    align-items: stretch;
+  }
+  .cred-card-tile {
+    position: relative;
+    min-width: 158px;
+    height: 78px;
+    border-radius: .5rem;
+    padding: .55rem .75rem;
+    background: linear-gradient(135deg, #334155 0%, #1e293b 100%);
+    color: #fff;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, .18);
+  }
+  .cred-fp-tile {
+    position: relative;
+    width: 158px;
+    height: 82px;
+    border-radius: .5rem;
+    padding: .55rem .7rem;
+    background: linear-gradient(135deg, #3b82f6 0%, #1d4ed8 100%);
+    color: #fff;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    overflow: hidden;
+    box-shadow: 0 2px 8px rgba(37, 99, 235, .28);
+  }
+  .cred-fp-tile.duress {
+    background: linear-gradient(135deg, #ef4444 0%, #b91c1c 100%);
+    box-shadow: 0 2px 8px rgba(220, 38, 38, .28);
+  }
+  .cred-fp-tile .fp-watermark {
+    position: absolute;
+    right: -6px;
+    bottom: -10px;
+    font-size: 3.6rem;
+    opacity: .2;
+    pointer-events: none;
+    line-height: 1;
+  }
+  .cred-tile-remove {
+    position: absolute;
+    top: 4px;
+    right: 6px;
+    color: rgba(255, 255, 255, .82);
+    text-decoration: none;
+    font-size: .95rem;
+    line-height: 1;
+    cursor: pointer;
+    background: transparent;
+    border: 0;
+    padding: 0 2px;
+  }
+  .cred-tile-remove:hover {
+    color: #fff;
+    transform: scale(1.15);
+  }
+  .cred-add-tile {
+    width: 82px;
+    height: 82px;
+    border: 2px dashed var(--bs-border-color);
+    border-radius: .5rem;
+    background: transparent;
+    color: var(--bs-secondary-color);
+    display: inline-flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    font-size: 1.5rem;
+    cursor: pointer;
+    transition: all .15s ease;
+  }
+  .cred-add-tile.card-add { height: 78px; }
+  .cred-add-tile:hover {
+    border-color: var(--bs-primary);
+    color: var(--bs-primary);
+    background: rgba(var(--bs-primary-rgb), .06);
+  }
+  .face-frame {
+    width: 148px;
+    height: 168px;
+    border-radius: .6rem;
+    border: 2px dashed var(--bs-border-color);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    background: rgba(var(--bs-secondary-rgb), .08);
+    margin: 0 auto;
+    position: relative;
+  }
+  .face-frame img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+  .group-picker-box {
+    max-height: 360px;
+    overflow-y: auto;
+    border: 1px solid var(--bs-border-color);
+    border-radius: .45rem;
+    padding: .35rem;
+  }
+  .group-picker-item {
+    border-radius: .35rem;
+    padding: .38rem .5rem;
+    cursor: pointer;
+    transition: background-color .12s ease;
+  }
+  .group-picker-item:hover {
+    background: rgba(var(--bs-primary-rgb), .08);
+  }
+  .fp-scanner-stage {
+    width: 116px;
+    height: 116px;
+    margin: .5rem auto;
+    border-radius: 50%;
+    border: 2px solid var(--bs-border-color);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 3.4rem;
+    color: #64748b;
+    background: rgba(100, 116, 139, .08);
+    transition: all .25s ease;
+  }
+  .fp-scanner-stage.scanning {
+    border-color: #3b82f6;
+    color: #3b82f6;
+    background: rgba(59, 130, 246, .14);
+    animation: fpPulse 1.2s ease-in-out infinite;
+  }
+  .fp-scanner-stage.success {
+    border-color: #22c55e;
+    color: #22c55e;
+    background: rgba(34, 197, 94, .14);
+  }
+  .fp-scanner-stage.error {
+    border-color: #ef4444;
+    color: #ef4444;
+    background: rgba(239, 68, 68, .12);
+  }
+  @keyframes fpPulse {
+    0% { box-shadow: 0 0 0 0 rgba(59, 130, 246, .45); }
+    70% { box-shadow: 0 0 0 18px rgba(59, 130, 246, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(59, 130, 246, 0); }
+  }
+</style>
+{% endblock %}
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+  <div class="d-flex align-items-center gap-2">
+    <h2 class="mb-0"><i class="bi bi-person-vcard"></i> {{ 'Add Person' if form_mode == 'new' else 'Edit Person' }}</h2>
+    {% if person %}
+    <span class="badge bg-secondary font-monospace">{{ person.employee_no }}</span>
+    {% endif %}
+  </div>
+  <div class="d-flex flex-wrap gap-2">
+    {% if user_role in ('ADMIN', 'HR') %}
+    <button class="btn btn-primary btn-sm" id="btnSaveOnly" onclick="savePerson(false)"><i class="bi bi-save"></i> Lưu</button>
+    <button class="btn btn-success btn-sm" id="btnSaveAndSync" onclick="savePerson(true)"><i class="bi bi-lightning-charge"></i> Lưu &amp; Đồng bộ xuống AC</button>
+    {% endif %}
+    <a href="/persons" class="btn btn-outline-secondary btn-sm"><i class="bi bi-arrow-left"></i> Danh sách</a>
+  </div>
+</div>
+
+<div id="formAlert" class="alert d-none"></div>
+
+<div class="row g-3">
+  <!-- LEFT COLUMN: 1. Basic Information + 2. Credential -->
+  <div class="col-lg-7">
+    <!-- SECTION 1: Basic Information & Add Face & Validity Period -->
+    <div class="card">
+      <div class="card-header d-flex justify-content-between align-items-center">
+        <span class="fw-semibold"><i class="bi bi-person-lines-fill text-primary me-1"></i> 1. Basic Information</span>
+        {% if person %}
+        <span class="badge bg-{{ 'danger' if person.is_expired else 'success' }}">
+          {{ 'Expired' if person.is_expired else 'Not Expired' }}
+        </span>
+        {% endif %}
+      </div>
+      <div class="card-body">
+        <div class="row g-3">
+          <div class="col-md-8">
+            <div class="row g-2">
+              <div class="col-sm-5">
+                <label class="form-label small fw-semibold mb-1">Person ID (Mã NV) *</label>
+                <input id="employee_no" class="form-control form-control-sm font-monospace" value="{{ person.employee_no if person else '' }}" {% if form_mode == 'edit' %}disabled{% endif %} placeholder="VD: NV00101">
+              </div>
+              <div class="col-sm-7">
+                <label class="form-label small fw-semibold mb-1">Name (Họ và tên) *</label>
+                <input id="full_name" class="form-control form-control-sm" value="{{ person.full_name if person else '' }}" placeholder="Nguyễn Văn A">
+              </div>
+              <div class="col-sm-7">
+                <label class="form-label small fw-semibold mb-1">Organization (Phòng ban)</label>
+                <select id="folder_id" class="form-select form-select-sm">
+                  <option value="">-- Chưa phân phòng ban --</option>
+                  {% for f in folders %}
+                  <option value="{{ f.id }}" {% if person and person.folder_id == f.id %}selected{% endif %}>{% for _ in range(f.depth or 0) %}&nbsp;&nbsp;{% endfor %}{{ f.name }}</option>
+                  {% endfor %}
+                </select>
+              </div>
+              <div class="col-sm-5">
+                <label class="form-label small fw-semibold mb-1">Gender (Giới tính)</label>
+                <select id="gender" class="form-select form-select-sm">
+                  <option value="">--</option>
+                  <option value="male" {% if person and person.gender == 'male' %}selected{% endif %}>Male (Nam)</option>
+                  <option value="female" {% if person and person.gender == 'female' %}selected{% endif %}>Female (Nữ)</option>
+                </select>
+              </div>
+              <div class="col-sm-6">
+                <label class="form-label small fw-semibold mb-1">Tel. (Điện thoại)</label>
+                <input id="phone" class="form-control form-control-sm" value="{{ person.phone if person and person.phone else '' }}" placeholder="090xxxxxxx">
+              </div>
+              <div class="col-sm-6">
+                <label class="form-label small fw-semibold mb-1">Email</label>
+                <input id="email" type="email" class="form-control form-control-sm" value="{{ person.email if person and person.email else '' }}" placeholder="name@company.com">
+              </div>
+              <div class="col-sm-5">
+                <label class="form-label small fw-semibold mb-1">Trạng thái</label>
+                <select id="status" class="form-select form-select-sm">
+                  <option value="active" {% if not person or person.status == 'active' %}selected{% endif %}>Active (Đang hoạt động)</option>
+                  <option value="inactive" {% if person and person.status == 'inactive' %}selected{% endif %}>Inactive (Khóa / Nghỉ việc)</option>
+                </select>
+              </div>
+              <div class="col-sm-7">
+                <label class="form-label small fw-semibold mb-1">PIN (tùy chọn)</label>
+                <input id="pin" type="password" class="form-control form-control-sm" autocomplete="new-password" placeholder="{{ 'Để trống = giữ nguyên' if form_mode == 'edit' else '4-8 chữ số' }}">
+              </div>
+            </div>
+          </div>
+
+          <!-- Add Face Column -->
+          <div class="col-md-4 text-center">
+            <label class="form-label small fw-semibold mb-1 d-block">Add Face (Ảnh khuôn mặt)</label>
+            <div class="face-frame mb-2">
+              <img id="facePreview" src="{{ ('/' + person.face_image_path) if person and person.face_image_path else '' }}" style="{{ '' if person and person.face_image_path else 'display:none' }}" alt="Face">
+              <div id="facePlaceholder" class="text-muted small px-2" style="{{ 'display:none' if person and person.face_image_path else '' }}">
+                <i class="bi bi-person-bounding-box fs-2 d-block mb-1"></i>
+                Chưa có ảnh
+              </div>
+            </div>
+            {% if user_role in ('ADMIN', 'HR') %}
+            <input type="file" id="faceFile" class="d-none" accept=".jpg,.jpeg,.png" onchange="onFaceFilePicked(this)">
+            <div class="d-flex flex-wrap justify-content-center gap-1">
+              <button type="button" class="btn btn-outline-primary btn-sm" onclick="document.getElementById('faceFile').click()" title="Tải ảnh JPG/PNG từ máy">
+                <i class="bi bi-upload"></i> Tải ảnh
+              </button>
+              <button type="button" class="btn btn-outline-info btn-sm" onclick="openWebcamModal()" title="Chụp trực tiếp từ Webcam trình duyệt">
+                <i class="bi bi-camera-video"></i> Webcam
+              </button>
+              <button type="button" class="btn btn-outline-danger btn-sm {{ '' if person and person.face_image_path else 'd-none' }}" id="btnRemoveFace" onclick="removeFace()" title="Xóa ảnh">
+                <i class="bi bi-x-lg"></i>
+              </button>
+            </div>
+            {% endif %}
+            <div class="form-text mt-1" id="faceStatus">JPG/PNG tối đa 5MB</div>
+          </div>
+        </div>
+
+        <!-- Validity Period + Extend Dropdown (iVMS-4200 style) -->
+        <div class="border-top mt-3 pt-3">
+          <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+            <label class="form-label small fw-semibold mb-0"><i class="bi bi-calendar-range text-primary me-1"></i> Validity Period (Thời hạn hiệu lực)</label>
+            <div class="btn-group btn-group-sm">
+              <button type="button" class="btn btn-outline-secondary" onclick="extendValidity(1)" title="Gia hạn thêm 1 năm">+1 năm</button>
+              <button type="button" class="btn btn-outline-secondary" onclick="extendValidity(5)" title="Gia hạn thêm 5 năm">+5 năm</button>
+              <button type="button" class="btn btn-outline-secondary" onclick="extendValidity(10)" title="Gia hạn thêm 10 năm">+10 năm</button>
+              <button type="button" class="btn btn-outline-danger" onclick="expireNow()" title="Đặt hết hạn và khóa ngay lập tức"><i class="bi bi-lock"></i> Khóa/Hết hạn ngay</button>
+            </div>
+          </div>
+          <div class="row g-2">
+            <div class="col-md-6">
+              <label class="form-label small text-muted mb-1">Effective Time (Hiệu lực từ)</label>
+              <input id="validity_start" type="datetime-local" class="form-control form-control-sm">
+            </div>
+            <div class="col-md-6">
+              <label class="form-label small text-muted mb-1">Expiry Time (Hết hạn đến)</label>
+              <input id="validity_end" type="datetime-local" class="form-control form-control-sm">
+            </div>
+            <div class="col-12">
+              <label class="form-label small text-muted mb-1">Remark (Ghi chú)</label>
+              <input id="note" class="form-control form-control-sm" value="{{ person.note if person and person.note else '' }}" placeholder="Ghi chú chức vụ, ca làm việc...">
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- SECTION 2: Credential (Card + Fingerprint) -->
+    <div class="card mt-3" id="credentialCard">
+      <div class="card-header d-flex justify-content-between align-items-center">
+        <span class="fw-semibold"><i class="bi bi-shield-lock text-primary me-1"></i> 2. Credential (Thẻ &amp; Vân tay)</span>
+        <span class="small text-muted">Chuẩn iVMS-4200</span>
+      </div>
+      <div class="card-body">
+        <!-- Card sub-section -->
+        <div class="mb-4">
+          <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+            <div class="cred-row-label mb-0"><i class="bi bi-credit-card-2-front me-1"></i> Card</div>
+            {% if user_role in ('ADMIN', 'HR') %}
+            <button type="button" class="btn btn-outline-info btn-sm" onclick="openRecentSwipesModal()" title="Đọc mã thẻ vừa quẹt gần nhất từ các đầu đọc trong mạng">
+              <i class="bi bi-broadcast"></i> Đọc thẻ vừa quẹt gần nhất
+            </button>
+            {% endif %}
+          </div>
+          <div class="cred-tile-grid" id="cardGrid"></div>
+          <div id="inlineAddCardRow" class="mt-2 d-none border rounded p-2 bg-body-tertiary">
+            <div class="row g-2 align-items-center">
+              <div class="col-sm-5">
+                <input id="newCardNo" class="form-control form-control-sm font-monospace" placeholder="Quẹt đầu đọc USB hoặc nhập mã thẻ..." onkeydown="if(event.key==='Enter'){confirmAddCard();event.preventDefault();}">
+              </div>
+              <div class="col-sm-4">
+                <select id="newCardType" class="form-select form-select-sm">
+                  <option value="normalCard" selected>Normal Card</option>
+                  <option value="patrolCard">Patrol Card</option>
+                  <option value="hijackCard">Duress / Hijack Card</option>
+                  <option value="superCard">Super Card</option>
+                </select>
+              </div>
+              <div class="col-sm-3 d-flex gap-1">
+                <button class="btn btn-primary btn-sm flex-grow-1" type="button" onclick="confirmAddCard()"><i class="bi bi-check-lg"></i> Thêm</button>
+                <button class="btn btn-outline-secondary btn-sm" type="button" onclick="toggleAddCardInput(false)">Hủy</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Fingerprint sub-section -->
+        <div>
+          <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+            <div class="cred-row-label mb-0"><i class="bi bi-fingerprint me-1"></i> Fingerprint</div>
+            {% if form_mode == 'edit' and user_role in ('ADMIN', 'HR') %}
+            <button type="button" class="btn btn-outline-info btn-sm" id="btnPullFingerprints" onclick="pullFingerprintsFromDevice()" title="Đọc chỉ đọc ISAPI các dấu vân tay nhân sự này đã đăng ký trên máy chấm công / đầu đọc">
+              <i class="bi bi-download"></i> Lấy vân tay từ thiết bị
+            </button>
+            {% endif %}
+          </div>
+          <div class="cred-tile-grid" id="fingerprintGrid"></div>
+          {% if form_mode == 'new' %}
+          <div class="form-text mt-2">
+            Có thể bấm ô <strong>+</strong> để thêm thẻ / thu vân tay ngay khi tạo mới — toàn bộ sẽ lưu cùng hồ sơ khi nhấn <strong>Lưu</strong>.
+          </div>
+          {% endif %}
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- RIGHT COLUMN: 3. Access Groups Assignment + Sync History -->
+  <div class="col-lg-5">
+    <div class="card">
+      <div class="card-header d-flex justify-content-between align-items-center">
+        <span class="fw-semibold"><i class="bi bi-diagram-3 text-primary me-1"></i> 3. Access Groups</span>
+        <span class="badge bg-info text-dark" id="selectedGroupsBadge">0 nhóm đã chọn</span>
+      </div>
+      <div class="card-body">
+        <div class="input-group input-group-sm mb-2">
+          <span class="input-group-text"><i class="bi bi-search"></i></span>
+          <input id="personGroupSearch" type="search" class="form-control" placeholder="Tìm nhanh trong {{ groups|length }} nhóm cửa (VD: R.QC.1, Kho...)" oninput="filterPersonGroups()">
+          {% if user_role in ('ADMIN', 'HR') %}
+          <button type="button" class="btn btn-outline-secondary" onclick="toggleVisiblePersonGroups(true)" title="Chọn các nhóm đang lọc">Tất cả</button>
+          <button type="button" class="btn btn-outline-secondary" onclick="toggleVisiblePersonGroups(false)" title="Bỏ chọn các nhóm đang lọc">Bỏ</button>
+          {% endif %}
+        </div>
+
+        {% set assigned_ids = (person.groups|map(attribute='id')|list) if person and person.groups else [] %}
+        <div class="group-picker-box" id="personGroupList">
+          {% for g in groups %}
+          <label class="d-flex align-items-start gap-2 group-picker-item border-bottom small person-grp-row"
+                 data-search="{{ (g.name ~ ' ' ~ (g.door_codes_text or ''))|lower }}">
+            <input type="checkbox" class="form-check-input person-grp-chk mt-1" value="{{ g.id }}"
+                   {% if g.id in assigned_ids %}checked{% endif %}
+                   {% if user_role not in ('ADMIN', 'HR') %}disabled{% endif %}
+                   onchange="updateSelectedGroupsCount()">
+            <span class="flex-grow-1">
+              <span class="fw-semibold">{{ g.name }}</span>
+              <span class="badge bg-secondary ms-1">{{ g.door_count }} cửa</span>
+              {% if g.door_codes_text %}
+              <div class="text-muted text-truncate" style="font-size:.74rem;max-width:320px" title="{{ g.door_codes_text }}">{{ g.door_codes_text }}</div>
+              {% endif %}
+            </span>
+          </label>
+          {% endfor %}
+        </div>
+
+        {% if user_role in ('ADMIN', 'HR') %}
+        <div class="d-flex flex-wrap gap-2 mt-3">
+          <button type="button" class="btn btn-primary btn-sm flex-grow-1" onclick="savePerson(false)">
+            <i class="bi bi-save"></i> Lưu (Đánh dấu To be applied)
+          </button>
+          <button type="button" class="btn btn-success btn-sm flex-grow-1" onclick="savePerson(true)">
+            <i class="bi bi-lightning-charge"></i> Lưu &amp; Đồng bộ xuống AC
+          </button>
+        </div>
+        {% endif %}
+      </div>
+    </div>
+
+    {% if form_mode == 'edit' %}
+    <div class="card mt-3">
+      <div class="card-header d-flex justify-content-between align-items-center">
+        <span class="fw-semibold"><i class="bi bi-clock-history text-info me-1"></i> Lịch sử đồng bộ thiết bị</span>
+        <div class="d-flex gap-1">
+          {% if user_role in ('ADMIN', 'HR') %}
+          <button class="btn btn-sm btn-outline-primary" onclick="syncNow()"><i class="bi bi-lightning-charge"></i> Đồng bộ ngay</button>
+          <button class="btn btn-sm btn-outline-danger" onclick="removePerson()"><i class="bi bi-trash"></i></button>
+          {% endif %}
+        </div>
+      </div>
+      <div class="card-body p-0" style="max-height:260px;overflow-y:auto">
+        <div id="syncLogs" class="small p-2 text-muted">Đang tải...</div>
+      </div>
+    </div>
+    {% endif %}
+  </div>
+</div>
+
+<!-- MODAL: Webcam Face Capture -->
+<div class="modal fade" id="webcamModal" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title"><i class="bi bi-camera-video text-info me-1"></i> Chụp ảnh khuôn mặt từ Webcam</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" onclick="stopWebcam()"></button>
+      </div>
+      <div class="modal-body text-center">
+        <div id="webcamError" class="alert alert-warning small d-none"></div>
+        <video id="webcamVideo" autoplay playsinline class="w-100 rounded border bg-black" style="max-height:320px"></video>
+        <canvas id="webcamCanvas" class="d-none"></canvas>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal" onclick="stopWebcam()">Hủy</button>
+        <button type="button" class="btn btn-primary btn-sm" id="btnCaptureWebcam" onclick="captureFromWebcam()">
+          <i class="bi bi-camera"></i> Chụp &amp; Dùng ảnh này
+        </button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: Recent Card Swipes from Network Devices -->
+<div class="modal fade" id="recentSwipesModal" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-lg modal-dialog-centered modal-dialog-scrollable">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title"><i class="bi bi-broadcast text-info me-1"></i> Thẻ vừa quẹt gần nhất trên thiết bị mạng</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+      </div>
+      <div class="modal-body">
+        <div class="d-flex justify-content-between align-items-center mb-2">
+          <span class="small text-muted">Quẹt thẻ trắng lên bất kỳ đầu đọc nào trong mạng, sau đó bấm <strong>Làm mới</strong> để chọn nhanh mã thẻ.</span>
+          <button type="button" class="btn btn-outline-primary btn-sm" onclick="loadRecentSwipes()"><i class="bi bi-arrow-clockwise"></i> Làm mới</button>
+        </div>
+        <div class="table-responsive">
+          <table class="table table-sm table-hover align-middle mb-0">
+            <thead><tr><th>Mã thẻ</th><th>Thiết bị</th><th>Thời gian</th><th>Trạng thái</th><th></th></tr></thead>
+            <tbody id="recentSwipesBody"><tr><td colspan="5" class="text-center text-muted py-3">Đang tải...</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: Add Fingerprint (iVMS-4200 style: Mode Local / Card Reader) -->
+<div class="modal fade" id="addFingerprintModal" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title"><i class="bi bi-fingerprint text-primary me-1"></i> Add Fingerprint</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+      </div>
+      <div class="modal-body">
+        <div class="row align-items-center mb-3">
+          <label class="col-sm-4 col-form-label col-form-label-sm fw-semibold">Mode</label>
+          <div class="col-sm-8 d-flex gap-4">
+            <div class="form-check">
+              <input class="form-check-input" type="radio" name="fpCaptureMode" id="fpModeLocal" value="local" onchange="onFpModeChange()">
+              <label class="form-check-label small" for="fpModeLocal">Local</label>
+            </div>
+            <div class="form-check">
+              <input class="form-check-input" type="radio" name="fpCaptureMode" id="fpModeReader" value="card_reader" checked onchange="onFpModeChange()">
+              <label class="form-check-label small" for="fpModeReader">Card Reader</label>
+            </div>
+          </div>
+        </div>
+
+        <div id="fpLocalPane" class="d-none">
+          <div class="row align-items-center mb-2">
+            <label class="col-sm-4 col-form-label col-form-label-sm fw-semibold" for="fpLocalRecorder">Fingerprint Recorder</label>
+            <div class="col-sm-8">
+              <select id="fpLocalRecorder" class="form-select form-select-sm">
+                <option value="DS_K1F820_F" selected>DS_K1F820_F</option>
+              </select>
+            </div>
+          </div>
+          <div class="alert alert-secondary py-2 small mb-3">
+            Kết nối đầu đọc USB <code>DS-K1F820-F</code> qua local bridge <code>http://127.0.0.1:18820/capture</code> (hoặc <code>FPModule_SDK.dll</code> trên máy chủ). Nếu chưa cắm USB, chọn <strong>Card Reader</strong> để quét ngay trên máy chấm công <strong>A.CC.HC</strong>.
+          </div>
+        </div>
+
+        <div id="fpReaderPane">
+          <div class="row align-items-center mb-2">
+            <label class="col-sm-4 col-form-label col-form-label-sm fw-semibold" for="fpDeviceSelect">Thiết bị thu vân tay</label>
+            <div class="col-sm-8">
+              <select id="fpDeviceSelect" class="form-select form-select-sm" onchange="onFpDeviceChange()"></select>
+            </div>
+          </div>
+          <div class="row align-items-center mb-3 d-none" id="fpReaderNoRow">
+            <label class="col-sm-4 col-form-label col-form-label-sm fw-semibold" for="fpReaderNo">Card Reader</label>
+            <div class="col-sm-8">
+              <select id="fpReaderNo" class="form-select form-select-sm">
+                {% for n in range(1, 9) %}<option value="{{ n }}">Card Reader {{ n }}</option>{% endfor %}
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div class="row g-2 mb-3">
+          <div class="col-6">
+            <label class="form-label small fw-semibold mb-1" for="fpFingerNo">Finger #</label>
+            <select id="fpFingerNo" class="form-select form-select-sm">
+              {% for n in range(1, 11) %}<option value="{{ n }}">Ngón #{{ n }}</option>{% endfor %}
+            </select>
+          </div>
+          <div class="col-6">
+            <label class="form-label small fw-semibold mb-1" for="fpFingerType">Loại vân tay</label>
+            <select id="fpFingerType" class="form-select form-select-sm">
+              <option value="normalFP" selected>Normal Fingerprint</option>
+              <option value="hijackFP">Duress Fingerprint</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="text-center border rounded p-3 mb-2">
+          <div class="fp-scanner-stage" id="fpScannerStage"><i class="bi bi-fingerprint"></i></div>
+          <div id="fpCaptureStatus" class="small text-muted mt-2">
+            Nhấn <strong>Start</strong> để kích hoạt mắt đọc và đặt ngón tay lên cảm biến.
+          </div>
+          <div class="mt-2">
+            <button type="button" class="btn btn-outline-primary btn-sm px-4" id="btnFpStart" onclick="startFingerprintCapture()">
+              <i class="bi bi-play-fill"></i> Start
+            </button>
+          </div>
+        </div>
+
+        <details class="mt-2">
+          <summary class="small text-muted" style="cursor:pointer">Nâng cao: Nhập / dán chuỗi Template Base64 thủ công</summary>
+          <div class="mt-2">
+            <textarea id="fpManualTemplate" class="form-control form-control-sm font-monospace" rows="2" placeholder="Dán chuỗi Base64 mẫu vân tay Hikvision..." oninput="onManualTemplateInput()"></textarea>
+          </div>
+        </details>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-danger btn-sm px-4" id="btnFpAdd" onclick="confirmAddFingerprint()" disabled>Add</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal">Cancel</button>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+const MODE = "{{ form_mode }}";
+const PERSON = {{ (person or {})|tojson }};
+const DEVICES = {{ (devices or [])|tojson }};
+const CAN_WRITE = {{ 'true' if user_role in ('ADMIN', 'HR') else 'false' }};
+let personId = PERSON.id || null;
+
+let pendingCards = []; // [{card_no, card_type}]
+let pendingFingerprints = [];
+let pendingFaceBase64 = null;
+let capturedFp = null;
+let webcamStream = null;
+
+function esc(s) { if (s == null) return ''; return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+function getCsrfToken() {
+  const m = document.cookie.match(/(?:^|;\s*)csrf_token=([^;]+)/);
+  return m ? decodeURIComponent(m[1]) : '';
+}
+function showAlert(msg, type) {
+  const el = document.getElementById('formAlert');
+  el.className = 'alert alert-' + type + ' alert-dismissible fade show';
+  el.innerHTML = esc(msg) + '<button type="button" class="btn-close" data-bs-dismiss="alert"></button>';
+  window.scrollTo({top: 0, behavior: 'smooth'});
+}
+async function api(url, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {});
+  if (opts.method && opts.method !== 'GET') headers['X-CSRF-Token'] = getCsrfToken();
+  const r = await fetch(url, Object.assign({}, opts, {headers}));
+  let data = null; try { data = await r.json(); } catch (e) {}
+  if (!r.ok) throw new Error((data && data.detail) || ('HTTP ' + r.status));
+  return data;
+}
+function formatLocalDt(d) {
+  const pad = n => String(n).padStart(2, '0');
+  return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + 'T' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+}
+function toLocalInput(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  return isNaN(d.getTime()) ? '' : formatLocalDt(d);
+}
+
+// ---------- Validity Period Quick Extend ----------
+function extendValidity(years) {
+  const startEl = document.getElementById('validity_start');
+  const endEl = document.getElementById('validity_end');
+  const now = new Date();
+  if (!startEl.value) startEl.value = formatLocalDt(now);
+  let base = endEl.value ? new Date(endEl.value) : new Date(now);
+  if (isNaN(base.getTime()) || base < now) base = new Date(now);
+  base.setFullYear(base.getFullYear() + years);
+  endEl.value = formatLocalDt(base);
+  document.getElementById('status').value = 'active';
+  showAlert('Đã đặt thời hạn hiệu lực thêm +' + years + ' năm (nhấn Lưu để áp dụng)', 'info');
+}
+
+function expireNow() {
+  const now = new Date();
+  now.setMinutes(now.getMinutes() - 1);
+  document.getElementById('validity_end').value = formatLocalDt(now);
+  document.getElementById('status').value = 'inactive';
+  showAlert('Đã đặt trạng thái Inactive & Hết hạn ngay (nhấn Lưu & Đồng bộ xuống AC để khóa ngay trên phần cứng)', 'warning');
+}
+
+// ---------- Face Upload / Webcam / Delete ----------
+async function onFaceFilePicked(input) {
+  if (!input.files || !input.files.length) return;
+  const file = input.files[0];
+  if (file.size > 5 * 1024 * 1024) { showAlert('Ảnh quá lớn (tối đa 5MB)', 'warning'); return; }
+  if (MODE === 'new') {
+    const reader = new FileReader();
+    reader.onload = () => {
+      pendingFaceBase64 = reader.result;
+      setFacePreview(reader.result, 'Ảnh chờ lưu cùng hồ sơ');
+    };
+    reader.readAsDataURL(file);
+    return;
+  }
+  const fd = new FormData();
+  fd.append('file', file);
+  try {
+    const res = await api('/api/v1/persons/' + personId + '/face', {method: 'POST', body: fd});
+    setFacePreview('/' + res.face_image_path + '?t=' + Date.now(), 'Đã tải ảnh lên');
+    showAlert('Đã cập nhật ảnh khuôn mặt', 'success');
+  } catch (e) { showAlert('Lỗi tải ảnh: ' + e.message, 'danger'); }
+}
+
+function setFacePreview(src, statusText) {
+  const img = document.getElementById('facePreview');
+  const ph = document.getElementById('facePlaceholder');
+  const rm = document.getElementById('btnRemoveFace');
+  if (src) {
+    img.src = src;
+    img.style.display = '';
+    if (ph) ph.style.display = 'none';
+    if (rm) rm.classList.remove('d-none');
+  } else {
+    img.src = '';
+    img.style.display = 'none';
+    if (ph) ph.style.display = '';
+    if (rm) rm.classList.add('d-none');
+  }
+  const st = document.getElementById('faceStatus');
+  if (st && statusText) st.textContent = statusText;
+}
+
+async function removeFace() {
+  if (MODE === 'new') {
+    pendingFaceBase64 = null;
+    setFacePreview('', 'Đã xóa ảnh chờ');
+    return;
+  }
+  if (!confirm('Xóa ảnh khuôn mặt của nhân sự này?')) return;
+  try {
+    await api('/api/v1/persons/' + personId + '/face', {method: 'DELETE'});
+    setFacePreview('', 'Chưa có ảnh');
+    showAlert('Đã xóa ảnh khuôn mặt', 'success');
+  } catch (e) { showAlert('Lỗi xóa ảnh: ' + e.message, 'danger'); }
+}
+
+async function openWebcamModal() {
+  const errEl = document.getElementById('webcamError');
+  errEl.classList.add('d-none');
+  const modalEl = document.getElementById('webcamModal');
+  modalEl.addEventListener('hidden.bs.modal', stopWebcam, {once: true});
+  bootstrap.Modal.getOrCreateInstance(modalEl).show();
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    errEl.textContent = 'Trình duyệt không hỗ trợ Webcam trên kết nối HTTP LAN (chỉ hỗ trợ trên localhost hoặc HTTPS). Bạn có thể dùng nút Tải ảnh.';
+    errEl.classList.remove('d-none');
+    return;
+  }
+  try {
+    webcamStream = await navigator.mediaDevices.getUserMedia({video: {width: 640, height: 480}, audio: false});
+    document.getElementById('webcamVideo').srcObject = webcamStream;
+  } catch (e) {
+    errEl.textContent = 'Không mở được Webcam: ' + e.message;
+    errEl.classList.remove('d-none');
+  }
+}
+
+function stopWebcam() {
+  if (webcamStream) {
+    webcamStream.getTracks().forEach(t => t.stop());
+    webcamStream = null;
+  }
+  const v = document.getElementById('webcamVideo');
+  if (v) v.srcObject = null;
+}
+
+async function captureFromWebcam() {
+  const video = document.getElementById('webcamVideo');
+  const canvas = document.getElementById('webcamCanvas');
+  if (!video || !video.videoWidth) { showAlert('Webcam chưa sẵn sàng', 'warning'); return; }
+  canvas.width = video.videoWidth;
+  canvas.height = video.videoHeight;
+  canvas.getContext('2d').drawImage(video, 0, 0);
+  const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+  stopWebcam();
+  bootstrap.Modal.getInstance(document.getElementById('webcamModal'))?.hide();
+
+  if (MODE === 'new') {
+    pendingFaceBase64 = dataUrl;
+    setFacePreview(dataUrl, 'Đã chụp từ Webcam (chờ lưu)');
+    return;
+  }
+  try {
+    const res = await api('/api/v1/persons/' + personId + '/face-base64', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({image_base64: dataUrl}),
+    });
+    setFacePreview('/' + res.face_image_path + '?t=' + Date.now(), 'Đã lưu ảnh Webcam');
+    showAlert('Đã chụp và lưu ảnh khuôn mặt từ Webcam', 'success');
+  } catch (e) { showAlert('Lỗi lưu ảnh Webcam: ' + e.message, 'danger'); }
+}
+
+// ---------- Card Management & Recent Card Swipes ----------
+const CARD_TYPE_LABELS = {
+  normalCard: 'Normal Card',
+  patrolCard: 'Patrol Card',
+  hijackCard: 'Duress Card',
+  superCard: 'Super Card',
+};
+
+function renderCards() {
+  const box = document.getElementById('cardGrid');
+  if (!box) return;
+  const items = MODE === 'edit'
+    ? (PERSON.cards || [])
+    : pendingCards.map((c, idx) => ({id: idx, card_no: c.card_no, card_type: c.card_type}));
+  let html = items.map(c => {
+    const removeAction = MODE === 'edit' ? 'removeCard(' + c.id + ')' : 'removePendingCard(' + c.id + ')';
+    const lbl = CARD_TYPE_LABELS[c.card_type] || c.card_type || 'Normal Card';
+    return '<div class="cred-card-tile">' +
+      (CAN_WRITE ? '<button type="button" class="cred-tile-remove" title="Xóa thẻ" onclick="' + removeAction + '">&times;</button>' : '') +
+      '<div class="small text-white-50"><i class="bi bi-credit-card-2-front me-1"></i>' + esc(lbl) + '</div>' +
+      '<div class="fw-semibold font-monospace text-truncate">' + esc(c.card_no) + '</div>' +
+      '</div>';
+  }).join('');
+  if (CAN_WRITE) {
+    html += '<button type="button" class="cred-add-tile card-add" title="Thêm thẻ" onclick="toggleAddCardInput(true)"><i class="bi bi-plus-lg"></i></button>';
+  } else if (!items.length) {
+    html = '<span class="text-muted small">Chưa có thẻ</span>';
+  }
+  box.innerHTML = html;
+}
+
+function toggleAddCardInput(show) {
+  const row = document.getElementById('inlineAddCardRow');
+  if (!row) return;
+  row.classList.toggle('d-none', !show);
+  if (show) {
+    const inp = document.getElementById('newCardNo');
+    inp.value = '';
+    inp.focus();
+  }
+}
+
+async function confirmAddCard() {
+  const no = (document.getElementById('newCardNo')?.value || '').trim();
+  const ctype = document.getElementById('newCardType')?.value || 'normalCard';
+  if (!no) return;
+  if (MODE === 'new') {
+    if (pendingCards.some(c => c.card_no === no)) { showAlert('Thẻ đã có trong danh sách chờ lưu', 'warning'); return; }
+    pendingCards.push({card_no: no, card_type: ctype});
+    renderCards();
+    toggleAddCardInput(false);
+    return;
+  }
+  try {
+    const card = await api('/api/v1/persons/' + personId + '/cards', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({card_no: no, card_type: ctype}),
+    });
+    PERSON.cards = PERSON.cards || [];
+    PERSON.cards.push(card);
+    renderCards();
+    toggleAddCardInput(false);
+    showAlert('Đã thêm thẻ ' + card.card_no, 'success');
+  } catch (e) { showAlert('Lỗi: ' + e.message, 'danger'); }
+}
+
+function removePendingCard(idx) { pendingCards.splice(idx, 1); renderCards(); }
+
+async function removeCard(cardId) {
+  if (!confirm('Xóa thẻ này khỏi người dùng?')) return;
+  try {
+    await api('/api/v1/persons/' + personId + '/cards/' + cardId, {method: 'DELETE'});
+    PERSON.cards = (PERSON.cards || []).filter(c => c.id !== cardId);
+    renderCards();
+    showAlert('Đã xóa thẻ', 'success');
+  } catch (e) { showAlert('Lỗi: ' + e.message, 'danger'); }
+}
+
+function openRecentSwipesModal() {
+  bootstrap.Modal.getOrCreateInstance(document.getElementById('recentSwipesModal')).show();
+  loadRecentSwipes();
+}
+
+async function loadRecentSwipes() {
+  const tbody = document.getElementById('recentSwipesBody');
+  tbody.innerHTML = '<tr><td colspan="5" class="text-center text-muted py-3">Đang tải...</td></tr>';
+  try {
+    const data = await api('/api/v1/persons/recent-card-swipes?limit=15');
+    const items = data.items || [];
+    if (!items.length) {
+      tbody.innerHTML = '<tr><td colspan="5" class="text-center text-muted py-3">Chưa có sự kiện quẹt thẻ gần đây.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = items.map(it => {
+      const owner = it.assigned_to
+        ? '<span class="badge bg-warning text-dark">Đang gán: ' + esc(it.assigned_to.employee_no + ' - ' + it.assigned_to.full_name) + '</span>'
+        : '<span class="badge bg-success">Thẻ trống (sẵn sàng)</span>';
+      const ts = (it.event_time || '').replace('T', ' ').slice(0, 19);
+      return '<tr>' +
+        '<td class="font-monospace fw-semibold">' + esc(it.card_no) + '</td>' +
+        '<td class="small">' + esc(it.device_name) + '</td>' +
+        '<td class="small font-monospace">' + esc(ts) + '</td>' +
+        '<td>' + owner + '</td>' +
+        '<td class="text-end"><button type="button" class="btn btn-sm btn-outline-primary" onclick="pickSwipedCard(' + JSON.stringify(it.card_no).replace(/"/g,'&quot;') + ')" ' + (it.assigned_to ? 'disabled' : '') + '>Chọn</button></td>' +
+        '</tr>';
+    }).join('');
+  } catch (e) {
+    tbody.innerHTML = '<tr><td colspan="5" class="text-danger text-center py-3">' + esc(e.message) + '</td></tr>';
+  }
+}
+
+function pickSwipedCard(cardNo) {
+  bootstrap.Modal.getInstance(document.getElementById('recentSwipesModal'))?.hide();
+  toggleAddCardInput(true);
+  document.getElementById('newCardNo').value = cardNo;
+  document.getElementById('newCardNo').focus();
+}
+
+// ---------- Fingerprint Management ----------
+function initFpDeviceOptions() {
+  const sel = document.getElementById('fpDeviceSelect');
+  if (!sel) return;
+  const terminals = [], controllers = [];
+  DEVICES.forEach(d => {
+    const model = (d.model || '').toUpperCase();
+    const isTerminal = (d.door_count === 0) || model.includes('K1A') || model.includes('K1T');
+    if (isTerminal) terminals.push(d); else controllers.push(d);
+  });
+  let html = '';
+  if (terminals.length) {
+    html += '<optgroup label="Máy chấm công / Terminal có mắt đọc vân tay">';
+    terminals.forEach(d => {
+      html += '<option value="' + d.id + '" data-doors="' + (d.door_count || 0) + '">' + esc(d.name) + ' (' + esc(d.host) + ' · ' + esc(d.model || 'Terminal') + ')</option>';
+    });
+    html += '</optgroup>';
+  }
+  if (controllers.length) {
+    html += '<optgroup label="Bộ điều khiển cửa (DS-K2604T)">';
+    controllers.forEach(d => {
+      html += '<option value="' + d.id + '" data-doors="' + (d.door_count || 0) + '">' + esc(d.name) + ' (' + esc(d.host) + ' · ' + esc(d.model || 'Controller') + ')</option>';
+    });
+    html += '</optgroup>';
+  }
+  sel.innerHTML = html || '<option value="">-- Chưa có thiết bị --</option>';
+  onFpDeviceChange();
+}
+
+function onFpModeChange() {
+  const mode = document.querySelector('input[name="fpCaptureMode"]:checked')?.value || 'card_reader';
+  document.getElementById('fpLocalPane').classList.toggle('d-none', mode !== 'local');
+  document.getElementById('fpReaderPane').classList.toggle('d-none', mode !== 'card_reader');
+}
+
+function onFpDeviceChange() {
+  const sel = document.getElementById('fpDeviceSelect');
+  const opt = sel && sel.selectedOptions ? sel.selectedOptions[0] : null;
+  const doors = opt ? parseInt(opt.dataset.doors || '0', 10) : 0;
+  document.getElementById('fpReaderNoRow').classList.toggle('d-none', doors <= 1);
+}
+
+function currentFingerprintsList() {
+  return MODE === 'edit' ? (PERSON.fingerprints || []) : pendingFingerprints;
+}
+
+function renderFingerprints() {
+  const box = document.getElementById('fingerprintGrid');
+  if (!box) return;
+  const items = currentFingerprintsList();
+  let html = items.map((fp, idx) => {
+    const isDuress = fp.finger_type === 'hijackFP' || fp.finger_type === 'duressFP';
+    const label = fp.label || (isDuress ? 'Duress Fingerprint' : 'Normal Fingerprint');
+    const tip = ['Ngón #' + fp.finger_no, fp.source_device ? ('Nguồn: ' + fp.source_device) : '', fp.quality != null ? ('Chất lượng: ' + fp.quality) : ''].filter(Boolean).join(' · ');
+    const removeAction = MODE === 'edit' ? 'removeFingerprint(' + fp.id + ')' : 'removePendingFingerprint(' + idx + ')';
+    return '<div class="cred-fp-tile' + (isDuress ? ' duress' : '') + '" title="' + esc(tip) + '">' +
+      '<i class="bi bi-fingerprint fp-watermark"></i>' +
+      (CAN_WRITE ? '<button type="button" class="cred-tile-remove" title="Xóa vân tay" onclick="' + removeAction + '">&times;</button>' : '') +
+      '<div class="d-flex align-items-center gap-1"><span class="badge bg-light text-primary fw-bold">#' + esc(fp.finger_no) + '</span>' +
+      (fp.quality != null ? '<span class="small text-white-50">Q:' + esc(fp.quality) + '</span>' : '') + '</div>' +
+      '<div class="fw-semibold small">' + esc(label) + '</div></div>';
+  }).join('');
+  if (CAN_WRITE && items.length < 10) {
+    html += '<button type="button" class="cred-add-tile" id="btnOpenAddFpModal" title="Thêm dấu vân tay" onclick="openAddFingerprintModal()"><i class="bi bi-plus-lg"></i></button>';
+  } else if (!items.length) {
+    html = '<span class="text-muted small">Chưa có dấu vân tay</span>';
+  }
+  box.innerHTML = html;
+}
+
+function setScannerState(state, message) {
+  document.getElementById('fpScannerStage').className = 'fp-scanner-stage' + (state ? (' ' + state) : '');
+  document.getElementById('fpCaptureStatus').innerHTML = message;
+}
+
+function openAddFingerprintModal() {
+  capturedFp = null;
+  document.getElementById('btnFpAdd').disabled = true;
+  document.getElementById('fpManualTemplate').value = '';
+  const used = new Set(currentFingerprintsList().map(f => parseInt(f.finger_no, 10)));
+  const nextFree = [1,2,3,4,5,6,7,8,9,10].find(n => !used.has(n)) || 1;
+  document.getElementById('fpFingerNo').value = String(nextFree);
+  document.getElementById('fpFingerType').value = 'normalFP';
+  setScannerState('', 'Nhấn <strong>Start</strong> để kích hoạt mắt đọc và đặt ngón tay lên cảm biến.');
+  onFpModeChange();
+  bootstrap.Modal.getOrCreateInstance(document.getElementById('addFingerprintModal')).show();
+}
+
+function onManualTemplateInput() {
+  const val = (document.getElementById('fpManualTemplate')?.value || '').trim();
+  if (val.length >= 16) {
+    capturedFp = {template_data: val, quality: null, source_device: 'Manual Base64'};
+    setScannerState('success', '<span class="text-success fw-semibold">Đã nhận chuỗi template thủ công (' + val.length + ' ký tự). Bấm Add để lưu.</span>');
+    document.getElementById('btnFpAdd').disabled = false;
+  } else {
+    capturedFp = null;
+    document.getElementById('btnFpAdd').disabled = true;
+  }
+}
+
+async function startFingerprintCapture() {
+  const mode = document.querySelector('input[name="fpCaptureMode"]:checked')?.value || 'card_reader';
+  const fingerNo = parseInt(document.getElementById('fpFingerNo').value || '1', 10);
+  const btnStart = document.getElementById('btnFpStart');
+  capturedFp = null;
+  document.getElementById('btnFpAdd').disabled = true;
+  btnStart.disabled = true;
+  btnStart.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Scanning...';
+
+  if (mode === 'card_reader') {
+    const devId = parseInt(document.getElementById('fpDeviceSelect').value || '0', 10);
+    const readerNo = parseInt(document.getElementById('fpReaderNo').value || '1', 10);
+    if (!devId) {
+      setScannerState('error', '<span class="text-danger">Chưa chọn thiết bị thu vân tay.</span>');
+    } else {
+      setScannerState('scanning', '<span class="text-primary fw-semibold">Đang chờ đặt ngón tay lên mắt đọc...</span>');
+      try {
+        const res = await api('/api/v1/persons/fingerprints/capture', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({device_id: devId, reader_no: readerNo, finger_no: fingerNo, timeout: 20}),
+        });
+        if (res.ok && res.template_data) {
+          capturedFp = {template_data: res.template_data, quality: res.quality ?? null, source_device: res.source_device || 'Card Reader'};
+          setScannerState('success', '<span class="text-success fw-semibold">Thu vân tay thành công! Nhấn <strong>Add</strong>.</span>');
+          document.getElementById('btnFpAdd').disabled = false;
+        } else {
+          setScannerState('error', '<span class="text-danger">' + esc(res.message || 'Thu vân tay không thành công') + '</span>');
+        }
+      } catch (e) { setScannerState('error', '<span class="text-danger">Lỗi: ' + esc(e.message) + '</span>'); }
+    }
+  } else {
+    setScannerState('scanning', '<span class="text-primary fw-semibold">Đang kết nối DS_K1F820_F (USB)...</span>');
+    let res = null;
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 20000);
+      const r = await fetch('http://127.0.0.1:18820/capture', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({finger_no: fingerNo, timeout: 15}), signal: ctrl.signal,
+      });
+      clearTimeout(t);
+      res = await r.json();
+    } catch (e) {
+      try {
+        res = await api('/api/v1/persons/fingerprints/capture-local', {
+          method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({timeout: 15}),
+        });
+      } catch (e2) { res = {ok: false, message: e2.message}; }
+    }
+    if (res && res.ok && res.template_data) {
+      capturedFp = {template_data: res.template_data, quality: res.quality ?? 90, source_device: res.source_device || 'DS_K1F820_F (USB)'};
+      setScannerState('success', '<span class="text-success fw-semibold">Thu vân tay USB thành công! Nhấn <strong>Add</strong>.</span>');
+      document.getElementById('btnFpAdd').disabled = false;
+    } else {
+      setScannerState('error', '<div class="text-danger mb-1">' + esc((res && res.message) || 'Không kết nối được DS_K1F820_F') + '</div><div class="text-muted small">Hãy chuyển sang Card Reader hoặc chạy <code>python tools\\dsk1f820_local_bridge.py</code>.</div>');
+    }
+  }
+  btnStart.disabled = false;
+  btnStart.innerHTML = '<i class="bi bi-play-fill"></i> Start';
+}
+
+async function confirmAddFingerprint() {
+  if (!capturedFp || !capturedFp.template_data) return;
+  const fingerNo = parseInt(document.getElementById('fpFingerNo').value || '1', 10);
+  const fingerType = document.getElementById('fpFingerType').value || 'normalFP';
+  const payload = {finger_no: fingerNo, finger_type: fingerType, template_data: capturedFp.template_data, quality: capturedFp.quality, source_device: capturedFp.source_device};
+  if (MODE === 'new') {
+    const idx = pendingFingerprints.findIndex(f => parseInt(f.finger_no, 10) === fingerNo);
+    const item = Object.assign({}, payload, {label: fingerType === 'hijackFP' ? 'Duress Fingerprint' : 'Normal Fingerprint'});
+    if (idx >= 0) pendingFingerprints[idx] = item; else pendingFingerprints.push(item);
+    pendingFingerprints.sort((a, b) => a.finger_no - b.finger_no);
+    renderFingerprints();
+    bootstrap.Modal.getInstance(document.getElementById('addFingerprintModal'))?.hide();
+    return;
+  }
+  try {
+    const saved = await api('/api/v1/persons/' + personId + '/fingerprints', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload),
+    });
+    PERSON.fingerprints = (PERSON.fingerprints || []).filter(f => f.id !== saved.id && f.finger_no !== saved.finger_no);
+    PERSON.fingerprints.push(saved);
+    PERSON.fingerprints.sort((a, b) => a.finger_no - b.finger_no);
+    renderFingerprints();
+    bootstrap.Modal.getInstance(document.getElementById('addFingerprintModal'))?.hide();
+    showAlert('Đã lưu dấu vân tay #' + saved.finger_no, 'success');
+  } catch (e) { showAlert('Lỗi: ' + e.message, 'danger'); }
+}
+
+function removePendingFingerprint(idx) { pendingFingerprints.splice(idx, 1); renderFingerprints(); }
+
+async function removeFingerprint(fpId) {
+  if (!confirm('Xóa dấu vân tay này khỏi hồ sơ?')) return;
+  try {
+    await api('/api/v1/persons/' + personId + '/fingerprints/' + fpId, {method: 'DELETE'});
+    PERSON.fingerprints = (PERSON.fingerprints || []).filter(f => f.id !== fpId);
+    renderFingerprints();
+    showAlert('Đã xóa dấu vân tay', 'success');
+  } catch (e) { showAlert('Lỗi: ' + e.message, 'danger'); }
+}
+
+async function pullFingerprintsFromDevice() {
+  if (!personId) return;
+  const btn = document.getElementById('btnPullFingerprints');
+  const orig = btn ? btn.innerHTML : '';
+  if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Đang đọc...'; }
+  try {
+    const res = await api('/api/v1/persons/' + personId + '/fingerprints/pull-from-device', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}',
+    });
+    if (res.fingerprints) { PERSON.fingerprints = res.fingerprints; renderFingerprints(); }
+    showAlert(res.message || 'Hoàn tất đọc vân tay từ thiết bị', res.ok ? 'success' : 'warning');
+  } catch (e) { showAlert('Lỗi lấy vân tay: ' + e.message, 'danger'); }
+  if (btn) { btn.disabled = false; btn.innerHTML = orig; }
+}
+
+// ---------- Access Groups Picker ----------
+function getSelectedGroupIds() {
+  return Array.from(document.querySelectorAll('.person-grp-chk:checked')).map(c => parseInt(c.value, 10));
+}
+
+function updateSelectedGroupsCount() {
+  const cnt = getSelectedGroupIds().length;
+  const el = document.getElementById('selectedGroupsBadge');
+  if (el) el.textContent = cnt + ' nhóm đã chọn';
+}
+
+function filterPersonGroups() {
+  const q = (document.getElementById('personGroupSearch')?.value || '').trim().toLowerCase();
+  document.querySelectorAll('.person-grp-row').forEach(el => {
+    el.style.display = (!q || (el.dataset.search || '').includes(q)) ? '' : 'none';
+  });
+}
+
+function toggleVisiblePersonGroups(on) {
+  document.querySelectorAll('.person-grp-row').forEach(el => {
+    if (el.style.display !== 'none') {
+      const chk = el.querySelector('.person-grp-chk');
+      if (chk && !chk.disabled) chk.checked = !!on;
+    }
+  });
+  updateSelectedGroupsCount();
+}
+
+// ---------- Save & Fast Sync ----------
+function collectPayload() {
+  const payload = {
+    full_name: document.getElementById('full_name').value.trim(),
+    gender: document.getElementById('gender').value || null,
+    folder_id: document.getElementById('folder_id').value ? parseInt(document.getElementById('folder_id').value) : null,
+    status: document.getElementById('status').value,
+    phone: document.getElementById('phone').value.trim(),
+    email: document.getElementById('email').value.trim(),
+    validity_start: document.getElementById('validity_start').value || null,
+    validity_end: document.getElementById('validity_end').value || null,
+    note: document.getElementById('note').value.trim(),
+    group_ids: getSelectedGroupIds(),
+  };
+  const pin = document.getElementById('pin').value;
+  if (pin) payload.pin = pin;
+  if (MODE === 'new') {
+    payload.employee_no = document.getElementById('employee_no').value.trim();
+    if (pendingCards.length) payload.card_numbers = pendingCards.map(c => c.card_no);
+    if (pendingFingerprints.length) {
+      payload.fingerprints = pendingFingerprints.map(fp => ({
+        finger_no: fp.finger_no, finger_type: fp.finger_type || 'normalFP',
+        template_data: fp.template_data, quality: fp.quality, source_device: fp.source_device,
+      }));
+    }
+  }
+  return payload;
+}
+
+async function savePerson(thenSync) {
+  if (!CAN_WRITE) { showAlert('Bạn không có quyền ghi', 'danger'); return; }
+  const payload = collectPayload();
+  if (!payload.full_name) { showAlert('Họ tên là bắt buộc', 'warning'); return; }
+  if (MODE === 'new' && !payload.employee_no) { showAlert('Mã nhân viên là bắt buộc', 'warning'); return; }
+
+  const btnSync = document.getElementById('btnSaveAndSync');
+  const origSync = btnSync ? btnSync.innerHTML : '';
+  if (thenSync && btnSync) {
+    btnSync.disabled = true;
+    btnSync.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Đang lưu & đồng bộ AC...';
+  }
+  try {
+    let data;
+    if (MODE === 'new') {
+      data = await api('/api/v1/persons', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
+      personId = data.id;
+      if (pendingFaceBase64) {
+        await api('/api/v1/persons/' + personId + '/face-base64', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({image_base64: pendingFaceBase64}),
+        });
+      }
+      if (thenSync) {
+        const res = await api('/api/v1/persons/' + personId + '/sync-devices', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+        showAlert('Đã lưu và đồng bộ xuống AC: ' + (res.message || ''), res.ok ? 'success' : 'warning');
+      } else {
+        showAlert('Đã tạo hồ sơ nhân sự ' + data.employee_no, 'success');
+      }
+      setTimeout(() => location.href = '/persons/' + personId + '/edit', 900);
+    } else {
+      data = await api('/api/v1/persons/' + personId, {method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
+      if (thenSync) {
+        const res = await api('/api/v1/persons/' + personId + '/sync-devices', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+        showAlert('Đã lưu & đồng bộ AC: ' + (res.message || ''), res.ok ? 'success' : 'warning');
+      } else {
+        showAlert('Đã lưu thay đổi (các nhóm quyền liên quan đã đánh dấu To be applied)', 'success');
+      }
+      loadSyncLogs();
+    }
+  } catch (e) { showAlert('Lỗi: ' + e.message, 'danger'); }
+  if (thenSync && btnSync) { btnSync.disabled = false; btnSync.innerHTML = origSync; }
+}
+
+async function removePerson() {
+  if (!confirm('Xóa người dùng khỏi cơ sở dữ liệu? (Không xóa trên thiết bị)')) return;
+  try {
+    await api('/api/v1/persons/' + personId, {method: 'DELETE'});
+    location.href = '/persons';
+  } catch (e) { showAlert('Lỗi: ' + e.message, 'danger'); }
+}
+
+async function syncNow() {
+  try {
+    const res = await api('/api/v1/persons/' + personId + '/sync-devices', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+    showAlert('Đồng bộ AC: ' + (res.message || ''), res.ok ? 'success' : 'warning');
+    loadSyncLogs();
+  } catch (e) { showAlert('Lỗi: ' + e.message, 'danger'); }
+}
+
+async function loadSyncLogs() {
+  const box = document.getElementById('syncLogs');
+  if (!box) return;
+  try {
+    const logs = await api('/api/v1/persons/' + personId + '/sync-logs');
+    if (!logs.length) { box.innerHTML = '<span class="text-muted">Chưa có lịch sử đồng bộ</span>'; return; }
+    box.innerHTML = logs.slice(0, 20).map(l => {
+      const cls = l.status === 'success' || l.status === 'COMPLETED' ? 'success' : (l.status === 'skipped' ? 'secondary' : (l.status === 'failed' || l.status === 'FAILED' ? 'danger' : 'warning'));
+      return '<div class="d-flex justify-content-between border-bottom py-1"><span><span class="badge bg-' + cls + '">' + esc(l.status) + '</span> ' + esc(l.action) + ' · ' + esc(l.device_name || '') + ' · ' + esc(l.message || '') + '</span><span class="text-muted text-nowrap ms-2">' + esc((l.created_at || '').replace('T', ' ').slice(0, 19)) + '</span></div>';
+    }).join('');
+  } catch (e) { box.innerHTML = '<span class="text-danger">Lỗi tải lịch sử: ' + esc(e.message) + '</span>'; }
+}
+
+// Init
+initFpDeviceOptions();
+if (MODE === 'edit') {
+  document.getElementById('validity_start').value = toLocalInput(PERSON.validity_start);
+  document.getElementById('validity_end').value = toLocalInput(PERSON.validity_end);
+  loadSyncLogs();
+} else {
+  const now = new Date();
+  const tenY = new Date(now);
+  tenY.setFullYear(tenY.getFullYear() + 10);
+  document.getElementById('validity_start').value = formatLocalDt(now);
+  document.getElementById('validity_end').value = formatLocalDt(tenY);
+}
+renderCards();
+renderFingerprints();
+updateSelectedGroupsCount();
+</script>
+{% endblock %}

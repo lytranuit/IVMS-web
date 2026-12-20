@@ -11,6 +11,20 @@ env/
 # Database files
 *.db
 *.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+*.db-journal
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Local site-specific configs & secrets
+config/*.local.json
+config/*.secret.*
+!config/*.example.json
 
 # IDE
 .vscode/
@@ -28,16 +42,16 @@ test-results.xml
 .coverage
 htmlcov/
 
-# Operations & Deployment
+# Operations, Runtime & Native Drivers
 backups/
 logs/
-
-# Environment
-.env
-# Uploads
-uploads/
-# Log files
+drivers/
 *.log
-# Archives
+*.pid
+
+# Uploads & Archives
+/uploads/
+app/static/uploads/faces/*
+!app/static/uploads/faces/.gitkeep
 *.zip
 *.tar.gz

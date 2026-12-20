@@ -8,6 +8,7 @@ from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
+from app.core.csrf import require_csrf
 from app.core.database import async_session_factory, get_db
 from app.core.deps import require_role
 from app.models.ai_request_log import AIRequestLog
@@ -77,7 +78,7 @@ async def get_ai_settings(
     }
 
 
-@router.post("/settings")
+@router.post("/settings", dependencies=[Depends(require_csrf)])
 async def save_ai_settings(
     body: AISettingsUpdate,
     db: AsyncSession = Depends(get_db),
@@ -106,7 +107,7 @@ async def save_ai_settings(
     return {"status": "ok"}
 
 
-@router.post("/chat")
+@router.post("/chat", dependencies=[Depends(require_csrf)])
 async def ai_chat(
     body: ChatRequest,
     db: AsyncSession = Depends(get_db),
@@ -121,7 +122,7 @@ async def ai_chat(
     return {"response": result, "conversation_id": body.conversation_id}
 
 
-@router.post("/chat/clear")
+@router.post("/chat/clear", dependencies=[Depends(require_csrf)])
 async def clear_conversation_endpoint(
     body: ChatRequest,
     db: AsyncSession = Depends(get_db),
@@ -164,7 +165,7 @@ async def get_conversation_history(
     ]
 
 
-@router.post("/chat/stream")
+@router.post("/chat/stream", dependencies=[Depends(require_csrf)])
 async def ai_chat_stream(
     body: ChatRequest,
     db: AsyncSession = Depends(get_db),
@@ -187,7 +188,7 @@ async def ai_chat_stream(
     return StreamingResponse(event_stream(), media_type="text/event-stream")
 
 
-@router.post("/test")
+@router.post("/test", dependencies=[Depends(require_csrf)])
 async def test_connection(
     body: TestConnectionRequest,
     current_user: User = Depends(require_role("ADMIN")),

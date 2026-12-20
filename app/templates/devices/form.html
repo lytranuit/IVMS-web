@@ -1,0 +1,198 @@
+{% extends "base.html" %}
+{% block title %}{{ 'Thêm thiết bị' if form_mode == 'new' else 'Sửa thiết bị' }} - Hik Access System{% endblock %}
+{% block page_title %}Devices{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-3">
+  <h2 class="mb-0"><i class="bi bi-hdd-rack"></i> {{ 'Thêm thiết bị' if form_mode == 'new' else 'Sửa thiết bị' }}</h2>
+  <a href="/devices" class="btn btn-outline-secondary btn-sm"><i class="bi bi-arrow-left"></i> Danh sách</a>
+</div>
+<div id="formAlert" class="alert d-none"></div>
+<div class="card" style="max-width:760px">
+  <div class="card-body">
+    <div class="row g-3">
+      <div class="col-md-6">
+        <label class="form-label">Tên thiết bị *</label>
+        <input id="name" class="form-control form-control-sm" value="{{ device.name if device else '' }}">
+      </div>
+      <div class="col-md-4">
+        <label class="form-label">Địa chỉ IP *</label>
+        <input id="host" class="form-control form-control-sm" value="{{ device.host if device else '' }}">
+      </div>
+      <div class="col-md-2">
+        <label class="form-label">Cổng</label>
+        <input id="port" type="number" class="form-control form-control-sm" value="{{ device.port if device else 80 }}">
+      </div>
+      <div class="col-md-4">
+        <label class="form-label">Tài khoản</label>
+        <input id="username" class="form-control form-control-sm" value="{{ device.username if device else 'admin' }}">
+      </div>
+      <div class="col-md-4">
+        <label class="form-label">Mật khẩu {% if form_mode == 'edit' %}(để trống = giữ nguyên){% endif %}</label>
+        <input id="password" type="password" class="form-control form-control-sm" autocomplete="new-password" placeholder="{{ 'Đã cấu hình' if form_mode == 'edit' else '' }}">
+      </div>
+      <div class="col-md-4 d-flex align-items-end">
+        <div class="form-check me-3">
+          <input class="form-check-input" type="checkbox" id="use_https" {% if device and device.use_https %}checked{% endif %}>
+          <label class="form-check-label" for="use_https">HTTPS</label>
+        </div>
+        <div class="form-check">
+          <input class="form-check-input" type="checkbox" id="is_active" {% if not device or device.is_active %}checked{% endif %}>
+          <label class="form-check-label" for="is_active">Kích hoạt</label>
+        </div>
+      </div>
+      <div class="col-md-6">
+        <label class="form-label">Model</label>
+        <input id="model" class="form-control form-control-sm" value="{{ device.model or '' if device else '' }}">
+      </div>
+      <div class="col-md-6">
+        <label class="form-label">Serial</label>
+        <input id="serial" class="form-control form-control-sm" value="{{ device.serial or '' if device else '' }}">
+      </div>
+      <div class="col-md-4">
+        <label class="form-label">Firmware</label>
+        <input id="firmware" class="form-control form-control-sm" value="{{ device.firmware or '' if device else '' }}">
+      </div>
+      <div class="col-md-4">
+        <label class="form-label">Loại thiết bị</label>
+        <input id="device_type" class="form-control form-control-sm" value="{{ device.device_type or '' if device else '' }}" placeholder="Access Controller / T&A Controller">
+      </div>
+      <div class="col-md-4">
+        <label class="form-label">Số cửa (door_count)</label>
+        <input id="door_count" type="number" min="0" class="form-control form-control-sm" value="{{ device.door_count if device else 0 }}">
+      </div>
+      <div class="col-md-12">
+        <label class="form-label">Khu vực quản lý (Area)</label>
+        <input id="area_name" list="areaOptions" class="form-control form-control-sm" value="{{ device.area_name or '' if device else '' }}" placeholder="VD: 1. Kiểm nghiệm & R&D (QC)">
+        <datalist id="areaOptions">
+          {% for a in area_options or [] %}<option value="{{ a }}">{% endfor %}
+        </datalist>
+      </div>
+      <div class="col-md-12">
+        <div class="d-flex justify-content-between align-items-center mb-1">
+          <label class="form-label mb-0">Nhãn cửa JSON (door_labels — kênh 1..4)</label>
+          {% if form_mode == 'edit' and device and device.door_count > 0 and not device.is_auth_error %}
+          <button type="button" class="btn btn-outline-info btn-sm py-0 px-2" id="btnReadIsapiDoors" onclick="readIsapiDoorNames()" title="Chỉ đọc GET /ISAPI/AccessControl/Door/param/{n} — không ghi lên thiết bị">
+            <i class="bi bi-broadcast"></i> Đọc tên cửa từ ISAPI
+          </button>
+          {% endif %}
+        </div>
+        {% if form_mode == 'edit' and device and device.door_label_list %}
+        <div class="table-responsive mb-2">
+          <table class="table table-sm table-bordered mb-0 small" id="doorPreviewTable">
+            <thead><tr><th style="width:70px">Kênh</th><th>Nhãn chuẩn (Phụ lục)</th><th>Tên gốc ISAPI (<code>isapi_door_name</code>)</th></tr></thead>
+            <tbody id="doorPreviewRows">
+            {% for dl in device.door_label_list %}
+            <tr>
+              <td class="text-nowrap">Cửa {{ dl.door_no }}</td>
+              <td>{{ dl.display }}</td>
+              <td class="font-monospace text-info">{{ dl.isapi_door_name or '--' }}</td>
+            </tr>
+            {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% endif %}
+        <textarea id="door_labels" class="form-control form-control-sm font-monospace" rows="5" placeholder='{"1":{"code":"R.QC.1","name":"Kiểm nghiệm: Lối vào QC 1","room_no":"","area":"Kiểm nghiệm"}}'>{{ (device.door_labels | tojson(indent=2)) if device and device.door_labels else '' }}</textarea>
+      </div>
+    </div>
+    {% if device and device.is_auth_error %}
+    <div class="alert alert-warning py-2 small mt-3 mb-0">
+      <i class="bi bi-shield-exclamation"></i> Thiết bị đang tạm dừng (<code>auth_error</code>). Lưu mật khẩu mới sẽ tự động mở lại Circuit Breaker.
+    </div>
+    {% endif %}
+    <div class="d-flex gap-2 mt-3">
+      <button class="btn btn-primary btn-sm" onclick="saveDevice()"><i class="bi bi-save"></i> Lưu</button>
+      {% if form_mode == 'edit' %}
+      <button class="btn btn-outline-danger btn-sm ms-auto" onclick="deleteDevice()"><i class="bi bi-trash"></i> Xóa</button>
+      {% endif %}
+    </div>
+    <div class="form-text mt-2">Mật khẩu được lưu trong DB và không bao giờ hiển thị lại hoặc ghi log.</div>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+const MODE = "{{ form_mode }}";
+const DEVICE_ID = {{ (device.id if device else None)|tojson }};
+function esc(s){if(s==null)return '';return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+function showAlert(msg,type){
+  const el=document.getElementById('formAlert');
+  el.className='alert alert-'+type+' alert-dismissible fade show';
+  el.innerHTML=esc(msg)+'<button type="button" class="btn-close" data-bs-dismiss="alert"></button>';
+  window.scrollTo({top:0,behavior:'smooth'});
+}
+function getCsrfToken(){
+  const m=document.cookie.match(/(?:^|;\s*)csrf_token=([^;]+)/);
+  return m?decodeURIComponent(m[1]):'';
+}
+async function api(url,opts={}){
+  const headers=Object.assign({},opts.headers||{});
+  if(opts.method && opts.method!=='GET') headers['X-CSRF-Token']=getCsrfToken();
+  const r=await fetch(url,Object.assign({},opts,{headers})); let data=null; try{data=await r.json();}catch(e){}
+  if(!r.ok) throw new Error((data&&data.detail)||('HTTP '+r.status)); return data;
+}
+async function readIsapiDoorNames(){
+  if(!DEVICE_ID) return;
+  const btn=document.getElementById('btnReadIsapiDoors');
+  if(btn){ btn.disabled=true; btn.innerHTML='<span class="spinner-border spinner-border-sm"></span> Đang đọc ISAPI...'; }
+  try{
+    const res=await api('/api/v1/devices/'+DEVICE_ID+'/read-door-names',{method:'POST'});
+    if(!res.ok){
+      showAlert(res.message||'Không đọc được tên cửa từ ISAPI', res.auth_error?'warning':'danger');
+    } else {
+      if(res.door_labels){
+        document.getElementById('door_labels').value=JSON.stringify(res.door_labels, null, 2);
+      }
+      const tbody=document.getElementById('doorPreviewRows');
+      if(tbody && res.door_label_list){
+        tbody.innerHTML=res.door_label_list.map(dl =>
+          '<tr><td class="text-nowrap">Cửa '+dl.door_no+'</td><td>'+esc(dl.display)+'</td><td class="font-monospace text-info">'+esc(dl.isapi_door_name||'--')+'</td></tr>'
+        ).join('');
+      }
+      showAlert(res.message||'Đã đọc tên cửa từ ISAPI (chỉ đọc)', 'success');
+    }
+  }catch(e){showAlert('Lỗi đọc ISAPI: '+e.message,'danger');}
+  if(btn){ btn.disabled=false; btn.innerHTML='<i class="bi bi-broadcast"></i> Đọc tên cửa từ ISAPI'; }
+}
+async function saveDevice(){
+  const payload={
+    name:document.getElementById('name').value.trim(),
+    host:document.getElementById('host').value.trim(),
+    port:parseInt(document.getElementById('port').value)||80,
+    username:document.getElementById('username').value.trim()||'admin',
+    use_https:document.getElementById('use_https').checked,
+    is_active:document.getElementById('is_active').checked,
+    model:document.getElementById('model').value.trim(),
+    serial:document.getElementById('serial').value.trim(),
+    firmware:document.getElementById('firmware').value.trim(),
+    device_type:document.getElementById('device_type').value.trim(),
+    area_name:document.getElementById('area_name').value.trim(),
+    door_count:parseInt(document.getElementById('door_count').value)||0,
+  };
+  const dlText=document.getElementById('door_labels').value.trim();
+  if(dlText){
+    try{ payload.door_labels=JSON.parse(dlText); }
+    catch(e){ showAlert('JSON nhãn cửa (door_labels) không hợp lệ: '+e.message,'warning'); return; }
+  }
+  const pw=document.getElementById('password').value;
+  if(pw) payload.password=pw;
+  if(!payload.name||!payload.host){showAlert('Tên và địa chỉ IP là bắt buộc','warning');return;}
+  try{
+    if(MODE==='new'){
+      await api('/api/v1/devices',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+    }else{
+      await api('/api/v1/devices/'+DEVICE_ID,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+    }
+    showAlert('Đã lưu thiết bị','success');
+    setTimeout(()=>location.href='/devices',900);
+  }catch(e){showAlert('Lỗi: '+e.message,'danger');}
+}
+async function deleteDevice(){
+  if(!confirm('Xóa thiết bị này khỏi DB? (Không thay đổi thiết bị vật lý)')) return;
+  try{
+    await api('/api/v1/devices/'+DEVICE_ID,{method:'DELETE'});
+    location.href='/devices';
+  }catch(e){showAlert('Lỗi: '+e.message,'danger');}
+}
+</script>
+{% endblock %}

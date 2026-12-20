@@ -1,0 +1,336 @@
+{% extends "base.html" %}
+{% block title %}Backup & Restore - Hik Access System{% endblock %}
+{% block page_title %}Backup & Restore{% endblock %}
+{% block head_extra %}
+<style>
+  .kpi-card {
+    border-radius: .6rem;
+    padding: .9rem 1rem;
+    border: 1px solid var(--bs-border-color);
+    background: var(--bs-body-bg);
+  }
+  .kpi-val {
+    font-size: 1.35rem;
+    font-weight: 700;
+    line-height: 1.2;
+  }
+  .kpi-lbl {
+    font-size: .78rem;
+    color: var(--bs-secondary-color);
+  }
+</style>
+{% endblock %}
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+  <div>
+    <h2 class="mb-0"><i class="bi bi-cloud-download"></i> Backup &amp; Restore</h2>
+    <div class="small text-muted">Sao lưu nóng SQLite (WAL-safe) kèm ảnh khuôn mặt &amp; khôi phục an toàn có tự động tạo bản <code>pre_restore</code></div>
+  </div>
+  <button type="button" class="btn btn-outline-secondary btn-sm" onclick="loadBackupData()">
+    <i class="bi bi-arrow-clockwise"></i> Làm mới
+  </button>
+</div>
+
+<div id="pageAlert" class="alert d-none"></div>
+
+<!-- Live DB Summary KPIs -->
+<div class="row g-3 mb-3">
+  <div class="col-6 col-lg-3">
+    <div class="kpi-card">
+      <div class="kpi-lbl"><i class="bi bi-database me-1"></i> Dung lượng DB hiện tại</div>
+      <div class="kpi-val" id="kpiDbSize">--</div>
+      <div class="small text-muted" id="kpiWalSize">WAL: --</div>
+    </div>
+  </div>
+  <div class="col-6 col-lg-3">
+    <div class="kpi-card">
+      <div class="kpi-lbl"><i class="bi bi-people me-1"></i> Dữ liệu nhân sự &amp; quyền</div>
+      <div class="kpi-val" id="kpiPersons">--</div>
+      <div class="small text-muted" id="kpiGroupsCards">--</div>
+    </div>
+  </div>
+  <div class="col-6 col-lg-3">
+    <div class="kpi-card">
+      <div class="kpi-lbl"><i class="bi bi-image me-1"></i> Ảnh khuôn mặt &amp; Sự kiện</div>
+      <div class="kpi-val" id="kpiFaces">--</div>
+      <div class="small text-muted" id="kpiEvents">--</div>
+    </div>
+  </div>
+  <div class="col-6 col-lg-3">
+    <div class="kpi-card">
+      <div class="kpi-lbl"><i class="bi bi-hdd me-1"></i> Ổ đĩa trống / Bản backup</div>
+      <div class="kpi-val" id="kpiBackupsCount">--</div>
+      <div class="small text-muted" id="kpiDiskFree">--</div>
+    </div>
+  </div>
+</div>
+
+<div class="row g-3 mb-3">
+  <!-- Create Manual Online Backup -->
+  <div class="col-lg-4">
+    <div class="card h-100">
+      <div class="card-header fw-semibold"><i class="bi bi-plus-circle text-primary me-1"></i> Tạo Backup mới (Online)</div>
+      <div class="card-body d-flex flex-column">
+        <p class="small text-muted mb-2">
+          Dùng <code>sqlite3.Connection.backup()</code> tạo ảnh chụp nhất quán 100% khi hệ thống đang chạy, đóng gói <code>hikaccess.db</code> + <code>uploads/faces/</code> + <code>manifest.json</code> vào file <code>.zip</code>.
+        </p>
+        <div class="mb-3">
+          <label class="form-label small fw-semibold mb-1">Ghi chú (tùy chọn)</label>
+          <input id="backupNote" class="form-control form-control-sm" placeholder="VD: Trước khi cập nhật nhóm quyền tháng 12">
+        </div>
+        <button type="button" class="btn btn-primary btn-sm mt-auto" id="btnCreateBackup" onclick="createBackupNow()">
+          <i class="bi bi-cloud-arrow-up"></i> Tạo Backup ngay (.zip)
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Auto Daily Backup Schedule -->
+  <div class="col-lg-4">
+    <div class="card h-100">
+      <div class="card-header fw-semibold"><i class="bi bi-clock-history text-info me-1"></i> Tự động Backup hằng ngày</div>
+      <div class="card-body d-flex flex-column">
+        <div class="form-check form-switch mb-3">
+          <input class="form-check-input" type="checkbox" id="schedEnabled">
+          <label class="form-check-label small fw-semibold" for="schedEnabled">Bật tự động sao lưu hằng ngày</label>
+        </div>
+        <div class="row g-2 mb-3">
+          <div class="col-4">
+            <label class="form-label small mb-1">Giờ (0-23)</label>
+            <input id="schedHour" type="number" min="0" max="23" class="form-control form-control-sm" value="2">
+          </div>
+          <div class="col-4">
+            <label class="form-label small mb-1">Phút (0-59)</label>
+            <input id="schedMinute" type="number" min="0" max="59" class="form-control form-control-sm" value="0">
+          </div>
+          <div class="col-4">
+            <label class="form-label small mb-1">Giữ tối đa</label>
+            <select id="schedKeep" class="form-select form-select-sm">
+              <option value="7">7 bản</option>
+              <option value="14">14 bản</option>
+              <option value="30">30 bản</option>
+            </select>
+          </div>
+        </div>
+        <div class="small text-muted mb-2" id="schedLastRun">Lần tự động gần nhất: --</div>
+        <button type="button" class="btn btn-outline-info btn-sm mt-auto" id="btnSaveSchedule" onclick="saveSchedule()">
+          <i class="bi bi-save"></i> Lưu lịch tự động
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Restore from Uploaded File -->
+  <div class="col-lg-4">
+    <div class="card h-100 border-warning">
+      <div class="card-header fw-semibold"><i class="bi bi-upload text-warning me-1"></i> Khôi phục từ file máy tính</div>
+      <div class="card-body d-flex flex-column">
+        <p class="small text-muted mb-2">
+          Tải lên file <code>.zip</code> hoặc <code>.db</code>. Hệ thống luôn chạy <code>PRAGMA integrity_check</code>, kiểm tra đủ bảng cốt lõi và <strong>tự động tạo bản <code>pre_restore_*.zip</code></strong> trước khi ghi đè.
+        </p>
+        <input type="file" id="restoreUploadFile" class="form-control form-control-sm mb-3" accept=".zip,.db">
+        <button type="button" class="btn btn-warning btn-sm mt-auto" id="btnUploadRestore" onclick="restoreFromUpload()">
+          <i class="bi bi-arrow-counterclockwise"></i> Kiểm tra &amp; Khôi phục từ file
+        </button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Backups List Table -->
+<div class="card">
+  <div class="card-header d-flex justify-content-between align-items-center">
+    <span class="fw-semibold"><i class="bi bi-archive me-1"></i> Danh sách các bản Backup trên máy chủ</span>
+    <span class="small text-muted font-monospace" id="backupsDirPath"></span>
+  </div>
+  <div class="card-body p-0">
+    <div class="table-responsive">
+      <table class="table table-hover table-striped align-middle mb-0">
+        <thead>
+          <tr>
+            <th>Tên file Backup</th>
+            <th>Loại</th>
+            <th>Thời điểm tạo</th>
+            <th>Dung lượng</th>
+            <th>Thống kê dữ liệu</th>
+            <th>Ghi chú</th>
+            <th class="text-end">Thao tác</th>
+          </tr>
+        </thead>
+        <tbody id="backupRows">
+          <tr><td colspan="7" class="text-center text-muted py-4">Đang tải...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+function esc(s){if(s==null)return '';return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+function getCsrfToken(){
+  const m = document.cookie.match(/(?:^|;\s*)csrf_token=([^;]+)/);
+  return m ? decodeURIComponent(m[1]) : '';
+}
+function showAlert(msg,type){
+  const el=document.getElementById('pageAlert');
+  el.className='alert alert-'+type+' alert-dismissible fade show';
+  el.innerHTML=esc(msg)+'<button type="button" class="btn-close" data-bs-dismiss="alert"></button>';
+  window.scrollTo({top:0,behavior:'smooth'});
+}
+async function api(url,opts={}){
+  const headers = Object.assign({}, opts.headers || {});
+  if (opts.method && opts.method !== 'GET') headers['X-CSRF-Token'] = getCsrfToken();
+  const r=await fetch(url,Object.assign({}, opts, {headers}));
+  let data=null; try{data=await r.json();}catch(e){}
+  if(!r.ok) throw new Error((data&&data.detail)||('HTTP '+r.status));
+  return data;
+}
+function fmtBytes(b){
+  if (b == null) return '--';
+  if (b < 1024) return b + ' B';
+  if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
+  if (b < 1073741824) return (b / 1048576).toFixed(2) + ' MB';
+  return (b / 1073741824).toFixed(2) + ' GB';
+}
+function fmtTime(iso){
+  if (!iso) return '--';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return iso;
+  return d.toLocaleString('vi-VN');
+}
+
+async function loadBackupData(){
+  try {
+    const data = await api('/api/v1/backup');
+    const live = data.live || {};
+    const st = live.stats || {};
+    document.getElementById('kpiDbSize').textContent = fmtBytes(live.db_size_bytes || 0);
+    document.getElementById('kpiWalSize').textContent = 'WAL: ' + fmtBytes(live.wal_size_bytes || 0);
+    document.getElementById('kpiPersons').textContent = (st.persons || 0) + ' nhân sự';
+    document.getElementById('kpiGroupsCards').textContent =
+      (st.access_groups || 0) + ' nhóm · ' + (st.cards || 0) + ' thẻ · ' + (st.fingerprints || 0) + ' vân tay';
+    document.getElementById('kpiFaces').textContent = (live.faces_count || 0) + ' ảnh mặt';
+    document.getElementById('kpiEvents').textContent = (st.events || 0) + ' sự kiện · ' + (st.devices || 0) + ' thiết bị';
+    document.getElementById('kpiBackupsCount').textContent = (data.items || []).length + ' bản';
+    document.getElementById('kpiDiskFree').textContent = 'Trống: ' + fmtBytes(live.disk_free_bytes || 0);
+    document.getElementById('backupsDirPath').textContent = live.backups_dir || '';
+
+    const sch = data.schedule || {};
+    document.getElementById('schedEnabled').checked = !!sch.enabled;
+    document.getElementById('schedHour').value = sch.hour ?? 2;
+    document.getElementById('schedMinute').value = sch.minute ?? 0;
+    document.getElementById('schedKeep').value = String(sch.keep_count || 7);
+    document.getElementById('schedLastRun').textContent = 'Lần tự động gần nhất: ' + (sch.last_auto_backup_date || 'Chưa chạy');
+
+    const tbody = document.getElementById('backupRows');
+    const items = data.items || [];
+    if (!items.length) {
+      tbody.innerHTML = '<tr><td colspan="7" class="text-center text-muted py-4">Chưa có bản backup nào. Nhấn "Tạo Backup ngay" để tạo bản sao lưu đầu tiên.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = items.map(it => {
+      const trig = it.trigger || 'manual';
+      const trigBadge = trig === 'auto'
+        ? '<span class="badge bg-info text-dark">Auto</span>'
+        : (trig === 'pre_restore' ? '<span class="badge bg-warning text-dark">Pre-Restore</span>' : '<span class="badge bg-primary">Manual</span>');
+      const s = it.stats || {};
+      const statsSummary = Object.keys(s).length
+        ? ((s.persons || 0) + ' NV · ' + (s.cards || 0) + ' thẻ · ' + (s.fingerprints || 0) + ' FP · ' + (s.access_groups || 0) + ' nhóm · ' + (s.devices || 0) + ' AC · ' + (s.events || 0) + ' log')
+        : '<span class="text-muted">--</span>';
+      const fnEnc = encodeURIComponent(it.filename);
+      return '<tr>' +
+        '<td class="font-monospace small fw-semibold">' + esc(it.filename) + '</td>' +
+        '<td>' + trigBadge + '</td>' +
+        '<td class="small text-nowrap">' + esc(fmtTime(it.created_at)) + '</td>' +
+        '<td class="small text-nowrap">' + fmtBytes(it.size_bytes) + '</td>' +
+        '<td class="small">' + statsSummary + '</td>' +
+        '<td class="small text-muted">' + esc(it.note || '--') + '</td>' +
+        '<td class="text-end text-nowrap">' +
+          '<a class="btn btn-sm btn-outline-primary" href="/api/v1/backup/' + fnEnc + '/download" title="Tải file .zip về máy"><i class="bi bi-download"></i></a> ' +
+          '<button type="button" class="btn btn-sm btn-outline-warning" onclick="restoreServerBackup(' + JSON.stringify(it.filename).replace(/"/g,'&quot;') + ')" title="Khôi phục từ bản này"><i class="bi bi-arrow-counterclockwise"></i> Restore</button> ' +
+          '<button type="button" class="btn btn-sm btn-outline-danger" onclick="deleteBackup(' + JSON.stringify(it.filename).replace(/"/g,'&quot;') + ')" title="Xóa bản backup"><i class="bi bi-trash"></i></button>' +
+        '</td></tr>';
+    }).join('');
+  } catch (e) {
+    showAlert('Lỗi tải danh sách backup: ' + e.message, 'danger');
+  }
+}
+
+async function createBackupNow(){
+  const btn = document.getElementById('btnCreateBackup');
+  const orig = btn.innerHTML;
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Đang sao lưu...';
+  try {
+    const note = document.getElementById('backupNote').value.trim();
+    const res = await api('/api/v1/backup/create', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({note}),
+    });
+    document.getElementById('backupNote').value = '';
+    showAlert('Đã tạo bản backup thành công: ' + res.backup.filename + ' (' + fmtBytes(res.backup.size_bytes) + ')', 'success');
+    await loadBackupData();
+  } catch (e) { showAlert('Lỗi tạo backup: ' + e.message, 'danger'); }
+  btn.disabled = false;
+  btn.innerHTML = orig;
+}
+
+async function saveSchedule(){
+  const payload = {
+    enabled: document.getElementById('schedEnabled').checked,
+    hour: parseInt(document.getElementById('schedHour').value || '2', 10),
+    minute: parseInt(document.getElementById('schedMinute').value || '0', 10),
+    keep_count: parseInt(document.getElementById('schedKeep').value || '7', 10),
+  };
+  try {
+    await api('/api/v1/backup/schedule', {
+      method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload),
+    });
+    showAlert('Đã lưu lịch tự động sao lưu hằng ngày', 'success');
+    await loadBackupData();
+  } catch (e) { showAlert('Lỗi lưu lịch: ' + e.message, 'danger'); }
+}
+
+async function restoreServerBackup(filename){
+  if (!confirm('Khôi phục toàn bộ cơ sở dữ liệu từ "' + filename + '"?\n\nHệ thống sẽ TỰ ĐỘNG tạo 1 bản pre_restore_*.zip lưu trạng thái hiện tại trước khi khôi phục.')) return;
+  try {
+    const res = await api('/api/v1/backup/' + encodeURIComponent(filename) + '/restore', {method: 'POST'});
+    showAlert('Khôi phục thành công từ ' + filename + '! Bản dự phòng an toàn đã lưu tại: ' + (res.pre_restore_backup || '--'), 'success');
+    await loadBackupData();
+  } catch (e) { showAlert('Khôi phục thất bại: ' + e.message, 'danger'); }
+}
+
+async function restoreFromUpload(){
+  const inp = document.getElementById('restoreUploadFile');
+  if (!inp.files.length) { showAlert('Vui lòng chọn file .zip hoặc .db trước', 'warning'); return; }
+  const fname = inp.files[0].name;
+  if (!confirm('Khôi phục dữ liệu từ file tải lên "' + fname + '"?\n\nHệ thống sẽ kiểm tra toàn vẹn SQLite & tạo bản pre_restore_*.zip trước khi ghi đè.')) return;
+  const btn = document.getElementById('btnUploadRestore');
+  const orig = btn.innerHTML;
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Đang kiểm tra & khôi phục...';
+  const fd = new FormData();
+  fd.append('file', inp.files[0]);
+  try {
+    const res = await api('/api/v1/backup/restore-upload', {method: 'POST', body: fd});
+    inp.value = '';
+    showAlert('Khôi phục thành công từ file upload! Bản an toàn trước đó: ' + (res.pre_restore_backup || '--'), 'success');
+    await loadBackupData();
+  } catch (e) { showAlert('Khôi phục thất bại: ' + e.message, 'danger'); }
+  btn.disabled = false;
+  btn.innerHTML = orig;
+}
+
+async function deleteBackup(filename){
+  if (!confirm('Xóa vĩnh viễn file backup "' + filename + '"?')) return;
+  try {
+    await api('/api/v1/backup/' + encodeURIComponent(filename), {method: 'DELETE'});
+    showAlert('Đã xóa bản backup ' + filename, 'success');
+    await loadBackupData();
+  } catch (e) { showAlert('Lỗi xóa: ' + e.message, 'danger'); }
+}
+
+loadBackupData();
+</script>
+{% endblock %}

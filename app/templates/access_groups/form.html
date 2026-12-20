@@ -1,0 +1,600 @@
+{% extends "base.html" %}
+{% block title %}{{ 'Tạo Access Group' if form_mode == 'new' else 'Chỉnh sửa Access Group' }} - Hik Access System{% endblock %}
+{% block page_title %}Access Groups{% endblock %}
+{% block head_extra %}
+<style>
+  .dual-pane-box {
+    border: 1px solid var(--bs-border-color);
+    border-radius: .5rem;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    height: 430px;
+  }
+  .dual-pane-header {
+    padding: .5rem .65rem;
+    border-bottom: 1px solid var(--bs-border-color);
+    background: rgba(var(--bs-secondary-rgb), .07);
+    font-size: .83rem;
+    font-weight: 600;
+  }
+  .dual-pane-controls {
+    padding: .45rem .6rem;
+    border-bottom: 1px solid var(--bs-border-color);
+  }
+  .dual-pane-body {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    padding: .45rem .6rem;
+  }
+  .transfer-mid {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+    gap: .5rem;
+    padding: .5rem 0;
+  }
+  .door-chip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: .5rem;
+    padding: .35rem .55rem;
+    border: 1px solid var(--bs-border-color);
+    border-radius: .4rem;
+    margin-bottom: .35rem;
+    font-size: .82rem;
+    background: rgba(var(--bs-primary-rgb), .06);
+  }
+  .person-row-item {
+    display: flex;
+    align-items: center;
+    gap: .45rem;
+    padding: .3rem .4rem;
+    border-radius: .35rem;
+    font-size: .82rem;
+    cursor: pointer;
+    border-bottom: 1px solid rgba(var(--bs-secondary-rgb), .12);
+  }
+  .person-row-item:hover {
+    background: rgba(var(--bs-primary-rgb), .08);
+  }
+  .area-header-row {
+    background: rgba(var(--bs-primary-rgb), .09);
+    border-radius: .35rem;
+    padding: .3rem .5rem;
+    margin-bottom: .35rem;
+  }
+</style>
+{% endblock %}
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+  <h2 class="mb-0"><i class="bi bi-diagram-3"></i> {{ 'Add Access Group' if form_mode == 'new' else 'Edit Access Group' }}</h2>
+  <div class="d-flex flex-wrap gap-2">
+    <button class="btn btn-primary btn-sm" id="btnSaveGroup" onclick="saveGroup(false)"><i class="bi bi-save"></i> Lưu</button>
+    <button class="btn btn-success btn-sm" id="btnSaveApplyGroup" onclick="saveGroup(true)"><i class="bi bi-database-down"></i> Lưu &amp; Apply xuống thiết bị</button>
+    <a href="/access-groups" class="btn btn-outline-secondary btn-sm"><i class="bi bi-arrow-left"></i> Danh sách</a>
+  </div>
+</div>
+
+<div id="pageAlert" class="alert d-none"></div>
+
+<!-- SECTION 1: Basic Information & Schedule Template -->
+<div class="card mb-3">
+  <div class="card-header fw-semibold"><i class="bi bi-info-circle text-primary me-1"></i> 1. Thông tin cơ bản &amp; Schedule Template</div>
+  <div class="card-body">
+    <div class="row g-3">
+      <div class="col-md-4">
+        <label class="form-label small fw-semibold mb-1">Access Group Name *</label>
+        <input id="name" class="form-control form-control-sm" value="{{ group.name if group else '' }}" placeholder="VD: Lối vào Kiểm nghiệm">
+      </div>
+      <div class="col-md-4">
+        <label class="form-label small fw-semibold mb-1">Schedule Template</label>
+        <select id="plan_template_no" class="form-select form-select-sm">
+          {% set pno = (group.plan_template_no if group else '1')|string %}
+          <option value="1" {% if pno == '1' %}selected{% endif %}>All-Day Authorized (24/7 - Template 1)</option>
+          <option value="2" {% if pno == '2' %}selected{% endif %}>Template 2 (Giờ hành chính / Tùy chỉnh)</option>
+          <option value="3" {% if pno == '3' %}selected{% endif %}>Template 3</option>
+          <option value="4" {% if pno == '4' %}selected{% endif %}>Template 4</option>
+          {% if pno not in ('1', '2', '3', '4') %}
+          <option value="{{ pno }}" selected>Template #{{ pno }}</option>
+          {% endif %}
+        </select>
+      </div>
+      <div class="col-md-4 d-flex align-items-end">
+        <div class="form-check form-switch mb-1">
+          <input class="form-check-input" type="checkbox" id="is_active" {% if not group or group.is_active %}checked{% endif %}>
+          <label class="form-check-label small fw-semibold" for="is_active">Kích hoạt nhóm quyền (Active)</label>
+        </div>
+      </div>
+      <div class="col-12">
+        <label class="form-label small fw-semibold mb-1">Mô tả / Bộ phận quản lý</label>
+        <input id="description" class="form-control form-control-sm" value="{{ group.description if group and group.description else '' }}" placeholder="VD: [STT 01 | Bộ phận: QC] Mô tả nhóm cửa...">
+      </div>
+    </div>
+    {% if form_mode == 'edit' and group.last_apply_message %}
+    <div class="alert alert-secondary py-2 small mt-3 mb-0">
+      <strong>Lần Apply gần nhất:</strong> {{ group.last_apply_message }}
+      <span class="text-muted ms-2">({{ group.last_apply_status or '' }} · {{ group.last_applied_at or '' }})</span>
+    </div>
+    {% endif %}
+  </div>
+</div>
+
+<!-- SECTION 2: Access Control Points (Dual-Pane Left Tree -> Right Selected Doors) -->
+<div class="card mb-3">
+  <div class="card-header d-flex justify-content-between align-items-center">
+    <span class="fw-semibold"><i class="bi bi-door-open text-primary me-1"></i> 2. Access Control Points (Chọn điểm cửa)</span>
+    <span class="badge bg-primary" id="selectedDoorsTopBadge">0 cửa đã chọn</span>
+  </div>
+  <div class="card-body">
+    <div class="row g-3">
+      <!-- Left: 7 Areas -> Controllers -> Doors Tree -->
+      <div class="col-lg-7">
+        <div class="dual-pane-box">
+          <div class="dual-pane-header d-flex justify-content-between align-items-center">
+            <span><i class="bi bi-diagram-2 me-1"></i> Cây 7 Khu vực → Bộ điều khiển → Cửa</span>
+            <div class="d-flex gap-1">
+              <button type="button" class="btn btn-outline-secondary btn-sm py-0 px-2" onclick="selectVisibleDoors(true)">Chọn lọc</button>
+              <button type="button" class="btn btn-outline-secondary btn-sm py-0 px-2" onclick="selectVisibleDoors(false)">Bỏ lọc</button>
+            </div>
+          </div>
+          <div class="dual-pane-controls d-flex flex-wrap gap-2">
+            <input id="doorSearch" type="search" class="form-control form-control-sm flex-grow-1" style="min-width:180px" placeholder="Tìm nhanh mã cửa R.xxx, tên cửa, bộ AC..." oninput="filterDoorTree()">
+            <select id="doorAreaFilter" class="form-select form-select-sm" style="width:auto;max-width:210px" onchange="filterDoorTree()">
+              <option value="">Tất cả 7 khu vực</option>
+              {% for a in areas or [] %}<option value="{{ a }}">{{ a }}</option>{% endfor %}
+            </select>
+          </div>
+          <div class="dual-pane-body" id="doorTreeContainer">
+            {% for grp in devices_by_area or [] %}
+            <div class="door-area-block mb-3" data-area="{{ grp.area_name }}">
+              <div class="area-header-row d-flex align-items-center justify-content-between">
+                <label class="form-check m-0 d-flex align-items-center gap-2 small fw-bold text-primary" style="cursor:pointer">
+                  <input type="checkbox" class="form-check-input area-check m-0" onchange="toggleAreaDoors(this)">
+                  <span><i class="bi bi-geo-alt"></i> {{ grp.area_name }}</span>
+                </label>
+                <span class="badge bg-secondary">{{ grp.devices|length }} AC</span>
+              </div>
+              {% for d in grp.devices %}
+              <div class="door-dev-block mb-2 ps-2" data-dev-search="{{ (d.name ~ ' ' ~ d.host ~ ' ' ~ (d.model or ''))|lower }}">
+                <div class="d-flex align-items-center gap-2 mb-1">
+                  <input type="checkbox" class="form-check-input dev-check m-0" onchange="toggleDeviceDoors(this)">
+                  <span class="small fw-semibold">{{ d.name }}</span>
+                  <span class="small text-muted">({{ d.host }})</span>
+                  <span class="badge bg-{{ 'success' if d.is_online else 'secondary' }}" style="font-size:.66rem">{{ 'Online' if d.is_online else 'Offline' }}</span>
+                </div>
+                <div class="d-flex flex-column gap-1 ps-4">
+                  {% for dl in d.door_label_list %}
+                  {% set is_checked = group and (group.doors|selectattr('device_id', 'equalto', d.id)|selectattr('door_no', 'equalto', dl.door_no)|list|length > 0) %}
+                  <label class="form-check m-0 door-leaf-row small" style="cursor:pointer"
+                         data-door-search="{{ (dl.display ~ ' ' ~ (dl.code or '') ~ ' ' ~ (dl.isapi_door_name or '') ~ ' ' ~ d.name ~ ' ' ~ grp.area_name)|lower }}">
+                    <input class="form-check-input door-check" type="checkbox"
+                           value="{{ d.id }}:{{ dl.door_no }}"
+                           data-dev-name="{{ d.name|e }}"
+                           data-area="{{ grp.area_name|e }}"
+                           data-display="{{ dl.display|e }}"
+                           data-code="{{ (dl.code or ('C' ~ dl.door_no))|e }}"
+                           {% if is_checked %}checked{% endif %}
+                           onchange="onDoorSelectionChanged()">
+                    <span class="form-check-label">
+                      {{ dl.display }}
+                      {% if dl.isapi_door_name %}<span class="badge bg-secondary-subtle text-secondary-emphasis fw-normal ms-1">ISAPI: {{ dl.isapi_door_name }}</span>{% endif %}
+                    </span>
+                  </label>
+                  {% else %}
+                  <div class="small text-muted">Không có kênh cửa</div>
+                  {% endfor %}
+                </div>
+              </div>
+              {% endfor %}
+            </div>
+            {% endfor %}
+          </div>
+        </div>
+      </div>
+
+      <!-- Right: Selected Doors List -->
+      <div class="col-lg-5">
+        <div class="dual-pane-box">
+          <div class="dual-pane-header d-flex justify-content-between align-items-center">
+            <span><i class="bi bi-check2-square text-success me-1"></i> Đã chọn (<span id="selectedDoorCount">0</span> cửa)</span>
+            <button type="button" class="btn btn-outline-danger btn-sm py-0 px-2" onclick="clearAllDoors()">Xóa tất cả</button>
+          </div>
+          <div class="dual-pane-body" id="selectedDoorsList">
+            <div class="text-muted small text-center py-4">Chưa chọn điểm cửa nào</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- SECTION 3: Select Persons (iVMS-4200 Dual-Pane Transfer List Left <-> Right) -->
+<div class="card mb-3">
+  <div class="card-header d-flex justify-content-between align-items-center">
+    <span class="fw-semibold"><i class="bi bi-people text-primary me-1"></i> 3. Select Persons (Chuyển nhân sự Trái ↔ Phải)</span>
+    <span class="badge bg-info text-dark" id="selectedMembersTopBadge">0 người trong nhóm</span>
+  </div>
+  <div class="card-body">
+    <div class="row g-2 align-items-stretch">
+      <!-- Left Pane: Available Persons -->
+      <div class="col-lg-5">
+        <div class="dual-pane-box">
+          <div class="dual-pane-header d-flex justify-content-between align-items-center">
+            <span>Nhân sự có sẵn (<span id="availCount">0</span>)</span>
+            <button type="button" class="btn btn-outline-secondary btn-sm py-0 px-2" onclick="selectAllAvailable()">Chọn tất cả đang lọc</button>
+          </div>
+          <div class="dual-pane-controls">
+            <div class="d-flex gap-1 mb-1">
+              <select id="availFolderFilter" class="form-select form-select-sm" onchange="renderPersonPanes()">
+                <option value="">Tất cả phòng ban</option>
+                {% for f in folders %}
+                <option value="{{ f.id }}">{% for _ in range(f.depth or 0) %}&nbsp;&nbsp;{% endfor %}{{ f.name }} ({{ f.total_count }})</option>
+                {% endfor %}
+              </select>
+            </div>
+            <div class="d-flex align-items-center justify-content-between gap-2">
+              <input id="availSearch" type="search" class="form-control form-control-sm" placeholder="Tìm Mã NV / Họ tên..." oninput="renderPersonPanes()">
+              <label class="form-check text-nowrap small m-0" title="Bao gồm nhân sự trong các thư mục con">
+                <input type="checkbox" class="form-check-input" id="chkAvailSubOrg" checked onchange="renderPersonPanes()">
+                <span class="form-check-label">Sub-Org</span>
+              </label>
+            </div>
+          </div>
+          <div class="dual-pane-body" id="availPersonsList"></div>
+        </div>
+      </div>
+
+      <!-- Middle Transfer Controls -->
+      <div class="col-lg-2 transfer-mid">
+        <button type="button" class="btn btn-primary btn-sm w-100" onclick="transferToGroup()">
+          Thêm vào nhóm <i class="bi bi-arrow-right"></i>
+        </button>
+        <button type="button" class="btn btn-outline-danger btn-sm w-100" onclick="transferOutOfGroup()">
+          <i class="bi bi-arrow-left"></i> Gỡ đã chọn
+        </button>
+        <hr class="w-100 my-1">
+        <button type="button" class="btn btn-outline-secondary btn-sm w-100" onclick="addAllFilteredToGroup()" title="Chuyển toàn bộ danh sách đang lọc bên trái sang phải">
+          Thêm tất cả lọc &raquo;
+        </button>
+      </div>
+
+      <!-- Right Pane: Selected Group Members -->
+      <div class="col-lg-5">
+        <div class="dual-pane-box">
+          <div class="dual-pane-header d-flex justify-content-between align-items-center">
+            <span class="text-success">Đã có trong nhóm (<span id="assignedCount">0</span> người)</span>
+            <button type="button" class="btn btn-outline-secondary btn-sm py-0 px-2" onclick="selectAllAssigned()">Chọn lọc</button>
+          </div>
+          <div class="dual-pane-controls">
+            <input id="assignedSearch" type="search" class="form-control form-control-sm" placeholder="Tìm nhanh thành viên trong nhóm..." oninput="renderPersonPanes()">
+          </div>
+          <div class="dual-pane-body" id="assignedPersonsList"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="d-flex justify-content-end gap-2">
+  <a href="/access-groups" class="btn btn-outline-secondary btn-sm">Hủy</a>
+  <button class="btn btn-primary btn-sm" onclick="saveGroup(false)"><i class="bi bi-save"></i> Lưu</button>
+  <button class="btn btn-success btn-sm" onclick="saveGroup(true)"><i class="bi bi-database-down"></i> Lưu &amp; Apply xuống thiết bị</button>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+const MODE = "{{ form_mode }}";
+const GROUP_ID = {{ (group.id if group else None)|tojson }};
+const ALL_PERSONS = {{ persons|tojson }};
+const ALL_FOLDERS = {{ folders|tojson }};
+const INITIAL_MEMBER_IDS = {{ (group.member_ids if group else [])|tojson }};
+
+const assignedMemberSet = new Set(INITIAL_MEMBER_IDS.map(x => Number(x)));
+const availCheckedSet = new Set();
+const assignedCheckedSet = new Set();
+
+function esc(s){if(s==null)return '';return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+function getCsrfToken(){
+  const m = document.cookie.match(/(?:^|;\s*)csrf_token=([^;]+)/);
+  return m ? decodeURIComponent(m[1]) : '';
+}
+function showAlert(msg,type){
+  const el=document.getElementById('pageAlert');
+  el.className='alert alert-'+type+' alert-dismissible fade show';
+  el.innerHTML=esc(msg)+'<button type="button" class="btn-close" data-bs-dismiss="alert"></button>';
+  window.scrollTo({top:0,behavior:'smooth'});
+}
+async function api(url,opts={}){
+  const headers = Object.assign({}, opts.headers || {});
+  if (opts.method && opts.method !== 'GET') headers['X-CSRF-Token'] = getCsrfToken();
+  const r=await fetch(url,Object.assign({}, opts, {headers})); let data=null; try{data=await r.json();}catch(e){}
+  if(!r.ok) throw new Error((data&&data.detail)||('HTTP '+r.status)); return data;
+}
+
+// ---------- Folder Descendant Helper ----------
+function getDescendantFolderIds(rootId) {
+  const result = new Set([Number(rootId)]);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const f of ALL_FOLDERS) {
+      if (f.parent_id != null && result.has(Number(f.parent_id)) && !result.has(Number(f.id))) {
+        result.add(Number(f.id));
+        changed = true;
+      }
+    }
+  }
+  return result;
+}
+
+// ---------- Section 2: Door Dual-Pane Logic ----------
+function filterDoorTree() {
+  const q = (document.getElementById('doorSearch')?.value || '').trim().toLowerCase();
+  const area = document.getElementById('doorAreaFilter')?.value || '';
+  document.querySelectorAll('.door-area-block').forEach(areaEl => {
+    const areaMatch = !area || areaEl.dataset.area === area;
+    if (!areaMatch) { areaEl.style.display = 'none'; return; }
+    let anyVisibleInArea = false;
+    areaEl.querySelectorAll('.door-dev-block').forEach(devEl => {
+      let anyVisibleInDev = false;
+      devEl.querySelectorAll('.door-leaf-row').forEach(leaf => {
+        const match = !q || (leaf.dataset.doorSearch || '').includes(q);
+        leaf.style.display = match ? '' : 'none';
+        if (match) anyVisibleInDev = true;
+      });
+      devEl.style.display = anyVisibleInDev ? '' : 'none';
+      if (anyVisibleInDev) anyVisibleInArea = true;
+    });
+    areaEl.style.display = anyVisibleInArea ? '' : 'none';
+  });
+}
+
+function toggleAreaDoors(chk) {
+  const areaEl = chk.closest('.door-area-block');
+  if (!areaEl) return;
+  areaEl.querySelectorAll('.door-leaf-row').forEach(leaf => {
+    if (leaf.style.display !== 'none') {
+      const cb = leaf.querySelector('.door-check');
+      if (cb) cb.checked = chk.checked;
+    }
+  });
+  onDoorSelectionChanged();
+}
+
+function toggleDeviceDoors(chk) {
+  const devEl = chk.closest('.door-dev-block');
+  if (!devEl) return;
+  devEl.querySelectorAll('.door-leaf-row').forEach(leaf => {
+    if (leaf.style.display !== 'none') {
+      const cb = leaf.querySelector('.door-check');
+      if (cb) cb.checked = chk.checked;
+    }
+  });
+  onDoorSelectionChanged();
+}
+
+function selectVisibleDoors(on) {
+  document.querySelectorAll('.door-area-block').forEach(areaEl => {
+    if (areaEl.style.display === 'none') return;
+    areaEl.querySelectorAll('.door-leaf-row').forEach(leaf => {
+      if (leaf.style.display !== 'none') {
+        const cb = leaf.querySelector('.door-check');
+        if (cb) cb.checked = !!on;
+      }
+    });
+  });
+  onDoorSelectionChanged();
+}
+
+function clearAllDoors() {
+  document.querySelectorAll('.door-check').forEach(cb => { cb.checked = false; });
+  onDoorSelectionChanged();
+}
+
+function uncheckDoorValue(val) {
+  const cb = document.querySelector('.door-check[value="' + val + '"]');
+  if (cb) cb.checked = false;
+  onDoorSelectionChanged();
+}
+
+function syncDoorParentCheckboxes() {
+  document.querySelectorAll('.door-dev-block').forEach(devEl => {
+    const devChk = devEl.querySelector('.dev-check');
+    const cbs = Array.from(devEl.querySelectorAll('.door-check'));
+    if (devChk && cbs.length) {
+      devChk.checked = cbs.every(c => c.checked);
+      devChk.indeterminate = cbs.some(c => c.checked) && !devChk.checked;
+    }
+  });
+  document.querySelectorAll('.door-area-block').forEach(areaEl => {
+    const areaChk = areaEl.querySelector('.area-check');
+    const cbs = Array.from(areaEl.querySelectorAll('.door-check'));
+    if (areaChk && cbs.length) {
+      areaChk.checked = cbs.every(c => c.checked);
+      areaChk.indeterminate = cbs.some(c => c.checked) && !areaChk.checked;
+    }
+  });
+}
+
+function onDoorSelectionChanged() {
+  syncDoorParentCheckboxes();
+  const checked = Array.from(document.querySelectorAll('.door-check:checked'));
+  document.getElementById('selectedDoorCount').textContent = String(checked.length);
+  document.getElementById('selectedDoorsTopBadge').textContent = checked.length + ' cửa đã chọn';
+  const box = document.getElementById('selectedDoorsList');
+  if (!checked.length) {
+    box.innerHTML = '<div class="text-muted small text-center py-4">Chưa chọn điểm cửa nào</div>';
+    return;
+  }
+  box.innerHTML = checked.map(cb =>
+    '<div class="door-chip">' +
+      '<div class="text-truncate">' +
+        '<div class="fw-semibold text-truncate">' + esc(cb.dataset.display) + '</div>' +
+        '<div class="text-muted" style="font-size:.73rem">' + esc(cb.dataset.devName) + ' · ' + esc(cb.dataset.area) + '</div>' +
+      '</div>' +
+      '<button type="button" class="btn btn-sm btn-link text-danger p-0" onclick="uncheckDoorValue(' + JSON.stringify(cb.value).replace(/"/g,'&quot;') + ')" title="Bỏ cửa này"><i class="bi bi-x-lg"></i></button>' +
+    '</div>'
+  ).join('');
+}
+
+// ---------- Section 3: Person Dual-Pane Transfer Logic ----------
+function getFilteredAvailablePersons() {
+  const q = (document.getElementById('availSearch')?.value || '').trim().toLowerCase();
+  const fVal = document.getElementById('availFolderFilter')?.value || '';
+  const includeSub = document.getElementById('chkAvailSubOrg')?.checked ?? true;
+  let folderSet = null;
+  if (fVal) {
+    const fid = Number(fVal);
+    folderSet = includeSub ? getDescendantFolderIds(fid) : new Set([fid]);
+  }
+  return ALL_PERSONS.filter(p => {
+    if (assignedMemberSet.has(Number(p.id))) return false;
+    if (folderSet && !folderSet.has(Number(p.folder_id))) return false;
+    if (q && !((p.employee_no + ' ' + p.full_name + ' ' + (p.folder_name || '')).toLowerCase().includes(q))) return false;
+    return true;
+  });
+}
+
+function getFilteredAssignedPersons() {
+  const q = (document.getElementById('assignedSearch')?.value || '').trim().toLowerCase();
+  return ALL_PERSONS.filter(p => {
+    if (!assignedMemberSet.has(Number(p.id))) return false;
+    if (q && !((p.employee_no + ' ' + p.full_name + ' ' + (p.folder_name || '')).toLowerCase().includes(q))) return false;
+    return true;
+  });
+}
+
+function renderPersonPanes() {
+  const avail = getFilteredAvailablePersons();
+  const assigned = getFilteredAssignedPersons();
+  document.getElementById('availCount').textContent = String(avail.length);
+  document.getElementById('assignedCount').textContent = String(assignedMemberSet.size);
+  document.getElementById('selectedMembersTopBadge').textContent = assignedMemberSet.size + ' người trong nhóm';
+
+  const availBox = document.getElementById('availPersonsList');
+  if (!avail.length) {
+    availBox.innerHTML = '<div class="text-muted small text-center py-4">Không còn nhân sự khả dụng theo bộ lọc</div>';
+  } else {
+    availBox.innerHTML = avail.slice(0, 400).map(p => {
+      const checked = availCheckedSet.has(Number(p.id)) ? 'checked' : '';
+      return '<label class="person-row-item">' +
+        '<input type="checkbox" class="form-check-input m-0" value="' + p.id + '" ' + checked + ' onchange="toggleAvailChk(' + p.id + ', this.checked)">' +
+        '<span class="font-monospace small fw-semibold">' + esc(p.employee_no) + '</span>' +
+        '<span class="flex-grow-1 text-truncate">' + esc(p.full_name) + '</span>' +
+        '<span class="text-muted text-truncate" style="font-size:.73rem;max-width:110px">' + esc(p.folder_name || '--') + '</span>' +
+      '</label>';
+    }).join('') + (avail.length > 400 ? '<div class="small text-muted text-center py-2">...và ' + (avail.length - 400) + ' người khác (hãy gõ tìm kiếm để lọc hẹp hơn)</div>' : '');
+  }
+
+  const assignedBox = document.getElementById('assignedPersonsList');
+  if (!assigned.length) {
+    assignedBox.innerHTML = '<div class="text-muted small text-center py-4">Chưa có thành viên nào trong nhóm</div>';
+  } else {
+    assignedBox.innerHTML = assigned.map(p => {
+      const checked = assignedCheckedSet.has(Number(p.id)) ? 'checked' : '';
+      return '<div class="person-row-item">' +
+        '<input type="checkbox" class="form-check-input m-0" value="' + p.id + '" ' + checked + ' onchange="toggleAssignedChk(' + p.id + ', this.checked)">' +
+        '<span class="font-monospace small fw-semibold">' + esc(p.employee_no) + '</span>' +
+        '<span class="flex-grow-1 text-truncate">' + esc(p.full_name) + '</span>' +
+        '<span class="text-muted text-truncate" style="font-size:.73rem;max-width:100px">' + esc(p.folder_name || '--') + '</span>' +
+        '<button type="button" class="btn btn-sm btn-link text-danger p-0" title="Gỡ khỏi nhóm" onclick="quickRemoveMember(' + p.id + ')"><i class="bi bi-x-lg"></i></button>' +
+      '</div>';
+    }).join('');
+  }
+}
+
+function toggleAvailChk(id, on) { if (on) availCheckedSet.add(Number(id)); else availCheckedSet.delete(Number(id)); }
+function toggleAssignedChk(id, on) { if (on) assignedCheckedSet.add(Number(id)); else assignedCheckedSet.delete(Number(id)); }
+
+function selectAllAvailable() {
+  getFilteredAvailablePersons().forEach(p => availCheckedSet.add(Number(p.id)));
+  renderPersonPanes();
+}
+
+function selectAllAssigned() {
+  getFilteredAssignedPersons().forEach(p => assignedCheckedSet.add(Number(p.id)));
+  renderPersonPanes();
+}
+
+function transferToGroup() {
+  if (!availCheckedSet.size) return;
+  availCheckedSet.forEach(id => assignedMemberSet.add(id));
+  availCheckedSet.clear();
+  renderPersonPanes();
+}
+
+function addAllFilteredToGroup() {
+  const list = getFilteredAvailablePersons();
+  if (!list.length) return;
+  list.forEach(p => assignedMemberSet.add(Number(p.id)));
+  availCheckedSet.clear();
+  renderPersonPanes();
+}
+
+function transferOutOfGroup() {
+  if (!assignedCheckedSet.size) return;
+  assignedCheckedSet.forEach(id => assignedMemberSet.delete(id));
+  assignedCheckedSet.clear();
+  renderPersonPanes();
+}
+
+function quickRemoveMember(id) {
+  assignedMemberSet.delete(Number(id));
+  assignedCheckedSet.delete(Number(id));
+  renderPersonPanes();
+}
+
+// ---------- Save / Save & Apply ----------
+function collectDoors() {
+  const doors = [];
+  document.querySelectorAll('.door-check:checked').forEach(cb => {
+    const parts = cb.value.split(':');
+    doors.push({device_id: parseInt(parts[0], 10), door_no: parseInt(parts[1], 10)});
+  });
+  return doors;
+}
+
+function collectPayload() {
+  return {
+    name: document.getElementById('name').value.trim(),
+    description: document.getElementById('description').value.trim(),
+    is_active: document.getElementById('is_active').checked,
+    plan_template_no: document.getElementById('plan_template_no').value.trim() || '1',
+    doors: collectDoors(),
+    member_ids: Array.from(assignedMemberSet),
+  };
+}
+
+async function saveGroup(apply) {
+  const payload = collectPayload();
+  if (!payload.name) { showAlert('Tên Access Group là bắt buộc', 'warning'); return; }
+  const btn = document.getElementById(apply ? 'btnSaveApplyGroup' : 'btnSaveGroup');
+  const orig = btn ? btn.innerHTML : '';
+  if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Đang xử lý...'; }
+  try {
+    let gid = GROUP_ID;
+    if (MODE === 'new') {
+      const res = await api('/api/v1/access-groups', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
+      gid = res.id;
+    } else {
+      await api('/api/v1/access-groups/' + gid, {method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
+    }
+    if (apply) {
+      const res = await api('/api/v1/access-groups/' + gid + '/apply', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+      showAlert('Đã lưu và áp dụng xuống thiết bị: ' + (res.message || ''), res.ok ? 'success' : 'warning');
+    } else {
+      showAlert('Đã lưu Access Group (trạng thái: To be applied)', 'success');
+    }
+    setTimeout(() => location.href = '/access-groups/' + gid + '/edit', 900);
+  } catch (e) { showAlert('Lỗi: ' + e.message, 'danger'); }
+  if (btn) { btn.disabled = false; btn.innerHTML = orig; }
+}
+
+// Init
+onDoorSelectionChanged();
+renderPersonPanes();
+</script>
+{% endblock %}

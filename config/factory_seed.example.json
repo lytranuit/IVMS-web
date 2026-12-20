@@ -1,0 +1,74 @@
+{
+  "area_names": [
+    "1. Main Building & Lobby",
+    "2. Warehouse & Operations"
+  ],
+  "dismantled_hosts": [],
+  "devices": [
+    {
+      "name": "AC-MAIN-01",
+      "host": "192.168.1.201",
+      "port": 80,
+      "model": "DS-K2604T",
+      "serial": "DS-K2604T-EXAMPLE-0001",
+      "username": "admin",
+      "password": "YOUR_DEVICE_PASSWORD",
+      "door_count": 4,
+      "device_type": "Access Controller",
+      "area_name": "1. Main Building & Lobby",
+      "door_labels": {
+        "1": {
+          "code": "DOOR.01",
+          "name": "Door 1 - Main Entrance",
+          "room_no": "101",
+          "area": "Main Building"
+        },
+        "2": {
+          "code": "DOOR.02",
+          "name": "Door 2 - Reception",
+          "room_no": "102",
+          "area": "Main Building"
+        },
+        "3": {
+          "code": "",
+          "name": "Spare (Channel 3)",
+          "room_no": "",
+          "area": "Spare"
+        },
+        "4": {
+          "code": "",
+          "name": "Spare (Channel 4)",
+          "room_no": "",
+          "area": "Spare"
+        }
+      }
+    },
+    {
+      "name": "TA-LOBBY-01",
+      "host": "192.168.1.202",
+      "port": 80,
+      "model": "DS-K1T320MFWX",
+      "serial": "DS-K1T320MFWX-EXAMPLE-0002",
+      "username": "admin",
+      "password": "YOUR_DEVICE_PASSWORD",
+      "door_count": 1,
+      "device_type": "T&A Controller",
+      "area_name": "2. Warehouse & Operations",
+      "door_labels": {
+        "1": {
+          "code": "DOOR.03",
+          "name": "Door 3 - Warehouse Gate",
+          "room_no": "201",
+          "area": "Warehouse"
+        }
+      }
+    }
+  ],
+  "isapi_door_rules": {
+    "keyword_room_rules": [],
+    "code_room_overrides": {},
+    "code_disambiguation": {},
+    "code_prefix_rewrites": {}
+  },
+  "doors_markdown": "|Id|Name|IsActive|MAPHONG|stt|ApproverId|OwnerDepartment|AccessPoints|\n|--|----|--------|-------|---|----------|---------------|------------|\n|1|Main Entrance<br>Main Lobby Access|1|01|1||Administration|DOOR.01 (101), DOOR.02 (102)|\n|2|Warehouse Gate<br>Warehouse Access|1|02|2||Operations|DOOR.03 (201)|\n"
+}
