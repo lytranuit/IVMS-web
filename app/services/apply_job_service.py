@@ -16,6 +16,7 @@ logger = logging.getLogger("hik-access")
 
 MAX_RETAINED_JOBS = 25
 MAX_RECENT_LOGS = 60
+MAX_ERROR_DETAILS = 200
 
 _JOBS: dict[str, dict[str, Any]] = {}
 _JOB_CANCEL_EVENTS: dict[str, asyncio.Event] = {}
@@ -55,6 +56,7 @@ def _snapshot(job: dict[str, Any]) -> dict[str, Any]:
     # Copy nested mutable lists/dicts for safe JSON serialization
     out["device_progress"] = [dict(d) for d in job.get("device_progress") or []]
     out["recent_logs"] = list(job.get("recent_logs") or [])
+    out["error_details"] = [dict(e) for e in job.get("error_details") or []]
     return out
 
 
@@ -108,6 +110,23 @@ def _append_log(job: dict[str, Any], level: str, device_name: str | None, text: 
     })
     if len(logs) > MAX_RECENT_LOGS:
         del logs[:-MAX_RECENT_LOGS]
+
+
+def _append_error_detail(job: dict[str, Any], detail: dict[str, Any] | None) -> None:
+    if not isinstance(detail, dict):
+        return
+    errs = job.setdefault("error_details", [])
+    if len(errs) >= MAX_ERROR_DETAILS:
+        return
+    errs.append({
+        "device_id": detail.get("device_id"),
+        "device_name": str(detail.get("device_name") or ""),
+        "employee_no": str(detail.get("employee_no") or "--"),
+        "full_name": str(detail.get("full_name") or "--"),
+        "step": str(detail.get("step") or "Đồng bộ"),
+        "message": str(detail.get("message") or "")[:500],
+        "time": str(detail.get("time") or datetime.now(timezone.utc).strftime("%H:%M:%S")),
+    })
 
 
 def _recompute_percent(job: dict[str, Any]) -> None:
@@ -164,12 +183,20 @@ def _apply_progress_event(job: dict[str, Any], event: dict[str, Any]) -> None:
         job["failed_count"] = sum(int(d.get("failed") or 0) for d in devs)
         if event.get("log_text"):
             _append_log(job, event.get("log_level", "info"), event.get("device_name"), event["log_text"])
+        if event.get("error_detail"):
+            _append_error_detail(job, event.get("error_detail"))
+        for err_item in (event.get("error_details") or []):
+            _append_error_detail(job, err_item)
         _recompute_percent(job)
     elif etype == "step":
         if event.get("current_step"):
             job["current_step"] = event["current_step"]
         if event.get("log_text"):
             _append_log(job, event.get("log_level", "info"), event.get("device_name"), event["log_text"])
+        if event.get("error_detail"):
+            _append_error_detail(job, event.get("error_detail"))
+        for err_item in (event.get("error_details") or []):
+            _append_error_detail(job, err_item)
 
 
 async def start_apply_job(
@@ -209,10 +236,12 @@ async def start_apply_job(
         "unchanged_skipped_count": 0,
         "revoked_count": 0,
         "failed_count": 0,
+        "aborted_count": 0,
         "current_step": "Đang lập kế hoạch đồng bộ theo thiết bị...",
         "message": "",
         "device_progress": [],
         "recent_logs": [],
+        "error_details": [],
         "result": None,
     }
     _append_log(job, "info", None, f"Khởi chạy {'Apply Changes (Smart Delta)' if only_changes else 'Apply All'}...")
@@ -251,6 +280,10 @@ async def start_apply_job(
             job["unchanged_skipped_count"] = int(res.get("unchanged_skipped_count", job["unchanged_skipped_count"]))
             job["revoked_count"] = int(res.get("revoked_count", job["revoked_count"]))
             job["failed_count"] = int(res.get("failed_count", job["failed_count"]))
+            job["aborted_count"] = int(res.get("aborted_count", job.get("aborted_count", 0)))
+            if not job["error_details"] and res.get("error_details"):
+                for err_item in res["error_details"]:
+                    _append_error_detail(job, err_item)
             job["message"] = res.get("message") or "Hoàn tất"
             job["result"] = {
                 "ok": bool(res.get("ok")),
@@ -260,6 +293,7 @@ async def start_apply_job(
                 "applied_partial": res.get("applied_partial", 0),
                 "applied_failed": res.get("applied_failed", 0),
                 "skipped_empty": res.get("skipped_empty", 0),
+                "aborted_count": job["aborted_count"],
                 "cancelled": bool(res.get("cancelled")),
             }
             if res.get("cancelled") or cancel_event.is_set():
@@ -274,7 +308,13 @@ async def start_apply_job(
             elif int(res.get("applied_ok") or 0) > 0 or int(res.get("applied_partial") or 0) > 0 or job["updated_count"] > 0:
                 job["status"] = "partial"
                 job["percent"] = 100
-                job["current_step"] = "Hoàn tất một phần (có lỗi trên một số thiết bị)."
+                p_bits = []
+                if job["failed_count"]:
+                    p_bits.append(f"{job['failed_count']} lỗi")
+                if job["aborted_count"]:
+                    p_bits.append(f"{job['aborted_count']} chưa chạy hết")
+                p_detail = " / ".join(p_bits) if p_bits else "có lỗi trên một số thiết bị"
+                job["current_step"] = f"Hoàn tất một phần ({p_detail})."
                 _append_log(job, "warning", None, job["message"])
             else:
                 job["status"] = "failed"

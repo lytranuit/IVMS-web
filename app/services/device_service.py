@@ -22,6 +22,7 @@ from app.services.factory_catalog import (
 )
 
 logger = logging.getLogger("hik-access")
+_LAST_DOOR_STATUS_CACHE: dict[int, list[dict]] = {}
 
 
 def _effective_status(device: Device) -> str:
@@ -563,12 +564,17 @@ async def check_device_health() -> dict:
 
 
 async def check_all_devices(db: AsyncSession, update: bool = True,
-                            include_auth_error: bool = False) -> list[dict]:
+                            include_auth_error: bool = False,
+                            skip_busy_applying: bool = False) -> list[dict]:
     """Probe active devices while respecting the 401 circuit breaker.
 
     Devices in status='auth_error' are skipped automatically unless include_auth_error=True
     so background polling never triggers DS-K2604T 30-minute lockouts.
+    When `skip_busy_applying=True`, devices currently executing a bulk Apply are skipped
+    so background probes never contend for sockets/Digest nonces on uIP/0.9 controllers.
     """
+    from app.services import access_group_service
+
     devices = await get_devices(db, active_only=True)
     if not devices:
         return []
@@ -587,6 +593,19 @@ async def check_all_devices(db: AsyncSession, update: bool = True,
                 "auth_error": True,
                 "skipped": True,
                 "message": dev.last_error or AUTH_ERROR_MESSAGE,
+            })
+        elif skip_busy_applying and access_group_service.is_device_busy_applying(dev):
+            skipped_results.append({
+                "id": dev.id,
+                "name": dev.name,
+                "host": dev.host,
+                "port": dev.port,
+                "online": bool(dev.is_online),
+                "status": _effective_status(dev),
+                "auth_error": False,
+                "skipped": True,
+                "busy_applying": True,
+                "message": "Đang đồng bộ quyền truy cập (tạm nhường kết nối)",
             })
         else:
             to_probe.append(dev)
@@ -744,6 +763,21 @@ async def get_device_door_statuses(
             "message": "Máy chấm công (không có relay cửa)",
         }
 
+    # 4) Yield to active bulk Apply job so we never contend on uIP/0.9 sockets / Digest nonces
+    from app.services import access_group_service
+    if access_group_service.is_device_busy_applying(device):
+        cached_doors = [dict(d) for d in _LAST_DOOR_STATUS_CACHE.get(device.id, [])]
+        return {
+            **base,
+            "ok": True,
+            "supported": True,
+            "skipped": True,
+            "busy_applying": True,
+            "auth_error": False,
+            "doors": cached_doors,
+            "message": "Đang đồng bộ quyền truy cập (tạm nhường kết nối)...",
+        }
+
     adapter = adapter_for_device(device)
     try:
         res = await asyncio.wait_for(
@@ -816,6 +850,9 @@ async def get_device_door_statuses(
             "label_is_spare": label_spare,
             "is_spare": (d.get("reader_online") is False) and label_spare,
         })
+
+    if res.get("ok") and enriched_doors:
+        _LAST_DOOR_STATUS_CACHE[device.id] = [dict(d) for d in enriched_doors]
 
     return {
         **base,

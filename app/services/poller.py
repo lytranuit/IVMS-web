@@ -48,7 +48,7 @@ async def run_fast_poll_once(device_ids: list[int] | None = None) -> dict:
     POST /ISAPI/AccessControl/AcsEvent?format=json is stateless and never hits deployExceedMax,
     so these shared DS-K2604T controllers continue delivering realtime events alongside iVMS-4200.
     """
-    from app.services import alert_stream, sql_server_service
+    from app.services import access_group_service, alert_stream, sql_server_service
 
     target_ids = (
         list(device_ids)
@@ -73,6 +73,9 @@ async def run_fast_poll_once(device_ids: list[int] | None = None) -> dict:
                 .order_by(Device.name)
             )).scalars().all())
             for device in devices:
+                if access_group_service.is_device_busy_applying(device):
+                    logger.debug("Fast-Poll yielding %s: bulk Apply in progress", device.name)
+                    continue
                 polled_ids.append(device.id)
                 try:
                     res = await _sync_events_incremental(
@@ -124,9 +127,11 @@ async def fast_poll_loop(stop_event: asyncio.Event):
 
 
 async def run_poll_once():
+    from app.services import access_group_service
+
     async with async_session_factory() as db:
         try:
-            health = await check_all_devices(db)
+            health = await check_all_devices(db, skip_busy_applying=True)
             await db.commit()
             # Re-query only active, online, non-auth_error devices (401 Circuit Breaker)
             devices = list((await db.execute(
@@ -140,6 +145,9 @@ async def run_poll_once():
             )).scalars().all())
             total_synced = 0
             for device in devices:
+                if access_group_service.is_device_busy_applying(device):
+                    logger.debug("Event poll yielding %s: bulk Apply in progress", device.name)
+                    continue
                 try:
                     res = await _sync_events_incremental(db, device)
                     await db.commit()

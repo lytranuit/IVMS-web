@@ -342,6 +342,10 @@ class HikvisionAdapter(DeviceAdapter):
         self.last_status_code: int | None = None
         self.last_error: str | None = None
         self.auth_failed: bool = False
+        self._has_authenticated_ok: bool = False
+        self._cached_challenge: dict[str, str] | None = None
+        self._digest_nc: int = 0
+        self._nonce_retry_delay: float = 0.2
         self._prefer_single_write: bool = False
         self._fp_needs_card_reader: bool = False
 
@@ -360,8 +364,18 @@ class HikvisionAdapter(DeviceAdapter):
             params[m.group(1).lower()] = m.group(2) if m.group(2) is not None else m.group(3)
         return params
 
-    def _build_digest_header(self, method: str, uri: str, challenge: dict[str, str]) -> str:
-        """Build an RFC 2617 MD5 Digest Authorization header."""
+    @staticmethod
+    def _is_stale_challenge(challenge: dict[str, str] | None) -> bool:
+        return bool(challenge and (challenge.get("stale") or "").strip().lower() == "true")
+
+    def _build_digest_header(
+        self,
+        method: str,
+        uri: str,
+        challenge: dict[str, str],
+        nc_int: int = 1,
+    ) -> str:
+        """Build an RFC 2617 MD5/SHA-256 Digest Authorization header."""
         realm = challenge.get("realm", "")
         nonce = challenge.get("nonce", "")
         qop_raw = challenge.get("qop", "")
@@ -377,7 +391,7 @@ class HikvisionAdapter(DeviceAdapter):
         ha2 = _h(f"{method.upper()}:{uri}")
         qops = [q.strip() for q in qop_raw.split(",") if q.strip()]
         if "auth" in qops:
-            nc = "00000001"
+            nc = f"{max(1, int(nc_int)):08x}"
             cnonce = uuid.uuid4().hex[:16]
             resp = _h(f"{ha1}:{nonce}:{nc}:{cnonce}:auth:{ha2}")
             parts = [
@@ -513,37 +527,105 @@ class HikvisionAdapter(DeviceAdapter):
         headers: dict[str, str],
         timeout: float,
     ) -> tuple[int, str]:
-        """Digest-authenticated HTTP/1.1 request sending headers+body in a single TCP write."""
-        # Step 1: empty-body challenge probe (like curl --digest) to get a fresh Digest nonce
-        probe_headers = dict(headers or {})
-        st1, hdrs1, resp1 = await self._raw_http_exchange(method, path, b"", probe_headers, timeout)
-        if st1 != 401:
-            self.last_status_code = st1
-            return st1, resp1.decode("utf-8", errors="replace")
+        """Digest-authenticated HTTP/1.1 request sending headers+body in a single TCP write.
 
-        challenge = self._parse_digest_challenge(hdrs1.get("www-authenticate", ""))
-        if not challenge:
-            self.auth_failed = True
-            self.last_status_code = 401
-            return 401, resp1.decode("utf-8", errors="replace")
+        Reuses the cached Digest challenge (`nc += 1`) to cut TCP round-trips by 50% on uIP/0.9
+        controllers and safely retries stale/evicted nonces (up to 2 retries) ONLY when this
+        adapter has already authenticated successfully or the device explicitly returns `stale=true`.
+        """
+        pending_challenge: dict[str, str] | None = None
+        used_cached = False
+        last_text = ""
 
-        # Step 2: authenticated request with full body in a single TCP write
-        auth_headers = dict(headers or {})
-        auth_headers["Authorization"] = self._build_digest_header(method, path, challenge)
-        st2, _, resp2 = await self._raw_http_exchange(method, path, body_bytes, auth_headers, timeout)
-        text2 = resp2.decode("utf-8", errors="replace")
-        if st2 == 401:
-            self.auth_failed = True
-            self.last_status_code = 401
-            return 401, text2
-        self.last_status_code = st2
-        return st2, text2
+        # Fast path: reuse cached Digest challenge in 1 single TCP write
+        if self._cached_challenge is not None:
+            used_cached = True
+            next_nc = self._digest_nc + 1
+            auth_headers = dict(headers or {})
+            auth_headers["Authorization"] = self._build_digest_header(
+                method, path, self._cached_challenge, nc_int=next_nc
+            )
+            st_c, hdrs_c, resp_c = await self._raw_http_exchange(method, path, body_bytes, auth_headers, timeout)
+            text_c = resp_c.decode("utf-8", errors="replace")
+            if st_c != 401:
+                self._digest_nc = next_nc
+                self._has_authenticated_ok = True
+                self.last_status_code = st_c
+                self.last_error = None
+                return st_c, text_c
+            # Cached nonce expired or was evicted from uIP/0.9 nonce table
+            self._cached_challenge = None
+            self._digest_nc = 0
+            last_text = text_c
+            pending_challenge = self._parse_digest_challenge(hdrs_c.get("www-authenticate", "")) or None
+
+        # Fresh-challenge path + strict circuit-breaker-guarded nonce retries:
+        # - If never authenticated OK and not stale=true -> 0 retries (fail fast on bad password)
+        # - If already authenticated OK (or stale=true) -> up to 2 fresh-nonce retries
+        max_fresh_attempts = 2 if used_cached else 3
+        for attempt in range(max_fresh_attempts):
+            if attempt > 0:
+                if self._nonce_retry_delay > 0:
+                    await asyncio.sleep(self._nonce_retry_delay)
+            elif used_cached and pending_challenge is None and self._nonce_retry_delay > 0:
+                await asyncio.sleep(self._nonce_retry_delay)
+
+            challenge = pending_challenge
+            pending_challenge = None
+            if not challenge:
+                probe_headers = dict(headers or {})
+                st1, hdrs1, resp1 = await self._raw_http_exchange(method, path, b"", probe_headers, timeout)
+                text1 = resp1.decode("utf-8", errors="replace")
+                if st1 != 401:
+                    self._has_authenticated_ok = True
+                    self.last_status_code = st1
+                    self.last_error = None
+                    return st1, text1
+                challenge = self._parse_digest_challenge(hdrs1.get("www-authenticate", ""))
+                if not challenge:
+                    last_text = text1
+                    if self._has_authenticated_ok and attempt + 1 < max_fresh_attempts:
+                        continue
+                    self.auth_failed = True
+                    self.last_status_code = 401
+                    self.last_error = f"HTTP 401: {text1[:200]}"
+                    return 401, text1
+
+            auth_headers = dict(headers or {})
+            auth_headers["Authorization"] = self._build_digest_header(method, path, challenge, nc_int=1)
+            st2, hdrs2, resp2 = await self._raw_http_exchange(method, path, body_bytes, auth_headers, timeout)
+            text2 = resp2.decode("utf-8", errors="replace")
+            if st2 != 401:
+                self._cached_challenge = challenge
+                self._digest_nc = 1
+                self._has_authenticated_ok = True
+                self.last_status_code = st2
+                self.last_error = None
+                return st2, text2
+
+            last_text = text2
+            next_ch = self._parse_digest_challenge(hdrs2.get("www-authenticate", ""))
+            is_stale = self._is_stale_challenge(next_ch)
+            # Strict Circuit Breaker: never retry wrong credentials on first auth attempt
+            if not self._has_authenticated_ok and not is_stale:
+                self.auth_failed = True
+                self.last_status_code = 401
+                self.last_error = f"HTTP 401: {text2[:200]}"
+                return 401, text2
+            if next_ch:
+                pending_challenge = next_ch
+
+        self.auth_failed = True
+        self.last_status_code = 401
+        self.last_error = f"HTTP 401: {last_text[:200]}"
+        return 401, last_text
 
     async def _request(self, method: str, path: str, **kwargs) -> tuple[int, str]:
         # Circuit breaker: once HTTP 401 is observed on this adapter, refuse further calls
         # so we never trigger DS-K2604T 30-minute account lockouts.
         if self.auth_failed:
             self.last_status_code = 401
+            self.last_error = "HTTP 401 (circuit breaker active)"
             return 401, "HTTP 401 (circuit breaker active)"
         body = kwargs.pop("content", None)
         headers = dict(kwargs.pop("headers", {}) or {})
@@ -579,34 +661,54 @@ class HikvisionAdapter(DeviceAdapter):
             return await self._request_single_write(method, path, b_bytes, b_hdrs, timeout)
 
         url = f"{self.base}{path}"
-        auth = httpx.DigestAuth(self._device_username, self._device_password)
         client_kwargs: dict = {"verify": False, "timeout": timeout}
         if self.transport is not None:
             client_kwargs["transport"] = self.transport
         try:
             async with httpx.AsyncClient(**client_kwargs) as client:
-                async def send():
+                async def send(digest_auth: httpx.DigestAuth):
                     if files is not None:
-                        return await client.request(method, url, files=files, data=data, headers=headers, auth=auth)
+                        return await client.request(method, url, files=files, data=data, headers=headers, auth=digest_auth)
                     if json_body is not None:
-                        return await client.request(method, url, json=json_body, headers=headers, auth=auth)
+                        return await client.request(method, url, json=json_body, headers=headers, auth=digest_auth)
                     if isinstance(body, dict):
-                        return await client.request(method, url, json=body, headers=headers, auth=auth)
-                    return await client.request(method, url, content=body, headers=headers, auth=auth)
+                        return await client.request(method, url, json=body, headers=headers, auth=digest_auth)
+                    return await client.request(method, url, content=body, headers=headers, auth=digest_auth)
 
-                r = await send()
+                async def send_with_nonce_retry() -> httpx.Response:
+                    resp = await send(httpx.DigestAuth(self._device_username, self._device_password))
+                    if resp.status_code != 401:
+                        return resp
+                    resp_ch = self._parse_digest_challenge(resp.headers.get("www-authenticate", ""))
+                    if not self._has_authenticated_ok and not self._is_stale_challenge(resp_ch):
+                        return resp
+                    # Previously authenticated session (or stale=true): allow up to 2 fresh-nonce retries
+                    for _ in range(2):
+                        if self._nonce_retry_delay > 0:
+                            await asyncio.sleep(self._nonce_retry_delay)
+                        resp = await send(httpx.DigestAuth(self._device_username, self._device_password))
+                        if resp.status_code != 401:
+                            return resp
+                    return resp
+
+                r = await send_with_nonce_retry()
                 if r.status_code == 401:
                     self.auth_failed = True
                     self.last_status_code = 401
+                    self.last_error = f"HTTP 401: {r.text[:200]}"
                     return 401, r.text
+                self._has_authenticated_ok = True
                 if r.status_code != 401 and "badJsonContent" in r.text and "no message body" in r.text:
                     if can_single_write and (json_body is not None or body is not None):
                         self._prefer_single_write = True
                         b_bytes, b_hdrs = _serialize_body()
                         return await self._request_single_write(method, path, b_bytes, b_hdrs, timeout)
-                    r = await send()
+                    r = await send_with_nonce_retry()
                     if r.status_code == 401:
                         self.auth_failed = True
+                        self.last_status_code = 401
+                        self.last_error = f"HTTP 401: {r.text[:200]}"
+                        return 401, r.text
                 self.last_status_code = r.status_code
                 return r.status_code, r.text
         except (httpx.ReadError, httpx.RemoteProtocolError):
@@ -1770,10 +1872,13 @@ class HikvisionAdapter(DeviceAdapter):
                 content=body, headers={"Content-Type": "application/json"},
             )
             if _is_ok_response(status, text):
+                self.last_error = None
                 logger.info("Created person %s on %s", employee_number, self.host)
                 return True
+            self.last_error = f"HTTP {status}: {(text or '')[:200]}"
             logger.warning("Create person %s on %s: HTTP %s - %s", employee_number, self.host, status, text[:300])
         except Exception as e:
+            self.last_error = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
             logger.warning("Create person %s on %s error: %s", employee_number, self.host, e)
         return False
 
@@ -1788,10 +1893,13 @@ class HikvisionAdapter(DeviceAdapter):
                 content=body, headers={"Content-Type": "application/json"},
             )
             if _is_ok_response(status, text):
+                self.last_error = None
                 logger.info("Updated person %s on %s", employee_number, self.host)
                 return True
+            self.last_error = f"HTTP {status}: {(text or '')[:200]}"
             logger.warning("Update person %s on %s: HTTP %s - %s", employee_number, self.host, status, text[:300])
         except Exception as e:
+            self.last_error = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
             logger.warning("Update person %s on %s error: %s", employee_number, self.host, e)
         return False
 
@@ -1803,10 +1911,13 @@ class HikvisionAdapter(DeviceAdapter):
                 content=body, headers={"Content-Type": "application/json"},
             )
             if _is_ok_response(status, text):
+                self.last_error = None
                 logger.info("Deleted person %s on %s", employee_number, self.host)
                 return True
+            self.last_error = f"HTTP {status}: {(text or '')[:200]}"
             logger.warning("Delete person %s on %s: HTTP %s - %s", employee_number, self.host, status, text[:300])
         except Exception as e:
+            self.last_error = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
             logger.warning("Delete person %s on %s error: %s", employee_number, self.host, e)
         return False
 
@@ -1826,10 +1937,14 @@ class HikvisionAdapter(DeviceAdapter):
                     content=body, headers={"Content-Type": "application/json"},
                 )
                 if _is_ok_response(status, text):
+                    self.last_error = None
                     logger.info("Set card %s for %s on %s", card_number, employee_number, self.host)
                     return True
+                self.last_error = f"HTTP {status}: {(text or '')[:200]}"
                 logger.warning("CardInfo/Record %s for %s on %s: HTTP %s - %s",
                                card_number, employee_number, self.host, status, text[:300])
+                if self.auth_failed:
+                    return False
             # Fallback: firmware that only accepts cardNo inside UserInfo
             body = self._user_info_body(
                 employee_number, full_name or employee_number, card_number=card_number,
@@ -1840,11 +1955,14 @@ class HikvisionAdapter(DeviceAdapter):
                 content=body, headers={"Content-Type": "application/json"},
             )
             if _is_ok_response(status, text):
+                self.last_error = None
                 logger.info("Set card %s (UserInfo fallback) for %s on %s", card_number, employee_number, self.host)
                 return True
+            self.last_error = f"HTTP {status}: {(text or '')[:200]}"
             logger.warning("Set card %s for %s on %s failed: HTTP %s - %s",
                            card_number, employee_number, self.host, status, text[:300])
         except Exception as e:
+            self.last_error = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
             logger.warning("Set card %s for %s on %s error: %s", card_number, employee_number, self.host, e)
         return False
 
