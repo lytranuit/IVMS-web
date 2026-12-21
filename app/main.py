@@ -1,4 +1,6 @@
 import asyncio
+import os
+import tempfile
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request, status
@@ -8,12 +10,10 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from app.api.v1 import (
-    auth, employees, attendance, access_events, audit_logs, holidays, reports, device,
-    devices, folders, persons, access_groups, events, sql_server, backup, integrations,
+    auth, audit_logs, devices, folders, persons, access_groups, events,
+    sql_server, backup, integrations,
 )
-from app.api.v1.ai import router as ai_router
 from app.api.v1.settings import router as settings_router
-from app.api.v1.setup import router as setup_router
 from app.core.config import DEFAULT_SECRET_KEY_PLACEHOLDER, settings
 
 from app.core.csrf import csrf_middleware
@@ -23,15 +23,9 @@ from app.core.security import decrypt_secret, encrypt_secret, is_encrypted_secre
 from app.dashboard import router as dashboard_router
 from app.models.base import Base
 import app.models.user  # noqa: F401
-import app.models.employee  # noqa: F401
-import app.models.attendance_record  # noqa: F401
 import app.models.access_event  # noqa: F401
-import app.models.holiday  # noqa: F401
 import app.models.audit_log  # noqa: F401
 import app.models.device_sync_log  # noqa: F401
-import app.models.ai_settings  # noqa: F401
-import app.models.ai_request_log  # noqa: F401
-import app.models.conversation  # noqa: F401
 import app.models.system_settings  # noqa: F401
 import app.models.device  # noqa: F401
 import app.models.person_folder  # noqa: F401
@@ -44,6 +38,56 @@ import app.models.api_key  # noqa: F401
 logger = setup_logging()
 
 _poll_stop_event: asyncio.Event | None = None
+
+
+def _ensure_safe_tempdir() -> str:
+    """Ensure TEMP/TMP/tempfile.tempdir points to a persistent, existing directory.
+
+    Prevents WinError 3 in tempfile/UploadFile when the process was spawned from
+    an ephemeral shell whose TEMP path (e.g. acp-temp) was deleted after exit.
+    """
+    def _is_ephemeral_or_missing(path_str: str | None) -> bool:
+        if not path_str or not path_str.strip():
+            return True
+        low = path_str.replace("/", "\\").lower()
+        if "acp-temp" in low or "\\orca\\" in low:
+            return True
+        return not os.path.isdir(path_str)
+
+    current_tmp = os.environ.get("TEMP") or os.environ.get("TMP") or tempfile.tempdir
+    if not _is_ephemeral_or_missing(current_tmp):
+        try:
+            actual = tempfile.gettempdir()
+            if not _is_ephemeral_or_missing(actual):
+                return actual
+        except Exception:
+            pass
+
+    project_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    candidates: list[str] = []
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        candidates.append(os.path.join(local_app_data, "Temp"))
+    candidates.append(os.path.join(project_dir, "logs", "tmp"))
+
+    chosen = candidates[-1]
+    for cand in candidates:
+        try:
+            os.makedirs(cand, exist_ok=True)
+            if os.path.isdir(cand):
+                chosen = cand
+                break
+        except OSError:
+            continue
+
+    os.environ["TEMP"] = chosen
+    os.environ["TMP"] = chosen
+    tempfile.tempdir = chosen
+    logger.info("Normalized process temp directory to: %s", chosen)
+    return chosen
+
+
+_ensure_safe_tempdir()
 
 
 def _ensure_tables(sync_conn):
@@ -71,6 +115,7 @@ def _run_alembic_migrations():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _poll_stop_event
+    _ensure_safe_tempdir()
     logger.info("Starting %s (env=%s)", settings.app_name, settings.app_env)
     if (
         not settings.secret_key
@@ -133,10 +178,7 @@ def _bootstrap_system_settings(sync_conn):
     import json
     defaults = {
         "system": {"deployment_mode": "localhost", "server_host": "0.0.0.0", "server_port": 8000, "custom_domain": "", "setup_completed": False},
-        "attendance": {"work_start_time": "09:00", "late_threshold_time": "09:00", "grace_period_minutes": 5, "cross_midnight_threshold": "06:00", "work_days": ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday"], "weekend_days": ["Friday", "Saturday"], "min_hours_full": 8.0, "min_hours_half": 4.0},
-        "device": {"device_host": "", "device_port": 443, "device_use_https": True, "device_username": "admin", "device_password": "", "polling_interval": 30, "heartbeat_interval": 60},
-        "ai": {"enabled": False, "provider": "openrouter", "fallback_provider": "", "model": "deepseek/deepseek-v4-flash", "fallback_model": "", "temperature": 0.7, "max_tokens": 1024, "system_prompt": ""},
-        "teams": {"enabled": False, "bot_app_id": "", "bot_secret": "", "messaging_endpoint": "", "allowed_users": ""},
+        "device": {"polling_interval": 60, "heartbeat_interval": 60},
     }
     now = datetime.now(timezone.utc)
     for cat, cfg in defaults.items():
@@ -246,22 +288,15 @@ def _migrate_columns(sync_conn):
             pass
         return
     cols = [
-        ("attendance_records", "attendance_date", "DATE"),
-        ("attendance_records", "attendance_status", "VARCHAR(20)"),
-        ("attendance_records", "first_entry", "TIMESTAMP WITH TIME ZONE"),
-        ("attendance_records", "last_exit", "TIMESTAMP WITH TIME ZONE"),
-        ("attendance_records", "employee_id", "INTEGER"),
         ("access_events", "employee_id", "INTEGER"),
         ("access_events", "raw_payload", "TEXT"),
         ("audit_logs", "actor", "VARCHAR(100)"),
         ("audit_logs", "resource_type", "VARCHAR(50)"),
         ("audit_logs", "resource_id", "VARCHAR(50)"),
         ("audit_logs", "ip_address", "VARCHAR(45)"),
-        ("attendance_records", "total_hours", "NUMERIC(5,2)"),
         ("device_sync_logs", "events_synced", "INTEGER DEFAULT 0"),
         ("device_sync_logs", "events_skipped", "INTEGER DEFAULT 0"),
         ("device_sync_logs", "synced_at", "TIMESTAMP WITH TIME ZONE"),
-        ("holidays", "holiday_date", "DATE"),
         ("access_events", "device_id", "INTEGER"),
         ("access_events", "device_name", "VARCHAR(120)"),
         ("access_events", "employee_no", "VARCHAR(64)"),
@@ -288,14 +323,6 @@ def _migrate_columns(sync_conn):
     for table, col, coltype in cols:
         try:
             sync_conn.execute(text(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {col} {coltype}"))
-        except Exception:
-            pass
-    # Drop old 'date' column from holidays (renamed to holiday_date)
-    for drop in [
-        ("holidays", "date"),
-    ]:
-        try:
-            sync_conn.execute(text(f"ALTER TABLE {drop[0]} DROP COLUMN IF EXISTS {drop[1]}"))
         except Exception:
             pass
 
@@ -334,11 +361,6 @@ def _ensure_indexes(sync_conn):
         except Exception as e:
             logger.warning("Failed to ensure index %s: %s", name, e)
     logger.info("Ensured access_events performance indexes")
-
-
-async def check_device_status() -> dict:
-    from app.services.device_service import check_device_health
-    return await check_device_health()
 
 
 async def _run_polling(stop_event: asyncio.Event):
@@ -393,21 +415,13 @@ app.add_middleware(
     allow_headers=["Content-Type", "Authorization", "X-CSRF-Token", "X-API-Key"],
 )
 
-import os
 os.makedirs("app/static/uploads", exist_ok=True)
 app.mount("/static", StaticFiles(directory="app/static"), name="static")
 app.mount("/uploads", StaticFiles(directory="app/static/uploads"), name="uploads")
 
 app.include_router(dashboard_router)
 app.include_router(auth.router)
-app.include_router(employees.router)
-app.include_router(attendance.router)
-app.include_router(access_events.router)
 app.include_router(audit_logs.router)
-app.include_router(holidays.router)
-app.include_router(reports.router)
-app.include_router(device.router)
-app.include_router(ai_router)
 app.include_router(devices.router)
 app.include_router(folders.router)
 app.include_router(persons.router)
@@ -417,7 +431,6 @@ app.include_router(sql_server.router)
 app.include_router(backup.router)
 app.include_router(integrations.router)
 app.include_router(settings_router)
-app.include_router(setup_router)
 
 
 @app.get("/")

@@ -1,6 +1,6 @@
 ﻿from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base
@@ -10,7 +10,7 @@ class AccessEvent(Base):
     __tablename__ = "access_events"
 
     event_id: Mapped[str] = mapped_column(String(100), nullable=False)
-    employee_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("employees.id"), nullable=True, index=True)
+    employee_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     event_type: Mapped[str] = mapped_column(String(20), nullable=False)
     method: Mapped[str | None] = mapped_column(String(20), nullable=True)
     timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

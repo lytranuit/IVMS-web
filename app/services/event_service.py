@@ -14,7 +14,6 @@ from app.core.datetime_utils import ensure_aware_utc, to_local
 from app.models.access_event import AccessEvent
 from app.models.device import Device
 from app.models.device_sync_log import DeviceSyncLog
-from app.models.employee import Employee
 from app.models.person import Person, PersonCard
 
 logger = logging.getLogger("hik-access")
@@ -167,15 +166,9 @@ async def ingest_raw_event_record(
     if not person_name:
         person_name = item.get("name") or item.get("personName")
 
-    emp = None
-    if employee_no:
-        emp = (await db.execute(
-            select(Employee).where(Employee.employee_number == employee_no)
-        )).scalar_one_or_none()
-
     event = AccessEvent(
         event_id=event_id,
-        employee_id=emp.id if emp else 0,
+        employee_id=0,
         event_type=event_kind(major, minor),
         method=item.get("currentVerifyMode") or item.get("verifyMode"),
         timestamp=ts,

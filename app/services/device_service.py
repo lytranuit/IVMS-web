@@ -552,17 +552,6 @@ async def rename_device_door(
     }
 
 
-async def check_device_health() -> dict:
-    """Legacy single-device health check based on .env settings (kept for API compatibility)."""
-    if not settings.device_host:
-        return {"online": False, "message": "Device not configured"}
-    adapter = HikvisionAdapter()
-    try:
-        return await adapter.get_health()
-    except Exception as e:
-        return {"online": False, "message": str(e)}
-
-
 async def check_all_devices(db: AsyncSession, update: bool = True,
                             include_auth_error: bool = False,
                             skip_busy_applying: bool = False) -> list[dict]:

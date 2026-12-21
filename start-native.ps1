@@ -40,6 +40,27 @@ if (Test-Path $PidFile) {
     }
 }
 
+# Sanitize TEMP / TMP so detached server never inherits an ephemeral agent/shell temp dir
+# (e.g. acp-temp/orca) that gets deleted when the launching shell exits.
+$userTemp = [System.Environment]::GetEnvironmentVariable("TEMP", "User")
+if (-not $userTemp -or $userTemp -match '(?i)acp-temp|\\orca\\') {
+    if ($env:LOCALAPPDATA) {
+        $userTemp = Join-Path $env:LOCALAPPDATA "Temp"
+    } else {
+        $userTemp = Join-Path $LogDir "tmp"
+    }
+}
+if (-not $env:TEMP -or (-not (Test-Path -LiteralPath $env:TEMP)) -or ($env:TEMP -match '(?i)acp-temp|\\orca\\')) {
+    $env:TEMP = $userTemp
+}
+if (-not $env:TMP -or (-not (Test-Path -LiteralPath $env:TMP)) -or ($env:TMP -match '(?i)acp-temp|\\orca\\')) {
+    $env:TMP = $env:TEMP
+}
+New-Item -ItemType Directory -Force -Path $env:TEMP | Out-Null
+if ($env:TMP -ne $env:TEMP) {
+    New-Item -ItemType Directory -Force -Path $env:TMP | Out-Null
+}
+
 # Spawn via WMI Win32_Process.Create so the server is detached from any
 # Job Object of the calling shell/agent and keeps running after it exits,
 # while inheriting the current standard Windows environment variables.

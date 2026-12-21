@@ -114,13 +114,41 @@ def _mock_hik_transport(calls: list[dict]):
 
 # -------------------- Seed / devices --------------------
 
-async def test_seed_default_devices_idempotent(db):
+async def test_seed_default_devices_idempotent(db, monkeypatch):
+    if not device_service.DEFAULT_DEVICES:
+        sample_catalog = [
+            {
+                "name": "Seed-AC-01",
+                "host": "192.0.2.201",
+                "port": 80,
+                "username": "admin",
+                "password": "SeedPassword!1",
+                "use_https": False,
+                "model": "DS-K2604T",
+                "device_type": "Access Controller",
+                "area_name": "Demo Area",
+                "door_count": 4,
+            },
+            {
+                "name": "Seed-AC-02",
+                "host": "192.0.2.202",
+                "port": 80,
+                "username": "admin",
+                "password": "SeedPassword!2",
+                "use_https": False,
+                "model": "DS-K1T320MFWX",
+                "device_type": "Access Controller",
+                "area_name": "Demo Area",
+                "door_count": 1,
+            },
+        ]
+        monkeypatch.setattr(device_service, "DEFAULT_DEVICES", sample_catalog)
     hosts = {(d["host"], d["port"]) for d in device_service.DEFAULT_DEVICES}
+    assert len(hosts) >= 2
     await device_service.seed_default_devices(db)
     await db.flush()
     devices = await device_service.get_devices(db)
     found = {(d.host, d.port) for d in devices}
-    assert len(hosts) == 26
     assert hosts.issubset(found)
     count_before = len(devices)
     created = await device_service.seed_default_devices(db)

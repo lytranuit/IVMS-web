@@ -8,7 +8,7 @@ Hệ thống hỗ trợ quản trị tập trung hàng chục bộ điều khi�
 
 ## Điểm nổi bật
 
-- **Triển khai siêu nhẹ (Windows Native + SQLite WAL)**: Chạy trực tiếp bằng Python `venv` + `uvicorn` + `SQLite WAL` (`PRAGMA journal_mode=WAL`, `busy_timeout=30000`), không cần cài Docker hay SQL Server riêng (vẫn hỗ trợ chuyển sang PostgreSQL qua `DATABASE_URL` khi cần).
+- **Triển khai siêu nhẹ (Windows Native + SQLite WAL)**: Chạy trực tiếp bằng Python `venv` + `uvicorn` + `SQLite WAL` (`PRAGMA journal_mode=WAL`, `busy_timeout=30000`), không cần cài Docker hay dịch vụ cơ sở dữ liệu ngoài.
 - **Trải nghiệm quản trị chuẩn iVMS-4200 trên trình duyệt**: Cây thư mục nhân sự đa cấp, quản lý nhóm quyền cửa 2 cột `Trái ↔ Phải`, thanh công cụ `Apply All` / `Apply Changes` / `Applying Status`, và giám sát trạng thái toàn bộ cửa thời gian thực.
 - **Tương thích sâu phần cứng Hikvision**:
   - Hỗ trợ **HTTP/1.1 Single-Write** tự động fallback cho vi điều khiển `uIP/0.9` (`DS-K2604T`) để tránh lỗi ngắt kết nối khi gửi payload `POST`/`PUT`.
@@ -33,7 +33,7 @@ flowchart LR
         AD["Hikvision ISAPI Adapter\nDigest Auth | Single-Write uIP/0.9\n401 Circuit Breaker"]
         EV["Realtime Ingestion Engine\nAlertStream | Fast-Poll 5s\nHTTP Push Webhook | Poller 60s"]
         API["REST API & Web UI\nJWT / Cookie + CSRF | X-API-Key\nRBAC + Rate Limiter + Audit Log"]
-        DB[("SQLite WAL / PostgreSQL\nFernet Encrypted Credentials\nPartial Indexes")]
+        DB[("SQLite WAL\nFernet Encrypted Credentials\nPartial Indexes")]
         BK["Online Backup Service\nSQLite Hot Backup + Faces ZIP"]
     end
 
@@ -129,8 +129,8 @@ flowchart LR
 ```text
 IVMS-web/
 ├── app/
-│   ├── adapters/            # HikvisionAdapter (ISAPI Digest, uIP/0.9 single-write, AcsWorkStatus, FP) & MockAdapter
-│   ├── api/v1/              # REST API routers (devices, persons, folders, access_groups, events, sql_server, backup, integrations, auth, audit_logs)
+│   ├── adapters/            # HikvisionAdapter (ISAPI Digest, uIP/0.9 single-write, AcsWorkStatus, FP)
+│   ├── api/v1/              # REST API routers (devices, persons, folders, access_groups, events, sql_server, backup, integrations, settings, auth, audit_logs)
 │   ├── core/                # config.py, database.py (SQLite WAL), security.py (Fernet, JWT, bcrypt, RateLimiter), csrf.py, deps.py
 │   ├── models/              # SQLAlchemy 2.0 ORM models
 │   ├── schemas/             # Pydantic schemas
@@ -151,8 +151,9 @@ IVMS-web/
 │   └── dsk1f820_local_bridge.py    # Local HTTP bridge (127.0.0.1:18820) cho đầu đọc vân tay USB DS-K1F820-F
 ├── .env.example             # Mẫu biến môi trường
 ├── requirements.txt         # Thư viện Python
-├── start-native.bat         # Nhấp đúp để khởi động nhanh trên Windows
+├── start-native.bat         # Nhấp đúp để khởi động nhanh trên Windows (bỏ qua ExecutionPolicy)
 ├── start-native.ps1         # Script PowerShell khởi chạy server chạy nền (detached WMI) & kiểm tra health
+├── stop-native.bat          # Nhấp đúp để dừng server an toàn trên Windows (bỏ qua ExecutionPolicy)
 ├── stop-native.ps1          # Script PowerShell dừng server mềm (gửi TCP FIN giải phóng AlertStream)
 └── enable-lan-firewall.bat  # Mở cổng TCP 8000 trên Windows Defender Firewall cho mạng LAN
 ```
@@ -170,6 +171,9 @@ IVMS-web/
 Mở PowerShell tại thư mục dự án (ví dụ `D:\Apps\IVMS-web`):
 
 ```powershell
+# 0. Cho phép chạy script PowerShell cục bộ trên máy Windows mới (chỉ cần chạy 1 lần)
+Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned -Force
+
 # 1. Tạo môi trường ảo Python và cài đặt thư viện
 python -m venv venv
 .\venv\Scripts\python.exe -m pip install --upgrade pip
@@ -196,7 +200,7 @@ Copy-Item config\factory_seed.example.json config\factory_seed.local.json
 |---|---|---|
 | **Khởi chạy (Giao diện nhấp đúp)** | Nhấp đúp `start-native.bat` | Gọi `start-native.ps1`, chạy server nền ổn định và in link Local + LAN |
 | **Khởi chạy (PowerShell)** | `.\start-native.ps1` | Tự đọc `HOST`/`PORT` từ `.env`, tách tiến trình nền (`logs\server.pid`), chờ health check HTTP 200 |
-| **Dừng server an toàn** | `.\stop-native.ps1` | Thực hiện graceful shutdown trước để đóng socket `AlertStream` sạch bằng TCP FIN, tránh treo slot trên thiết bị |
+| **Dừng server an toàn** | Nhấp đúp `stop-native.bat` hoặc `.\stop-native.ps1` | Thực hiện graceful shutdown trước để đóng socket `AlertStream` sạch bằng TCP FIN, tránh treo slot trên thiết bị |
 | **Mở cổng mạng LAN** | Nhấp đúp `enable-lan-firewall.bat` (chấp nhận UAC) | Tạo Windows Firewall Inbound Rule `Hik Access System LAN (TCP 8000)` cho phép các máy trong LAN truy cập Web UI & API |
 
 Sau khi khởi động thành công:
@@ -217,7 +221,7 @@ Các biến dưới đây khớp trực tiếp với [`.env.example`](.env.examp
 | | `APP_ENV` | `development` | Môi trường chạy (`development` / `production`) |
 | | `HOST` | `0.0.0.0` | Địa chỉ lắng nghe (`0.0.0.0` để cho phép truy cập từ LAN) |
 | | `PORT` | `8000` | Cổng HTTP của máy chủ web |
-| **Cơ sở dữ liệu** | `DATABASE_URL` | `sqlite+aiosqlite:///./hikaccess.db` | Chuỗi kết nối DB (`sqlite+aiosqlite` cho Windows Native hoặc `postgresql+asyncpg` cho PostgreSQL) |
+| **Cơ sở dữ liệu** | `DATABASE_URL` | `sqlite+aiosqlite:///./hikaccess.db` | Chuỗi kết nối SQLite WAL cho Windows Native |
 | **Bảo mật & Mã hóa** | `SECRET_KEY` | `change-this-to-a-random-64-char-secret-key` | Khóa bí mật ký JWT và dẫn xuất khóa Fernet mặc định (**bắt buộc thay bằng chuỗi random 64 hex**) |
 | | `ENCRYPTION_KEY` | *(rỗng)* | Khóa Fernet riêng để mã hóa mật khẩu thiết bị & SQL Server trong DB (để trống sẽ tự dẫn xuất từ `SECRET_KEY`) |
 | | `ALGORITHM` | `HS256` | Thuật toán ký JWT |
@@ -238,10 +242,9 @@ Các biến dưới đây khớp trực tiếp với [`.env.example`](.env.examp
 | | `SQL_SERVER_DEFAULT_TABLE` | `access_events_log` | Tên bảng đích mặc định |
 | **Bảo mật Webhook** | `WEBHOOK_ALLOWED_DEVICE_IPS_ONLY` | `true` | Khi `true`, chỉ chấp nhận webhook từ IP khớp thiết bị đang active trong DB (hoặc có `X-Webhook-Token` hợp lệ) |
 | | `WEBHOOK_SECRET` | *(rỗng)* | Mã bí mật tùy chọn gửi qua header `X-Webhook-Token` |
-| **Sao lưu** | `BACKUP_DIR` | `backups` | Thư mục lưu trữ file backup `.zip` |
+| | `DEVICE_SECRET` | *(rỗng)* | Khóa bí mật tùy chọn để xác thực chữ ký HMAC-SHA256 trong header `X-Event-Signature` |
+| **Sao lưu** | `BACKUP_DIR` | `backups` | Thư mục lưu trữ file backup `.zip` (staging tạm trong `backups/.tmp`) |
 | | `BACKUP_RETENTION_COUNT` | `14` | Số bản sao lưu tự động tối đa được giữ lại |
-| **Fallback 1 thiết bị (tùy chọn)** | `DEVICE_HOST`, `DEVICE_PORT`, `DEVICE_USERNAME`, `DEVICE_PASSWORD`, `DEVICE_SERIAL`, `DEVICE_SECRET`, `DEVICE_USE_HTTPS` | *(rỗng / `80` / `admin` / `false`)* | Cấu hình dự phòng cho các endpoint legacy 1 thiết bị (`DEVICE_SECRET` dùng cho chữ ký HMAC webhook nếu bật) |
-| **AI / LLM (tùy chọn)** | `AI_ENABLED`, `AI_PROVIDER`, `AI_DEFAULT_MODEL`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY`, `LOCAL_LLM_BASE_URL`, `LOCAL_LLM_MODEL`, `AZURE_OPENAI_*` | `AI_ENABLED=false` | Tắt mặc định; chỉ cần cấu hình nếu muốn sử dụng module trợ lý AI |
 
 ---
 

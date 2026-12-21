@@ -17,7 +17,6 @@ from app.core.datetime_utils import to_local
 from app.core.security import decrypt_secret, encrypt_secret
 from app.models.access_event import AccessEvent
 from app.models.device import Device
-from app.models.employee import Employee
 from app.models.person import Person, PersonCard
 from app.models.person_folder import PersonFolder
 from app.models.third_party_db import ThirdPartyDbConfig

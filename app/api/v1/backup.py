@@ -183,7 +183,8 @@ async def restore_from_upload(
         pass
     await db.close()
 
-    with tempfile.TemporaryDirectory(prefix="hik_up_restore_") as tmp:
+    staging_root = backup_service.ensure_staging_root()
+    with tempfile.TemporaryDirectory(prefix="hik_up_restore_", dir=str(staging_root)) as tmp:
         safe_name = Path(orig_name).name
         up_path = Path(tmp) / safe_name
         written = await _stream_upload_to_file(

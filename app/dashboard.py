@@ -617,8 +617,3 @@ async def health_page(
         "devices": [device_service.serialize_device(d) for d in devices],
         "stats": stats,
     })
-
-
-@router.get("/setup", response_class=HTMLResponse)
-async def setup_wizard_page(request: Request):
-    return templates.TemplateResponse(request, "setup/wizard.html")

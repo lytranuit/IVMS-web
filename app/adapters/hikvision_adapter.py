@@ -322,12 +322,12 @@ class HikvisionAdapter(DeviceAdapter):
             use_https = bool(_parse_device_attr(device, "use_https", False))
             serial = _parse_device_attr(device, "serial", "") or ""
         else:
-            host = settings.device_host
-            port = int(settings.device_port or 80)
-            username = settings.device_username
-            password = settings.device_password
-            use_https = settings.device_use_https
-            serial = settings.device_serial
+            host = ""
+            port = 80
+            username = "admin"
+            password = ""
+            use_https = False
+            serial = ""
         scheme = "https" if use_https else "http"
         self.host = host
         self.port = port

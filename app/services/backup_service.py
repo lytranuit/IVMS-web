@@ -103,6 +103,14 @@ def resolve_backups_dir(backups_dir: Path | None = None) -> Path:
 BACKUPS_DIR = resolve_backups_dir()
 
 
+def ensure_staging_root(backups_dir: Path | None = None) -> Path:
+    """Return a persistent same-drive staging directory (`<backup_dir>/.tmp`)."""
+    out_dir = resolve_backups_dir(backups_dir)
+    staging_root = out_dir / ".tmp"
+    staging_root.mkdir(parents=True, exist_ok=True)
+    return staging_root
+
+
 def resolve_sqlite_db_path(database_url: str | None = None) -> Path:
     url = database_url or settings.database_url
     if not url.startswith("sqlite"):
@@ -532,7 +540,8 @@ def _create_backup_sync(
     if progress_cb:
         progress_cb("starting", "Đang chuẩn bị sao lưu...", 2, f"Chế độ: {norm_mode}")
 
-    with tempfile.TemporaryDirectory(prefix="hik_bak_") as tmp:
+    staging_root = ensure_staging_root(out_dir)
+    with tempfile.TemporaryDirectory(prefix="hik_bak_", dir=str(staging_root)) as tmp:
         tmp_path = Path(tmp)
         snap_db = tmp_path / "hikaccess.db"
 
@@ -810,7 +819,7 @@ def _list_backups_sync(backups_dir: Path | None = None) -> list[dict]:
 
     with os.scandir(out_dir) as it:
         for dir_entry in it:
-            if not dir_entry.name.lower().endswith(".zip"):
+            if dir_entry.name.startswith(".") or not dir_entry.name.lower().endswith(".zip"):
                 continue
             try:
                 if not dir_entry.is_file():
@@ -1115,15 +1124,9 @@ def _migrate_restored_sqlite_sync(target_db: Path) -> None:
     from sqlalchemy import create_engine
     from app.models.base import Base
     import app.models.user  # noqa: F401
-    import app.models.employee  # noqa: F401
-    import app.models.attendance_record  # noqa: F401
     import app.models.access_event  # noqa: F401
-    import app.models.holiday  # noqa: F401
     import app.models.audit_log  # noqa: F401
     import app.models.device_sync_log  # noqa: F401
-    import app.models.ai_settings  # noqa: F401
-    import app.models.ai_request_log  # noqa: F401
-    import app.models.conversation  # noqa: F401
     import app.models.system_settings  # noqa: F401
     import app.models.device  # noqa: F401
     import app.models.person_folder  # noqa: F401
@@ -1169,7 +1172,8 @@ async def restore_backup(
         _restore_in_progress = True
 
     try:
-        with tempfile.TemporaryDirectory(prefix="hik_restore_") as tmp:
+        staging_root = ensure_staging_root(out_dir)
+        with tempfile.TemporaryDirectory(prefix="hik_restore_", dir=str(staging_root)) as tmp:
             tmp_path = Path(tmp)
             # 1. Validate BEFORE touching live DB or creating pre_restore
             extracted_db, extracted_faces, manifest, restored_stats = await asyncio.to_thread(

@@ -6,13 +6,11 @@
   <h2 class="mb-0"><i class="bi bi-gear-wide"></i> Cài đặt hệ thống</h2>
   <div class="d-flex gap-2">
     {% if user_role == 'ADMIN' %}
-    <button class="btn btn-outline-primary btn-sm" onclick="backupAll()"><i class="bi bi-archive"></i> Backup</button>
-    <button class="btn btn-outline-secondary btn-sm" onclick="document.getElementById('restore-file').click()"><i class="bi bi-box-arrow-in-down"></i> Restore</button>
-    <button class="btn btn-outline-info btn-sm" onclick="exportSettingsFn()"><i class="bi bi-download"></i> Export</button>
-    <button class="btn btn-outline-secondary btn-sm" onclick="document.getElementById('import-file').click()"><i class="bi bi-upload"></i> Import</button>
+    <a href="/backup" class="btn btn-outline-primary btn-sm"><i class="bi bi-cloud-download"></i> Backup &amp; Restore</a>
+    <button class="btn btn-outline-info btn-sm" onclick="exportSettingsFn()"><i class="bi bi-download"></i> Export Settings</button>
+    <button class="btn btn-outline-secondary btn-sm" onclick="document.getElementById('import-file').click()"><i class="bi bi-upload"></i> Import Settings</button>
     {% endif %}
     <input type="file" id="import-file" accept=".json" style="display:none" onchange="importSettingsFn(event)">
-    <input type="file" id="restore-file" accept=".json" style="display:none" onchange="restoreBackup(event)">
   </div>
 </div>
 
@@ -29,10 +27,9 @@
       <div class="card-body">
         <div class="d-flex flex-wrap gap-2">
           {% if user_role == 'ADMIN' %}
-          <button class="btn btn-outline-primary btn-sm" onclick="testConnection('device')"><i class="bi bi-hdd-rack"></i> Test thiết bị (cũ)</button>
           <button class="btn btn-outline-primary btn-sm" onclick="testConnection('database')"><i class="bi bi-database"></i> Test Database</button>
           {% endif %}
-          <a href="/devices" class="btn btn-outline-info btn-sm"><i class="bi bi-hdd-stack"></i> Quản lý 12 thiết bị</a>
+          <a href="/devices" class="btn btn-outline-info btn-sm"><i class="bi bi-hdd-stack"></i> Quản lý thiết bị</a>
           <a href="/health" class="btn btn-outline-info btn-sm"><i class="bi bi-heart-pulse"></i> Xem Health</a>
         </div>
         <div id="test-results" class="mt-2 small"></div>
@@ -51,7 +48,7 @@
 
   <div class="col-lg-6">
     <div class="card h-100">
-      <div class="card-header"><h5 class="mb-0"><i class="bi bi-hdd-rack"></i> Device / Polling Settings</h5></div>
+      <div class="card-header"><h5 class="mb-0"><i class="bi bi-hdd-rack"></i> Polling Settings</h5></div>
       <div class="card-body" id="settings-device">
         <div class="text-center text-muted py-3"><div class="spinner-border spinner-border-sm"></div> Loading...</div>
       </div>
@@ -61,15 +58,12 @@
 {% endblock %}
 {% block scripts %}
 <script>
-const SETTINGS_USERS = {{ ([user_role])|tojson }};
 const FIELD_RENDERERS = {
   text: (key, def, val) => `<div class="mb-2"><label class="form-label small">${escapeHtml(def.label)}</label><input class="form-control form-control-sm" id="f_${key}" type="text" value="${escapeHtml(String(val ?? def.default ?? ''))}"></div>`,
   number: (key, def, val) => `<div class="mb-2"><label class="form-label small">${escapeHtml(def.label)}</label><input class="form-control form-control-sm" id="f_${key}" type="number" step="any" value="${val ?? def.default ?? ''}"></div>`,
   bool: (key, def, val) => `<div class="mb-2 form-check"><input class="form-check-input" type="checkbox" id="f_${key}" ${val ? 'checked' : ''}><label class="form-check-label small" for="f_${key}">${escapeHtml(def.label)}</label></div>`,
   password: (key, def, val) => `<div class="mb-2"><label class="form-label small">${escapeHtml(def.label)}</label><div class="input-group input-group-sm"><input class="form-control" id="f_${key}" type="password" value="" placeholder="${val === '********' ? '(unchanged)' : '(not set)'}"><button class="btn btn-outline-secondary" type="button" onclick="togglePw(this)"><i class="bi bi-eye"></i></button></div><small class="text-muted">Để trống để giữ giá trị hiện tại</small></div>`,
-  time: (key, def, val) => `<div class="mb-2"><label class="form-label small">${escapeHtml(def.label)}</label><input class="form-control form-control-sm" id="f_${key}" type="time" value="${val ?? def.default ?? ''}"></div>`,
   select: (key, def, val) => `<div class="mb-2"><label class="form-label small">${escapeHtml(def.label)}</label><select class="form-select form-select-sm" id="f_${key}">${(def.options || []).map(o => `<option value="${escapeHtml(o)}" ${(val ?? def.default) === o ? 'selected' : ''}>${escapeHtml(o)}</option>`).join('')}</select></div>`,
-  multiselect: (key, def, val) => `<div class="mb-2"><label class="form-label small">${escapeHtml(def.label)}</label><div class="d-flex flex-wrap gap-1">${(def.options || []).map(o => `<div class="form-check form-check-inline"><input class="form-check-input" type="checkbox" id="f_${key}_${o}" value="${o}" ${(val || []).includes(o) ? 'checked' : ''}><label class="form-check-label small" for="f_${key}_${o}">${o}</label></div>`).join('')}</div></div>`,
   textarea: (key, def, val) => `<div class="mb-2"><label class="form-label small">${escapeHtml(def.label)}</label><textarea class="form-control form-control-sm" id="f_${key}" rows="3">${escapeHtml(String(val ?? def.default ?? ''))}</textarea></div>`,
 };
 function escapeHtml(s) { if (s == null) return ''; return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
@@ -90,7 +84,7 @@ async function loadCategory(cat) {
   if (!container) return;
   try {
     const r = await fetch('/api/v1/settings/definitions');
-    if (!r.ok) { container.innerHTML = '<div class="text-danger">Không tải được định nghĩa cài đặt</div>'; return; }
+    if (!r.ok) { container.innerHTML = '<div class="text-muted">Cần quyền ADMIN để xem cài đặt</div>'; return; }
     const defs = await r.json();
     const catDef = defs[cat];
     if (!catDef) { container.innerHTML = '<div class="text-muted">Không có cài đặt</div>'; return; }
@@ -117,13 +111,7 @@ function collectValues(cat) {
   inputs.forEach(inp => {
     const key = inp.id.replace('f_', '');
     if (inp.type === 'checkbox') {
-      if (inp.id.includes('_') && inp.id.lastIndexOf('_') > 2 && inp.closest('.d-flex')) {
-        const baseKey = key.substring(0, key.lastIndexOf('_'));
-        if (!values[baseKey]) values[baseKey] = [];
-        if (inp.checked) values[baseKey].push(inp.value);
-      } else {
-        values[key] = inp.checked;
-      }
+      values[key] = inp.checked;
     } else if (inp.type === 'number') {
       values[key] = parseFloat(inp.value) || 0;
     } else {
@@ -195,35 +183,6 @@ async function importSettingsFn(event) {
       ['system', 'device'].forEach(loadCategory);
     } else { showAlert('Nhập lỗi: ' + escapeHtml(result.detail || 'Unknown'), 'danger'); }
   } catch (e) { showAlert('Lỗi nhập: ' + escapeHtml(e.message), 'danger'); }
-  event.target.value = '';
-}
-
-async function backupAll() {
-  try {
-    const r = await fetch('/api/v1/settings/backup', {method: 'POST'});
-    const data = await r.json();
-    if (!r.ok) throw new Error(data.detail || 'Backup failed');
-    const blob = new Blob([data.backup], {type: 'application/json'});
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a'); a.href = url; a.download = 'full_backup_' + new Date().toISOString().slice(0,10) + '.json'; a.click();
-    URL.revokeObjectURL(url);
-    showAlert('Đã tạo backup', 'success');
-  } catch (e) { showAlert('Backup lỗi: ' + escapeHtml(e.message), 'danger'); }
-}
-
-async function restoreBackup(event) {
-  const file = event.target.files[0];
-  if (!file) return;
-  if (!confirm('Restore sẽ ghi đè cài đặt và thêm dữ liệu cũ. Tiếp tục?')) { event.target.value = ''; return; }
-  try {
-    const text = await file.text();
-    const r = await fetch('/api/v1/settings/restore', {
-      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({backup: text}),
-    });
-    const result = await r.json();
-    if (r.ok) { showAlert('Đã restore', 'success'); ['system', 'device'].forEach(loadCategory); }
-    else { showAlert('Restore lỗi: ' + escapeHtml(result.detail || 'Unknown'), 'danger'); }
-  } catch (e) { showAlert('Lỗi restore: ' + escapeHtml(e.message), 'danger'); }
   event.target.value = '';
 }
 
