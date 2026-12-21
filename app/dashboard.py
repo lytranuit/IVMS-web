@@ -165,9 +165,11 @@ async def person_new_page(
     folders = await folder_service.list_flat(db)
     groups = await access_group_service.list_groups(db)
     devices = await device_service.get_devices(db)
+    next_employee_no = await person_service.generate_next_employee_no(db)
     return templates.TemplateResponse(request, "persons/form.html", {
         "user_role": current_user.role,
         "person": None,
+        "next_employee_no": next_employee_no,
         "folders": folders,
         "groups": [
             {

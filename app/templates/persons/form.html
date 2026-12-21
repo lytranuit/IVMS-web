@@ -236,8 +236,17 @@
           <div class="col-md-8">
             <div class="row g-2">
               <div class="col-sm-5">
-                <label class="form-label small fw-semibold mb-1">Person ID (Mã NV) *</label>
-                <input id="employee_no" class="form-control form-control-sm font-monospace" value="{{ person.employee_no if person else '' }}" {% if form_mode == 'edit' %}disabled{% endif %} placeholder="VD: NV00101">
+                {% if form_mode == 'new' %}
+                <label class="form-label small fw-semibold mb-1" for="employee_no">Mã nhân viên <span class="text-muted fw-normal">(Để trống tự nhảy số)</span></label>
+                <input id="employee_no" class="form-control form-control-sm font-monospace" value="" placeholder="{{ ('Để trống tự cấp: ' ~ next_employee_no) if next_employee_no else 'Để trống tự cấp mã tiếp theo...' }}">
+                <div id="nextEmpHint" class="form-text mt-1 d-flex flex-wrap align-items-center gap-1" style="font-size:.75rem">
+                  <span id="nextEmpHintText">Để trống hệ thống sẽ tự động cấp mã tiếp theo: <strong class="font-monospace text-primary" id="nextEmpPreview">{{ next_employee_no or '...' }}</strong></span>
+                  <button type="button" class="btn btn-outline-primary py-0 px-1{{ '' if next_employee_no else ' d-none' }}" id="btnFillNextEmp" onclick="fillSuggestedEmployeeNo()" style="font-size:.7rem;line-height:1.3">Điền mã này</button>
+                </div>
+                {% else %}
+                <label class="form-label small fw-semibold mb-1" for="employee_no">Person ID (Mã NV) *</label>
+                <input id="employee_no" class="form-control form-control-sm font-monospace" value="{{ person.employee_no if person else '' }}" disabled placeholder="VD: NV00101">
+                {% endif %}
               </div>
               <div class="col-sm-7">
                 <label class="form-label small fw-semibold mb-1">Name (Họ và tên) *</label>
@@ -628,6 +637,7 @@ const PERSON = {{ (person or {})|tojson }};
 const DEVICES = {{ (devices or [])|tojson }};
 const CAN_WRITE = {{ 'true' if user_role in ('ADMIN', 'HR') else 'false' }};
 let personId = PERSON.id || null;
+let suggestedEmployeeNo = {{ (next_employee_no or '')|tojson }};
 
 let pendingCards = []; // [{card_no, card_type}]
 let pendingFingerprints = [];
@@ -1308,6 +1318,36 @@ function toggleVisiblePersonGroups(on) {
 }
 
 // ---------- Save & Fast Sync ----------
+async function loadNextEmployeeNo() {
+  if (MODE !== 'new') return;
+  try {
+    const res = await api('/api/v1/persons/next-employee-no');
+    const nextNo = (res && res.next_employee_no) ? String(res.next_employee_no).trim() : '';
+    if (!nextNo) return;
+    suggestedEmployeeNo = nextNo;
+    const inp = document.getElementById('employee_no');
+    if (inp) inp.placeholder = 'Để trống tự cấp: ' + nextNo;
+    const preview = document.getElementById('nextEmpPreview');
+    if (preview) preview.textContent = nextNo;
+    const btn = document.getElementById('btnFillNextEmp');
+    if (btn) btn.classList.remove('d-none');
+  } catch (e) {
+    if (!suggestedEmployeeNo) {
+      const hint = document.getElementById('nextEmpHintText');
+      if (hint) hint.textContent = 'Để trống hệ thống sẽ tự động cấp mã tiếp theo khi lưu.';
+    }
+  }
+}
+
+function fillSuggestedEmployeeNo() {
+  if (!suggestedEmployeeNo) return;
+  const inp = document.getElementById('employee_no');
+  if (inp) {
+    inp.value = suggestedEmployeeNo;
+    inp.focus();
+  }
+}
+
 function collectPayload() {
   const payload = {
     full_name: document.getElementById('full_name').value.trim(),
@@ -1340,7 +1380,6 @@ async function savePerson(thenSync) {
   if (!CAN_WRITE) { showAlert('Bạn không có quyền ghi', 'danger'); return; }
   const payload = collectPayload();
   if (!payload.full_name) { showAlert('Họ tên là bắt buộc', 'warning'); return; }
-  if (MODE === 'new' && !payload.employee_no) { showAlert('Mã nhân viên là bắt buộc', 'warning'); return; }
 
   const btnSync = document.getElementById('btnSaveAndSync');
   const origSync = btnSync ? btnSync.innerHTML : '';
@@ -1353,6 +1392,8 @@ async function savePerson(thenSync) {
     if (MODE === 'new') {
       data = await api('/api/v1/persons', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
       personId = data.id;
+      const empInp = document.getElementById('employee_no');
+      if (empInp && data.employee_no) empInp.value = data.employee_no;
       if (pendingFaceBase64) {
         await api('/api/v1/persons/' + personId + '/face-base64', {
           method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -1361,9 +1402,9 @@ async function savePerson(thenSync) {
       }
       if (thenSync) {
         const res = await api('/api/v1/persons/' + personId + '/sync-devices', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
-        showAlert('Đã lưu và đồng bộ xuống AC: ' + (res.message || ''), res.ok ? 'success' : 'warning');
+        showAlert('Đã lưu (Mã NV: ' + data.employee_no + ') và đồng bộ xuống AC: ' + (res.message || ''), res.ok ? 'success' : 'warning');
       } else {
-        showAlert('Đã tạo hồ sơ nhân sự ' + data.employee_no, 'success');
+        showAlert('Đã tạo hồ sơ nhân sự (Mã NV: ' + data.employee_no + ')', 'success');
       }
       setTimeout(() => location.href = '/persons/' + personId + '/edit', 900);
     } else {
@@ -1421,6 +1462,7 @@ if (MODE === 'edit') {
   tenY.setFullYear(tenY.getFullYear() + 10);
   document.getElementById('validity_start').value = formatLocalDt(now);
   document.getElementById('validity_end').value = formatLocalDt(tenY);
+  loadNextEmployeeNo();
 }
 renderCards();
 renderFingerprints();

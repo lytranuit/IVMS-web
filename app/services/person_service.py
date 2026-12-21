@@ -5,6 +5,8 @@ import inspect
 import io
 import logging
 import os
+import re
+from collections import Counter
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -135,6 +137,76 @@ async def get_person(db: AsyncSession, person_id: int) -> Person | None:
 async def get_by_employee_no(db: AsyncSession, employee_no: str) -> Person | None:
     result = await db.execute(select(Person).where(Person.employee_no == employee_no))
     return result.scalar_one_or_none()
+
+
+_PREFIX_NUM_RE = re.compile(r"^(.*?)([0-9]+)$")
+
+
+async def generate_next_employee_no(
+    db: AsyncSession,
+    exclude: set[str] | None = None,
+) -> str:
+    """Compute the next available employee_no based on existing persons.
+
+    1. Purely numeric codes exist -> prefer 1..8-digit codes (avoiding accidental 10-digit
+       card numbers), determine dominant zero-padding width (default 8 when 8-digit codes
+       exist, unpadded when no zero-padded / 8-digit codes exist), return max + 1.
+    2. Empty DB -> "00000001" (Hikvision 8-digit standard).
+    3. Only prefixed codes with trailing digits (e.g. "NV0012", "NV0015") -> increment
+       highest numeric suffix while preserving digit padding ("NV0016").
+    4. Fallback -> "00000001".
+    5. Always avoids collisions with existing DB codes and optional `exclude` set.
+    """
+    rows = (await db.execute(select(Person.employee_no))).scalars().all()
+    existing = [str(r).strip() for r in rows if r is not None and str(r).strip()]
+    existing_set = set(existing)
+    if exclude:
+        existing_set.update(str(x).strip() for x in exclude if x is not None and str(x).strip())
+
+    def _next_unique_numeric(start_val: int, pad_width: int) -> str:
+        val = start_val
+        while True:
+            cand = f"{val:0{pad_width}d}" if pad_width > 0 else str(val)
+            if cand not in existing_set:
+                return cand
+            val += 1
+
+    if not existing:
+        return _next_unique_numeric(1, 8)
+
+    all_numeric = [s for s in existing if s.isascii() and s.isdigit()]
+    if all_numeric:
+        standard_numeric = [s for s in all_numeric if 1 <= len(s) <= 8]
+        numeric_codes = standard_numeric if standard_numeric else all_numeric
+        max_val = max(int(s) for s in numeric_codes)
+
+        zero_padded = [s for s in numeric_codes if len(s) > 1 and s.startswith("0")]
+        if zero_padded:
+            counts = Counter(len(s) for s in zero_padded)
+            pad_width = max(counts.items(), key=lambda kv: (kv[1], kv[0] == 8, kv[0]))[0]
+        elif any(len(s) == 8 for s in numeric_codes):
+            pad_width = 8
+        else:
+            pad_width = 0
+
+        return _next_unique_numeric(max_val + 1, pad_width)
+
+    prefixed: list[tuple[int, int, str, str]] = []
+    for s in existing:
+        m = _PREFIX_NUM_RE.match(s)
+        if m:
+            prefix, digits = m.group(1), m.group(2)
+            prefixed.append((int(digits), len(digits), prefix, s))
+    if prefixed:
+        max_num, num_width, prefix, _ = max(prefixed, key=lambda item: (item[0], item[1], item[3]))
+        val = max_num + 1
+        while True:
+            cand = f"{prefix}{val:0{num_width}d}"
+            if cand not in existing_set:
+                return cand
+            val += 1
+
+    return _next_unique_numeric(1, 8)
 
 
 async def _resolve_folder_ids(db: AsyncSession, folder_id: int) -> list[int]:
@@ -270,15 +342,15 @@ async def create_person(
     card_numbers: list[str] | None = None,
     fingerprints: list[dict] | None = None,
 ) -> Person:
-    employee_no = (data.get("employee_no") or "").strip()[:32]
+    raw_emp = (data.get("employee_no") or "").strip()[:32]
+    auto_generated = not raw_emp
     full_name = (data.get("full_name") or "").strip()
-    if not employee_no:
-        raise ValueError("Mã nhân viên (Employee No) là bắt buộc")
     if not full_name:
         raise ValueError("Họ tên là bắt buộc")
-    existing = await get_by_employee_no(db, employee_no)
-    if existing is not None:
-        raise ValueError("Mã nhân viên đã tồn tại")
+    if not auto_generated:
+        existing = await get_by_employee_no(db, raw_emp)
+        if existing is not None:
+            raise ValueError("Mã nhân viên đã tồn tại")
     folder_id = data.get("folder_id")
     if folder_id in ("", None):
         folder_id = None
@@ -287,23 +359,48 @@ async def create_person(
         folder = await folder_service.get_folder(db, folder_id)
         if folder is None:
             raise ValueError("Thư mục không tồn tại")
-    person = Person(
-        employee_no=employee_no,
-        full_name=full_name,
-        gender=(data.get("gender") or None),
-        folder_id=folder_id,
-        phone=(data.get("phone") or "").strip() or None,
-        email=(data.get("email") or "").strip() or None,
-        status=data.get("status") or "active",
-        validity_start=data.get("validity_start"),
-        validity_end=data.get("validity_end"),
-        pin=(data.get("pin") or "").strip() or None,
-        note=(data.get("note") or "").strip() or None,
-        face_image_path=data.get("face_image_path"),
-        sync_status="pending",
-    )
-    db.add(person)
-    await db.flush()
+
+    person: Person | None = None
+    attempted: set[str] = set()
+    max_attempts = 4 if auto_generated else 1
+    for attempt in range(max_attempts):
+        employee_no = (
+            await generate_next_employee_no(db, exclude=attempted)
+            if auto_generated
+            else raw_emp
+        )
+        candidate_person = Person(
+            employee_no=employee_no,
+            full_name=full_name,
+            gender=(data.get("gender") or None),
+            folder_id=folder_id,
+            phone=(data.get("phone") or "").strip() or None,
+            email=(data.get("email") or "").strip() or None,
+            status=data.get("status") or "active",
+            validity_start=data.get("validity_start"),
+            validity_end=data.get("validity_end"),
+            pin=(data.get("pin") or "").strip() or None,
+            note=(data.get("note") or "").strip() or None,
+            face_image_path=data.get("face_image_path"),
+            sync_status="pending",
+        )
+        try:
+            async with db.begin_nested():
+                db.add(candidate_person)
+                await db.flush()
+            person = candidate_person
+            break
+        except IntegrityError as exc:
+            if not auto_generated or attempt >= max_attempts - 1:
+                raise ValueError("Mã nhân viên đã tồn tại") from exc
+            attempted.add(employee_no)
+            logger.warning(
+                "Auto-generated employee_no %s collided on flush (attempt %d/%d), retrying",
+                employee_no,
+                attempt + 1,
+                max_attempts - 1,
+            )
+    assert person is not None
     seen: set[str] = set()
     for card in card_numbers or []:
         card_no = str(card).strip()

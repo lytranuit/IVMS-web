@@ -242,6 +242,14 @@ async def import_persons_csv_endpoint(
     return res
 
 
+@router.get("/next-employee-no")
+async def get_next_employee_no(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_role(*ANY_ROLE)),
+):
+    return {"next_employee_no": await person_service.generate_next_employee_no(db)}
+
+
 @router.get("/recent-card-swipes")
 async def recent_card_swipes(
     limit: int = 15,
