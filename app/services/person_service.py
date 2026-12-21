@@ -769,8 +769,8 @@ async def push_person_to_device(db: AsyncSession, person: Person, device: Device
                 failures += 1
                 await _sync_log(db, device, person, f"{action}_card", "failed", cmsg)
 
-    # 3) Face image (skip gracefully if device has no FDLib)
-    if person.face_image_path:
+    # 3) Face image (fast-skip if device has no FDLib / supports_face=False)
+    if person.face_image_path and getattr(device, "supports_face", None) is not False:
         face_bytes = b""
         try:
             rel = person.face_image_path.replace("\\", "/").lstrip("/")
@@ -910,7 +910,7 @@ async def _push_person_snapshot_to_device(
                 failures += 1
                 logs.append((f"{action}_card", "failed", cmsg))
 
-    if has_face_path:
+    if has_face_path and getattr(device, "supports_face", None) is not False:
         if face_bytes:
             try:
                 face_res = await adapter.upload_face_detailed(

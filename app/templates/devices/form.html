@@ -58,7 +58,7 @@
       </div>
       <div class="col-md-4">
         <label class="form-label">Số cửa (door_count)</label>
-        <input id="door_count" type="number" min="0" class="form-control form-control-sm" value="{{ device.door_count if device else 0 }}">
+        <input id="door_count" type="number" min="0" max="16" class="form-control form-control-sm" value="{{ device.door_count if device else 0 }}" oninput="renderDoorInputsFromState()">
       </div>
       <div class="col-md-12">
         <label class="form-label">Khu vực quản lý (Area)</label>
@@ -69,30 +69,30 @@
       </div>
       <div class="col-md-12">
         <div class="d-flex justify-content-between align-items-center mb-1">
-          <label class="form-label mb-0">Nhãn cửa JSON (door_labels — kênh 1..4)</label>
+          <label class="form-label mb-0 fw-semibold">Tên từng cửa (<code>door_labels</code>)</label>
           {% if form_mode == 'edit' and device and device.door_count > 0 and not device.is_auth_error %}
           <button type="button" class="btn btn-outline-info btn-sm py-0 px-2" id="btnReadIsapiDoors" onclick="readIsapiDoorNames()" title="Chỉ đọc GET /ISAPI/AccessControl/Door/param/{n} — không ghi lên thiết bị">
             <i class="bi bi-broadcast"></i> Đọc tên cửa từ ISAPI
           </button>
           {% endif %}
         </div>
-        {% if form_mode == 'edit' and device and device.door_label_list %}
         <div class="table-responsive mb-2">
-          <table class="table table-sm table-bordered mb-0 small" id="doorPreviewTable">
-            <thead><tr><th style="width:70px">Kênh</th><th>Nhãn chuẩn (Phụ lục)</th><th>Tên gốc ISAPI (<code>isapi_door_name</code>)</th></tr></thead>
-            <tbody id="doorPreviewRows">
-            {% for dl in device.door_label_list %}
-            <tr>
-              <td class="text-nowrap">Cửa {{ dl.door_no }}</td>
-              <td>{{ dl.display }}</td>
-              <td class="font-monospace text-info">{{ dl.isapi_door_name or '--' }}</td>
-            </tr>
-            {% endfor %}
-            </tbody>
+          <table class="table table-sm table-bordered align-middle mb-0 small" id="doorPreviewTable">
+            <thead>
+              <tr>
+                <th style="width:74px">Kênh</th>
+                <th style="width:150px">Mã cửa</th>
+                <th>Tên cửa hiển thị</th>
+                <th style="width:180px">Tên gốc ISAPI</th>
+              </tr>
+            </thead>
+            <tbody id="doorPreviewRows"></tbody>
           </table>
         </div>
-        {% endif %}
-        <textarea id="door_labels" class="form-control form-control-sm font-monospace" rows="5" placeholder='{"1":{"code":"R.QC.1","name":"Kiểm nghiệm: Lối vào QC 1","room_no":"","area":"Kiểm nghiệm"}}'>{{ (device.door_labels | tojson(indent=2)) if device and device.door_labels else '' }}</textarea>
+        <details class="mt-1">
+          <summary class="small text-muted" style="cursor:pointer">Chỉnh sửa JSON nâng cao (<code>door_labels</code>)</summary>
+          <textarea id="door_labels" class="form-control form-control-sm font-monospace mt-2" rows="5" oninput="syncStateFromJsonTextarea()" placeholder='{"1":{"code":"DOOR.1","name":"Lối vào chính","room_no":"","area":""}}'>{{ (device.door_labels | tojson(indent=2)) if device and device.door_labels else '' }}</textarea>
+        </details>
       </div>
     </div>
     {% if device and device.is_auth_error %}
@@ -114,7 +114,9 @@
 <script>
 const MODE = "{{ form_mode }}";
 const DEVICE_ID = {{ (device.id if device else None)|tojson }};
-function esc(s){if(s==null)return '';return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+let doorLabelsState = {{ (device.door_labels if device and device.door_labels else {})|tojson }};
+
+function esc(s){if(s==null)return '';return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
 function showAlert(msg,type){
   const el=document.getElementById('formAlert');
   el.className='alert alert-'+type+' alert-dismissible fade show';
@@ -131,6 +133,54 @@ async function api(url,opts={}){
   const r=await fetch(url,Object.assign({},opts,{headers})); let data=null; try{data=await r.json();}catch(e){}
   if(!r.ok) throw new Error((data&&data.detail)||('HTTP '+r.status)); return data;
 }
+function getEffectiveDoorRowsCount(){
+  const raw = parseInt(document.getElementById('door_count')?.value || '0', 10);
+  if(raw > 0) return Math.min(raw, 16);
+  return 1; // T&A terminal still has logical channel 1 label
+}
+function syncJsonTextareaFromState(){
+  const ta = document.getElementById('door_labels');
+  if(!ta) return;
+  ta.value = Object.keys(doorLabelsState).length ? JSON.stringify(doorLabelsState, null, 2) : '';
+}
+function syncStateFromJsonTextarea(){
+  const txt = (document.getElementById('door_labels')?.value || '').trim();
+  if(!txt){ doorLabelsState = {}; renderDoorInputsFromState(true); return; }
+  try{
+    const obj = JSON.parse(txt);
+    if(obj && typeof obj === 'object' && !Array.isArray(obj)){
+      doorLabelsState = obj;
+      renderDoorInputsFromState(true);
+    }
+  }catch(e){}
+}
+function onDoorInputChange(doorNo, field, val){
+  const key = String(doorNo);
+  const cur = Object.assign({code:'', name:'', room_no:'', area:'', isapi_door_name:''}, doorLabelsState[key] || {});
+  cur[field] = val.trim();
+  cur.custom = true;
+  doorLabelsState[key] = cur;
+  syncJsonTextareaFromState();
+}
+function renderDoorInputsFromState(skipTextarea){
+  const tbody = document.getElementById('doorPreviewRows');
+  if(!tbody) return;
+  const count = getEffectiveDoorRowsCount();
+  const rows = [];
+  for(let n = 1; n <= count; n++){
+    const entry = doorLabelsState[String(n)] || {};
+    rows.push(
+      '<tr>' +
+        '<td class="text-nowrap fw-semibold">Cửa ' + n + '</td>' +
+        '<td><input type="text" class="form-control form-control-sm door-code-inp" data-door-no="' + n + '" value="' + esc(entry.code || '') + '" placeholder="Mã cửa" oninput="onDoorInputChange(' + n + ', \'code\', this.value)"></td>' +
+        '<td><input type="text" class="form-control form-control-sm door-name-inp" data-door-no="' + n + '" value="' + esc(entry.name || '') + '" placeholder="Tên cửa ' + n + '" oninput="onDoorInputChange(' + n + ', \'name\', this.value)"></td>' +
+        '<td class="font-monospace text-info small">' + esc(entry.isapi_door_name || '--') + '</td>' +
+      '</tr>'
+    );
+  }
+  tbody.innerHTML = rows.join('');
+  if(!skipTextarea) syncJsonTextareaFromState();
+}
 async function readIsapiDoorNames(){
   if(!DEVICE_ID) return;
   const btn=document.getElementById('btnReadIsapiDoors');
@@ -141,19 +191,15 @@ async function readIsapiDoorNames(){
       showAlert(res.message||'Không đọc được tên cửa từ ISAPI', res.auth_error?'warning':'danger');
     } else {
       if(res.door_labels){
-        document.getElementById('door_labels').value=JSON.stringify(res.door_labels, null, 2);
-      }
-      const tbody=document.getElementById('doorPreviewRows');
-      if(tbody && res.door_label_list){
-        tbody.innerHTML=res.door_label_list.map(dl =>
-          '<tr><td class="text-nowrap">Cửa '+dl.door_no+'</td><td>'+esc(dl.display)+'</td><td class="font-monospace text-info">'+esc(dl.isapi_door_name||'--')+'</td></tr>'
-        ).join('');
+        doorLabelsState = res.door_labels;
+        renderDoorInputsFromState();
       }
       showAlert(res.message||'Đã đọc tên cửa từ ISAPI (chỉ đọc)', 'success');
     }
   }catch(e){showAlert('Lỗi đọc ISAPI: '+e.message,'danger');}
   if(btn){ btn.disabled=false; btn.innerHTML='<i class="bi bi-broadcast"></i> Đọc tên cửa từ ISAPI'; }
 }
+renderDoorInputsFromState(true);
 async function saveDevice(){
   const payload={
     name:document.getElementById('name').value.trim(),

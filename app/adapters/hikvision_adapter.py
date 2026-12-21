@@ -718,6 +718,95 @@ class HikvisionAdapter(DeviceAdapter):
                 logger.debug("get_door_params %s door %d error: %s", self.host, n, e)
         return doors
 
+    async def set_door_name(self, door_no: int, door_name: str) -> dict:
+        """Update doorName on device via GET-modify-PUT /ISAPI/AccessControl/Door/param/{door_no}.
+
+        Preserves all existing DoorParam settings (magneticType, openDuration, etc.).
+        Respects the 401 circuit breaker and reports unsupported devices cleanly.
+        """
+        from xml.sax.saxutils import escape as xml_escape
+
+        if self.auth_failed:
+            return {"ok": False, "supported": False, "auth_error": True, "message": "HTTP 401: Lỗi xác thực thiết bị"}
+        dno = int(door_no)
+        clean_name = str(door_name or "").strip()[:64]
+        if dno < 1 or not clean_name:
+            return {"ok": False, "supported": False, "auth_error": False, "message": "Thông số cửa hoặc tên cửa không hợp lệ"}
+
+        path = f"/ISAPI/AccessControl/Door/param/{dno}"
+        try:
+            st, text = await self._request("GET", path, timeout=max(self.timeout, 8.0))
+        except Exception as e:
+            return {"ok": False, "supported": False, "auth_error": bool(self.auth_failed), "message": f"Không đọc được cấu hình cửa: {e}"}
+
+        if st == 401 or self.auth_failed:
+            return {"ok": False, "supported": False, "auth_error": True, "message": "HTTP 401: Lỗi xác thực thiết bị"}
+        if st in (404, 405, 501) or "notSupport" in (text or ""):
+            return {"ok": False, "supported": False, "auth_error": False, "message": f"Thiết bị không hỗ trợ đổi tên cửa qua ISAPI (HTTP {st})"}
+        if st != 200 or not text:
+            return {"ok": False, "supported": False, "auth_error": False, "message": f"Không đọc được cấu hình cửa (HTTP {st})"}
+
+        data = self._safe_json(text)
+        if isinstance(data, dict):
+            payload = dict(data)
+            if isinstance(payload.get("DoorParam"), dict):
+                dp = dict(payload["DoorParam"])
+                dp["doorName"] = clean_name
+                payload["DoorParam"] = dp
+            else:
+                payload["doorName"] = clean_name
+            put_path = f"{path}?format=json"
+            put_content: Any = payload
+            put_headers = {"Content-Type": "application/json"}
+        else:
+            escaped = xml_escape(clean_name)
+            if re.search(r"<doorName\b[^>]*>.*?</doorName>", text, flags=re.S | re.I):
+                updated_xml = re.sub(
+                    r"<doorName\b[^>]*>.*?</doorName>",
+                    f"<doorName>{escaped}</doorName>",
+                    text,
+                    count=1,
+                    flags=re.S | re.I,
+                )
+            elif re.search(r"<doorName\s*/>", text, flags=re.I):
+                updated_xml = re.sub(
+                    r"<doorName\s*/>",
+                    f"<doorName>{escaped}</doorName>",
+                    text,
+                    count=1,
+                    flags=re.I,
+                )
+            else:
+                updated_xml = re.sub(
+                    r"(<DoorParam\b[^>]*>)",
+                    rf"\1<doorName>{escaped}</doorName>",
+                    text,
+                    count=1,
+                    flags=re.I,
+                )
+            put_path = path
+            put_content = updated_xml
+            put_headers = {"Content-Type": "application/xml; charset=utf-8"}
+
+        try:
+            pst, ptxt = await self._request(
+                "PUT",
+                put_path,
+                content=put_content,
+                headers=put_headers,
+                timeout=max(self.timeout, 8.0),
+            )
+        except Exception as e:
+            return {"ok": False, "supported": True, "auth_error": bool(self.auth_failed), "message": f"Lỗi ghi ISAPI: {e}"}
+
+        if pst == 401 or self.auth_failed:
+            return {"ok": False, "supported": True, "auth_error": True, "message": "HTTP 401: Lỗi xác thực thiết bị"}
+        if pst in (404, 405, 501) or "notSupport" in (ptxt or ""):
+            return {"ok": False, "supported": False, "auth_error": False, "message": f"Thiết bị không hỗ trợ ghi tên cửa (HTTP {pst})"}
+        if _is_ok_response(pst, ptxt):
+            return {"ok": True, "supported": True, "auth_error": False, "message": f"Đã cập nhật doorName='{clean_name}' lên thiết bị"}
+        return {"ok": False, "supported": True, "auth_error": False, "message": f"Thiết bị từ chối cập nhật (HTTP {pst}): {(ptxt or '')[:160]}"}
+
     async def get_door_statuses(self, door_count: int | None = None, timeout: float = 4.0) -> dict:
         """Read-only GET of live door statuses via /ISAPI/AccessControl/AcsWorkStatus.
 

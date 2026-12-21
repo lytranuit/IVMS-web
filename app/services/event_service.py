@@ -365,7 +365,7 @@ async def get_recent_events(db: AsyncSession, limit: int = 10) -> list[AccessEve
     return list(result.scalars().all())
 
 
-def event_to_dict(ev: AccessEvent) -> dict:
+def event_to_dict(ev: AccessEvent, door_label: str | None = None) -> dict:
     ts = ev.timestamp
     return {
         "id": ev.id,
@@ -379,6 +379,7 @@ def event_to_dict(ev: AccessEvent) -> dict:
         "major": ev.major,
         "minor": ev.minor,
         "door_no": ev.door_no,
+        "door_label": door_label or (f"Cửa {ev.door_no}" if ev.door_no is not None else ""),
         "card_no": ev.card_no,
         "verify_mode": ev.verify_mode,
         "event_type": ev.event_type,

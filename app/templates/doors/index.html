@@ -207,11 +207,23 @@
             {% for dl in d.door_label_list %}
             <div class="door-item border rounded p-2 mb-2" data-device-id="{{ d.id }}" data-door-no="{{ dl.door_no }}" id="door-box-{{ d.id }}-{{ dl.door_no }}">
               <div class="d-flex flex-wrap justify-content-between align-items-start gap-2 mb-2">
-                <div class="small fw-semibold">
-                  {{ dl.display }}
-                  {% if dl.isapi_door_name %}
-                  <span class="badge bg-light text-secondary border fw-normal ms-1" title="Tên cửa gốc đọc từ ISAPI thiết bị">ISAPI: {{ dl.isapi_door_name }}</span>
+                <div class="small fw-semibold d-flex flex-wrap align-items-center gap-1">
+                  <span id="door-display-{{ d.id }}-{{ dl.door_no }}">{{ dl.display }}</span>
+                  {% if user_role == 'ADMIN' %}
+                  <button type="button" class="btn btn-sm btn-link p-0 px-1 text-secondary door-rename-btn"
+                          id="door-rename-btn-{{ d.id }}-{{ dl.door_no }}"
+                          data-device-id="{{ d.id }}"
+                          data-device-name="{{ d.name|e }}"
+                          data-door-no="{{ dl.door_no }}"
+                          data-door-name="{{ (dl.name or '')|e }}"
+                          data-door-code="{{ (dl.code or '')|e }}"
+                          data-is-auth-error="{{ '1' if d.is_auth_error else '0' }}"
+                          onclick="openRenameDoorModal(this)"
+                          title="Sửa tên cửa">
+                    <i class="bi bi-pencil-square"></i>
+                  </button>
                   {% endif %}
+                  <span id="door-isapi-{{ d.id }}-{{ dl.door_no }}" class="badge bg-light text-secondary border fw-normal {% if not dl.isapi_door_name %}d-none{% endif %}" title="Tên cửa gốc đọc từ ISAPI thiết bị">{% if dl.isapi_door_name %}ISAPI: {{ dl.isapi_door_name }}{% endif %}</span>
                 </div>
                 <div class="door-badges-wrap d-flex flex-wrap align-items-center gap-1" id="door-status-{{ d.id }}-{{ dl.door_no }}">
                   {% if d.is_auth_error %}
@@ -240,9 +252,24 @@
             </div>
             {% endfor %}
           {% else %}
-            <div class="text-muted small d-flex align-items-center gap-2 py-1" id="ta-status-{{ d.id }}">
+            {% set ta_dl = d.door_label_list[0] if d.door_label_list else {'door_no': 1, 'name': '', 'code': '', 'display': 'Cửa 1'} %}
+            <div class="text-muted small d-flex flex-wrap align-items-center gap-2 py-1" id="ta-status-{{ d.id }}">
               <span class="badge bg-secondary-subtle text-secondary-emphasis border"><i class="bi bi-clock-history"></i> Máy chấm công (không có relay cửa)</span>
-              {% if d.door_label_list %}<span>{{ d.door_label_list[0].display }}</span>{% endif %}
+              <span id="door-display-{{ d.id }}-1">{{ ta_dl.display }}</span>
+              {% if user_role == 'ADMIN' %}
+              <button type="button" class="btn btn-sm btn-link p-0 px-1 text-secondary door-rename-btn"
+                      id="door-rename-btn-{{ d.id }}-1"
+                      data-device-id="{{ d.id }}"
+                      data-device-name="{{ d.name|e }}"
+                      data-door-no="1"
+                      data-door-name="{{ (ta_dl.name or '')|e }}"
+                      data-door-code="{{ (ta_dl.code or '')|e }}"
+                      data-is-auth-error="{{ '1' if d.is_auth_error else '0' }}"
+                      onclick="openRenameDoorModal(this)"
+                      title="Sửa tên điểm chấm công / cửa">
+                <i class="bi bi-pencil-square"></i>
+              </button>
+              {% endif %}
             </div>
           {% endif %}
         </div>
@@ -257,6 +284,45 @@
 <div id="noFilterMatchMsg" class="alert alert-secondary d-none mt-2">
   Không có cửa nào khớp bộ lọc trạng thái đang chọn.
 </div>
+
+{% if user_role == 'ADMIN' %}
+<!-- Rename Door Modal -->
+<div class="modal fade" id="renameDoorModal" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title"><i class="bi bi-pencil-square text-primary me-1"></i> Sửa tên cửa</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+      </div>
+      <div class="modal-body">
+        <div id="renameDoorAlert" class="alert d-none py-2 small"></div>
+        <div class="mb-2 small text-muted" id="renameDoorTargetInfo"></div>
+        <div class="mb-3">
+          <label class="form-label small fw-semibold" for="renameDoorName">Tên cửa mới *</label>
+          <input type="text" class="form-control form-control-sm" id="renameDoorName" maxlength="160" placeholder="Nhập tên cửa hiển thị..." onkeydown="if(event.key==='Enter'){submitRenameDoor();event.preventDefault();}">
+        </div>
+        <div class="mb-3">
+          <label class="form-label small fw-semibold" for="renameDoorCode">Mã cửa (tùy chọn)</label>
+          <input type="text" class="form-control form-control-sm" id="renameDoorCode" maxlength="64" placeholder="VD: R.QC.3">
+        </div>
+        <div class="form-check">
+          <input class="form-check-input" type="checkbox" id="renameDoorPushIsapi">
+          <label class="form-check-label small" for="renameDoorPushIsapi">
+            Đồng thời ghi tên cửa xuống thiết bị (ISAPI)
+          </label>
+          <div class="form-text">Mặc định chỉ lưu vào hệ thống Web (DB). Chỉ tích chọn nếu muốn ghi <code>doorName</code> lên phần cứng Hikvision.</div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal">Hủy</button>
+        <button type="button" class="btn btn-primary btn-sm" id="btnSaveRenameDoor" onclick="submitRenameDoor()">
+          <i class="bi bi-check2"></i> Lưu tên cửa
+        </button>
+      </div>
+    </div>
+  </div>
+</div>
+{% endif %}
 {% endblock %}
 {% block scripts %}
 <script>
@@ -571,6 +637,77 @@ async function refreshDeviceDoorStatus(deviceId, btn){
 }
 
 const CMD_LABELS={open:'Mở cửa',close:'Đóng cửa',alwaysOpen:'Luôn mở',alwaysClose:'Luôn đóng'};
+let renameTarget = null;
+
+function openRenameDoorModal(btn){
+  renameTarget = {
+    deviceId: parseInt(btn.dataset.deviceId, 10),
+    deviceName: btn.dataset.deviceName || '',
+    doorNo: parseInt(btn.dataset.doorNo, 10),
+    isAuthError: btn.dataset.isAuthError === '1',
+  };
+  document.getElementById('renameDoorTargetInfo').textContent =
+    'Thiết bị: ' + renameTarget.deviceName + ' · Cửa ' + renameTarget.doorNo;
+  document.getElementById('renameDoorName').value = btn.dataset.doorName || '';
+  document.getElementById('renameDoorCode').value = btn.dataset.doorCode || '';
+  const pushChk = document.getElementById('renameDoorPushIsapi');
+  pushChk.checked = false;
+  pushChk.disabled = renameTarget.isAuthError;
+  const alertEl = document.getElementById('renameDoorAlert');
+  alertEl.className = 'alert d-none py-2 small';
+  alertEl.textContent = '';
+  const modal = bootstrap.Modal.getOrCreateInstance(document.getElementById('renameDoorModal'));
+  modal.show();
+  setTimeout(() => document.getElementById('renameDoorName')?.focus(), 250);
+}
+
+async function submitRenameDoor(){
+  if(!renameTarget) return;
+  const nameVal = (document.getElementById('renameDoorName').value || '').trim();
+  const codeVal = (document.getElementById('renameDoorCode').value || '').trim();
+  const pushToDev = !!document.getElementById('renameDoorPushIsapi').checked;
+  const alertEl = document.getElementById('renameDoorAlert');
+  if(!nameVal){
+    alertEl.className = 'alert alert-warning py-2 small';
+    alertEl.textContent = 'Vui lòng nhập tên cửa mới.';
+    return;
+  }
+  const btn = document.getElementById('btnSaveRenameDoor');
+  const orig = btn.innerHTML;
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Đang lưu...';
+  try{
+    const r = await fetch('/api/v1/devices/' + renameTarget.deviceId + '/doors/' + renameTarget.doorNo + '/name', {
+      method: 'PUT',
+      headers: {'Content-Type': 'application/json', 'X-CSRF-Token': getCsrfToken()},
+      body: JSON.stringify({door_name: nameVal, door_code: codeVal, push_to_device: pushToDev}),
+    });
+    let data = {}; try{ data = await r.json(); }catch(e){}
+    if(!r.ok) throw new Error(data.detail || ('HTTP ' + r.status));
+    const dispEl = document.getElementById('door-display-' + renameTarget.deviceId + '-' + renameTarget.doorNo);
+    if(dispEl && data.new_display) dispEl.textContent = data.new_display;
+    const penBtn = document.getElementById('door-rename-btn-' + renameTarget.deviceId + '-' + renameTarget.doorNo);
+    if(penBtn){
+      penBtn.dataset.doorName = data.new_name || nameVal;
+      penBtn.dataset.doorCode = (data.door && data.door.code) != null ? data.door.code : codeVal;
+    }
+    const isapiEl = document.getElementById('door-isapi-' + renameTarget.deviceId + '-' + renameTarget.doorNo);
+    if(isapiEl && data.door && data.door.isapi_door_name){
+      isapiEl.textContent = 'ISAPI: ' + data.door.isapi_door_name;
+      isapiEl.classList.remove('d-none');
+    }
+    bootstrap.Modal.getOrCreateInstance(document.getElementById('renameDoorModal')).hide();
+    const okPush = !pushToDev || (data.device_push && data.device_push.ok);
+    showAlert(data.message || 'Đã cập nhật tên cửa', okPush ? 'success' : 'warning');
+  }catch(e){
+    alertEl.className = 'alert alert-danger py-2 small';
+    alertEl.textContent = 'Lỗi: ' + e.message;
+  }finally{
+    btn.disabled = false;
+    btn.innerHTML = orig;
+  }
+}
+
 async function doorCmd(deviceId, doorNo, cmd, deviceName, doorLabel){
   if(!confirm((CMD_LABELS[cmd]||cmd)+' — '+deviceName+' ('+(doorLabel||('Cửa '+doorNo))+')?')) return;
   try{

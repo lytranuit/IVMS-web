@@ -87,8 +87,26 @@ async def list_events(
         db, device_id=device_id, employee_no=employee_no, q=q,
         start=start_dt, end=end_dt, result=result, page=page, per_page=per_page,
     )
+    from app.services.factory_catalog import format_door_label, parse_door_labels
+
+    dev_ids = sorted({int(e.device_id) for e in data["items"] if e.device_id is not None})
+    labels_by_dev: dict[int, dict] = {}
+    if dev_ids:
+        rows = (await db.execute(select(Device.id, Device.door_labels).where(Device.id.in_(dev_ids)))).all()
+        for did, raw_lbls in rows:
+            labels_by_dev[int(did)] = parse_door_labels(raw_lbls)
+
+    items_out = []
+    for e in data["items"]:
+        dlbl = None
+        if e.device_id is not None and e.door_no is not None:
+            entry = (labels_by_dev.get(int(e.device_id)) or {}).get(str(e.door_no))
+            if entry:
+                dlbl = format_door_label(entry, int(e.door_no))
+        items_out.append(event_service.event_to_dict(e, door_label=dlbl))
+
     return {
-        "items": [event_service.event_to_dict(e) for e in data["items"]],
+        "items": items_out,
         "total": data["total"], "page": data["page"], "per_page": data["per_page"],
         "pages": data["pages"],
     }

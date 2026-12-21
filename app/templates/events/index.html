@@ -143,7 +143,7 @@ async function loadEvents(page){
         '<td class="font-monospace small">'+esc(ev.employee_no||'--')+'</td>'+
         '<td>'+esc(ev.person_name||'--')+'</td>'+
         '<td class="small">'+esc(ev.card_no||'--')+'</td>'+
-        '<td class="small">'+esc(ev.door_no!=null?ev.door_no:'--')+'</td>'+
+        '<td class="small">'+esc(ev.door_label || (ev.door_no!=null?ev.door_no:'--'))+'</td>'+
         '<td>'+badge+'</td>'+
         '<td class="small text-muted">major '+esc(ev.major)+' / minor '+esc(ev.minor)+'</td>'+
         '<td class="small">'+esc(ev.verify_mode||'--')+'</td>'+

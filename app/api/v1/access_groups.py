@@ -8,7 +8,14 @@ from app.core.csrf import require_csrf
 from app.core.database import get_db
 from app.core.deps import require_role
 from app.models.user import User
-from app.services import access_group_service, audit_service, device_import_service, folder_service, person_service
+from app.services import (
+    access_group_service,
+    apply_job_service,
+    audit_service,
+    device_import_service,
+    folder_service,
+    person_service,
+)
 
 router = APIRouter(prefix="/api/v1/access-groups", tags=["Access Groups"])
 
@@ -20,12 +27,14 @@ class GroupIn(BaseModel):
     description: str | None = None
     is_active: bool | None = True
     plan_template_no: str | None = "1"
+    member_match_mode: str | None = None
     doors: list[dict] | None = None
     member_ids: list[int] | None = None
 
 
 class ApplyIn(BaseModel):
     device_ids: list[int] | None = None
+    only_changes: bool = True
 
 
 class BulkDeleteIn(BaseModel):
@@ -36,6 +45,12 @@ class BulkApplyIn(BaseModel):
     group_ids: list[int] | None = None
 
 
+class ApplyJobStartIn(BaseModel):
+    group_ids: list[int] | None = None
+    only_changes: bool = True
+    device_ids: list[int] | None = None
+
+
 class MembersIn(BaseModel):
     person_ids: list[int] | None = None
     folder_id: int | None = None
@@ -44,7 +59,7 @@ class MembersIn(BaseModel):
 
 class DeviceImportPreviewIn(BaseModel):
     device_ids: list[int] | None = None
-    include_ta_devices: bool = False
+    include_ta_devices: bool = True
 
 
 class RescanDoorsIn(BaseModel):
@@ -93,6 +108,7 @@ def _group_detail_payload(details: dict, folder_map: dict[int, str] | None = Non
     return {
         "id": group.id, "name": group.name, "description": group.description,
         "is_active": group.is_active, "plan_template_no": group.plan_template_no,
+        "member_match_mode": access_group_service.resolve_member_match_mode(group),
         "schedule_template": access_group_service.format_schedule_template(group.plan_template_no),
         "sync_status": st,
         "sync_status_label": access_group_service.sync_status_label(st),
@@ -123,6 +139,7 @@ async def list_groups(
     return [{
         "id": r["group"].id, "name": r["group"].name, "description": r["group"].description,
         "is_active": r["group"].is_active, "plan_template_no": r["group"].plan_template_no,
+        "member_match_mode": r["member_match_mode"],
         "schedule_template": r["schedule_template"],
         "door_count": r["door_count"], "door_codes": r["door_codes"],
         "member_count": r["member_count"],
@@ -227,6 +244,52 @@ async def apply_changed_groups(
     )
     await db.commit()
     return res
+
+
+@router.post("/apply-jobs", dependencies=[Depends(require_csrf)])
+async def start_apply_job(
+    body: ApplyJobStartIn | None = None,
+    request: Request = None,
+    current_user: User = Depends(require_role("ADMIN")),
+):
+    req = body or ApplyJobStartIn()
+    job = await apply_job_service.start_apply_job(
+        group_ids=req.group_ids,
+        only_changes=bool(req.only_changes),
+        device_ids=req.device_ids,
+        actor=current_user.username,
+        client_ip=_ip(request) if request else None,
+    )
+    return job
+
+
+@router.get("/apply-jobs/active")
+async def get_active_apply_job(
+    current_user: User = Depends(require_role(*ANY_ROLE)),
+):
+    return {"job": apply_job_service.get_active_job()}
+
+
+@router.get("/apply-jobs/{job_id}")
+async def get_apply_job_status(
+    job_id: str,
+    current_user: User = Depends(require_role(*ANY_ROLE)),
+):
+    job = apply_job_service.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Apply job not found")
+    return job
+
+
+@router.post("/apply-jobs/{job_id}/cancel", dependencies=[Depends(require_csrf)])
+async def cancel_apply_job(
+    job_id: str,
+    current_user: User = Depends(require_role("ADMIN")),
+):
+    job = apply_job_service.cancel_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Apply job not found")
+    return job
 
 
 @router.get("/applying-status")
@@ -479,8 +542,10 @@ async def apply_group(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_role("ADMIN")),
 ):
-    result = await access_group_service.apply_group(db, group_id, actor=current_user.username,
-                                                    device_ids=body.device_ids)
+    result = await access_group_service.apply_group(
+        db, group_id, actor=current_user.username,
+        device_ids=body.device_ids, only_changes=bool(body.only_changes),
+    )
     if result is None:
         raise HTTPException(status_code=404, detail="Access group not found")
     await audit_service.log(db, current_user.username, "GROUP_APPLY", "access_group", str(group_id),

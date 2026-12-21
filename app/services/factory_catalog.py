@@ -96,13 +96,16 @@ def parse_door_labels(raw: str | dict | None) -> dict[str, dict[str, str]]:
                 "isapi_door_name": "",
             }
         elif isinstance(v, dict):
-            out[key] = {
+            entry: dict[str, Any] = {
                 "code": str(v.get("code") or "").strip(),
                 "name": str(v.get("name") or "").strip(),
                 "room_no": str(v.get("room_no") or "").strip(),
                 "area": str(v.get("area") or "").strip(),
                 "isapi_door_name": str(v.get("isapi_door_name") or "").strip(),
             }
+            if v.get("custom"):
+                entry["custom"] = True
+            out[key] = entry
     return out
 
 
@@ -110,9 +113,9 @@ def dump_door_labels(labels: dict[str, Any] | str | None) -> str | None:
     if labels is None:
         return None
     parsed = parse_door_labels(labels)
-    compact: dict[str, dict[str, str]] = {}
+    compact: dict[str, dict[str, Any]] = {}
     for ch, entry in parsed.items():
-        item = {
+        item: dict[str, Any] = {
             "code": entry["code"],
             "name": entry["name"],
             "room_no": entry["room_no"],
@@ -120,6 +123,8 @@ def dump_door_labels(labels: dict[str, Any] | str | None) -> str | None:
         }
         if entry.get("isapi_door_name"):
             item["isapi_door_name"] = entry["isapi_door_name"]
+        if entry.get("custom"):
+            item["custom"] = True
         compact[ch] = item
     return json.dumps(compact, ensure_ascii=False)
 

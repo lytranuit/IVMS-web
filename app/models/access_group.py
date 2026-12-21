@@ -17,6 +17,7 @@ class AccessGroup(Base):
     last_apply_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
     last_apply_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     sync_status: Mapped[str] = mapped_column(String(32), default="to_be_applied", nullable=False)
+    member_match_mode: Mapped[str] = mapped_column(String(16), default="all_doors", nullable=False)
 
 
 class AccessGroupDoor(Base):

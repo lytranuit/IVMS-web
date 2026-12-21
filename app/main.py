@@ -236,6 +236,13 @@ def _migrate_columns(sync_conn):
                     logger.info("SQLite: added column %s.%s", table.name, column.name)
                 except Exception as e:
                     logger.warning("SQLite: failed to add %s.%s: %s", table.name, column.name, e)
+        try:
+            sync_conn.execute(text(
+                "UPDATE access_groups SET member_match_mode = 'all_doors' "
+                "WHERE member_match_mode IS NULL OR member_match_mode = ''"
+            ))
+        except Exception:
+            pass
         return
     cols = [
         ("attendance_records", "attendance_date", "DATE"),
@@ -275,6 +282,7 @@ def _migrate_columns(sync_conn):
         ("devices", "door_labels", "TEXT"),
         ("devices", "status", "VARCHAR(32) DEFAULT 'offline'"),
         ("access_groups", "sync_status", "VARCHAR(32) DEFAULT 'to_be_applied'"),
+        ("access_groups", "member_match_mode", "VARCHAR(16) DEFAULT 'all_doors'"),
     ]
     for table, col, coltype in cols:
         try:

@@ -378,6 +378,7 @@ async def access_group_edit_page(
         "description": group.description,
         "is_active": group.is_active,
         "plan_template_no": group.plan_template_no,
+        "member_match_mode": access_group_service.resolve_member_match_mode(group),
         "last_applied_at": group.last_applied_at.isoformat() if group.last_applied_at else None,
         "last_apply_status": group.last_apply_status,
         "last_apply_message": group.last_apply_message,

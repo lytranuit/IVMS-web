@@ -19,6 +19,7 @@ def parse_user_door_rights(user_dict: dict[str, Any], max_doors: int = 0) -> tup
     """Parse doorRight ('2,3') and RightPlan ([{'doorNo': 2, 'planTemplateNo': '1'}]) from Hikvision UserInfo."""
     doors: set[int] = set()
     plan_template = "1"
+    saw_zero_plan = False
 
     door_right = user_dict.get("doorRight")
     if isinstance(door_right, int) and door_right >= 1:
@@ -43,16 +44,28 @@ def parse_user_door_rights(user_dict: dict[str, Any], max_doors: int = 0) -> tup
                 dno = 0
             pno = str(rp.get("planTemplateNo") or "").strip()
             if pno == "0":
+                saw_zero_plan = True
                 continue
             if dno >= 1:
                 doors.add(dno)
             if pno:
                 plan_template = pno
 
-    if max_doors > 0:
+    valid = user_dict.get("Valid") if isinstance(user_dict.get("Valid"), dict) else {}
+    valid_enabled = valid.get("enable", True) is not False
+
+    if max_doors > 1:
         doors = {d for d in doors if 1 <= d <= max_doors}
+    elif max_doors == 1:
+        doors = {d for d in doors if d == 1}
+        if not doors and valid_enabled and not saw_zero_plan:
+            # Single-door terminal (e.g. DS-K1T320MFWX): existing enabled user defaults to door 1
+            doors = {1}
     else:
-        doors = {d for d in doors if d == 1} or ({1} if doors else set())
+        # Attendance terminal (door_count == 0): existing enabled user maps to logical door 1
+        doors = {d for d in doors if d == 1}
+        if not doors and valid_enabled and not saw_zero_plan:
+            doors = {1}
 
     return sorted(doors), plan_template
 
@@ -144,9 +157,11 @@ def match_persons_to_existing_groups(
 ) -> dict[str, Any]:
     """Match each person's hardware door rights Doors(P) against each existing Access Group's door set D(G).
 
-    - Full match (D(G) != empty and D(G) <= Doors(P)): eligible to be assigned as member of G.
-    - Partial overlap (D(G) & Doors(P) != empty and not D(G) <= Doors(P)): reported in statistics ONLY,
+    Supports two per-group matching modes (`member_match_mode`):
+    - `all_doors` (default, intersection): eligible iff D(G) != empty and D(G) <= Doors(P).
+      Partial overlap (D(G) & Doors(P) != empty and not D(G) <= Doors(P)) is reported in statistics ONLY,
       never auto-assigned so applying group G later cannot silently escalate door permissions.
+    - `any_door` (union): eligible iff D(G) != empty and bool(D(G) & Doors(P)).
     """
     existing_member_emps_by_group = existing_member_emps_by_group or {}
     emp_name_map = emp_name_map or {}
@@ -170,6 +185,9 @@ def match_persons_to_existing_groups(
         g_doors: set[tuple[int, int]] = set(g.get("doors") or set())
         if not g_doors:
             continue
+        match_mode = str(g.get("member_match_mode") or "all_doors").strip().lower()
+        if match_mode not in ("all_doors", "any_door"):
+            match_mode = "all_doors"
         groups_with_doors += 1
 
         already_set = existing_member_emps_by_group.get(gid, set())
@@ -181,7 +199,8 @@ def match_persons_to_existing_groups(
         for emp_no, p_doors in sorted_emps:
             if not p_doors:
                 continue
-            if g_doors.issubset(p_doors):
+            is_match = bool(g_doors.intersection(p_doors)) if match_mode == "any_door" else g_doors.issubset(p_doors)
+            if is_match:
                 matched_emps.append(emp_no)
                 unique_matched_persons.add(emp_no)
                 if emp_no in already_set:
@@ -212,6 +231,7 @@ def match_persons_to_existing_groups(
             assignments.append({
                 "group_id": gid,
                 "group_name": gname,
+                "member_match_mode": match_mode,
                 "door_count": len(g_doors),
                 "matched_employee_nos": matched_emps,
                 "matched_count": len(matched_emps),
@@ -255,7 +275,7 @@ def match_persons_to_existing_groups(
 async def preview_import_from_devices(
     db: AsyncSession,
     device_ids: list[int] | None = None,
-    include_ta_devices: bool = False,
+    include_ta_devices: bool = True,
 ) -> dict[str, Any]:
     """Read-only ISAPI scan across active Hikvision devices to preview Persons, Cards, and Access Groups."""
     query = select(Device).where(Device.is_active.is_(True)).order_by(Device.name)
@@ -426,6 +446,7 @@ async def preview_import_from_devices(
             "group_id": g.id,
             "group_name": g.name,
             "doors": doors_by_gid.get(g.id, set()),
+            "member_match_mode": access_group_service.resolve_member_match_mode(g),
         }
         for g in db_groups
     ]
@@ -703,7 +724,7 @@ async def commit_device_import(db: AsyncSession, payload: dict[str, Any]) -> dic
 async def sync_members_from_devices(
     db: AsyncSession,
     device_ids: list[int] | None = None,
-    include_ta_devices: bool = False,
+    include_ta_devices: bool = True,
 ) -> dict[str, Any]:
     """One-step read-only ISAPI scan + DB sync: upsert Persons/Cards and assign members into existing Access Groups."""
     prev = await preview_import_from_devices(

@@ -1,6 +1,9 @@
+import asyncio
 import logging
 import re
+import time
 from datetime import datetime, timezone
+from typing import Any, Callable
 
 from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,6 +24,47 @@ DIRTY_SYNC_STATUSES = (
     SYNC_STATUS_APPLY_FAILED,
     SYNC_STATUS_PARTIALLY_APPLIED,
 )
+
+MEMBER_MATCH_ALL_DOORS = "all_doors"
+MEMBER_MATCH_ANY_DOOR = "any_door"
+VALID_MEMBER_MATCH_MODES = (MEMBER_MATCH_ALL_DOORS, MEMBER_MATCH_ANY_DOOR)
+
+# Per-device sequential locks (keyed by host:port) so concurrent jobs never overload uIP/0.9 controllers
+_DEVICE_LOCKS: dict[str, asyncio.Lock] = {}
+_NON_FACE_MODEL_PREFIXES = ("DS-K260", "DS-K1A802", "DS-K280", "DS-K270")
+
+
+def _get_device_lock(device: Device) -> asyncio.Lock:
+    key = f"{(device.host or '').strip()}:{int(device.port or 80)}"
+    lock = _DEVICE_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _DEVICE_LOCKS[key] = lock
+    return lock
+
+
+def _device_supports_face(device: Device) -> bool:
+    """Fast local check to avoid wasted 404 FDLib requests on controllers without face cameras."""
+    if getattr(device, "supports_face", None) is False:
+        return False
+    if getattr(device, "supports_face", None) is True:
+        return True
+    model = (getattr(device, "model", None) or "").strip().upper()
+    if model and any(model.startswith(pref) for pref in _NON_FACE_MODEL_PREFIXES):
+        return False
+    return True
+
+
+def resolve_member_match_mode(group: AccessGroup) -> str:
+    raw = (getattr(group, "member_match_mode", None) or "").strip().lower()
+    return MEMBER_MATCH_ANY_DOOR if raw == MEMBER_MATCH_ANY_DOOR else MEMBER_MATCH_ALL_DOORS
+
+
+def _normalize_member_match_mode(value: Any) -> str:
+    raw = str(value or MEMBER_MATCH_ALL_DOORS).strip().lower()
+    if raw not in VALID_MEMBER_MATCH_MODES:
+        raise ValueError(f"member_match_mode không hợp lệ: {value!r} (chỉ hỗ trợ 'all_doors' hoặc 'any_door')")
+    return raw
 
 
 def resolve_sync_status(group: AccessGroup) -> str:
@@ -123,9 +167,15 @@ async def list_groups(db: AsyncSession) -> list[dict]:
         door_counts[gid] = door_counts.get(gid, 0) + 1
         entry = (device_labels_cache.get(did) or {}).get(str(dno)) or {}
         code = (entry.get("code") or "").strip()
-        if not code:
-            dev = devices.get(did)
-            code = f"{dev.name}:C{dno}" if dev else f"#{did}:C{dno}"
+        dname = (entry.get("name") or "").strip()
+        if code and dname and entry.get("custom"):
+            code = f"{code} — {dname}"
+        elif not code:
+            if dname:
+                code = dname
+            else:
+                dev = devices.get(did)
+                code = f"{dev.name}:C{dno}" if dev else f"#{did}:C{dno}"
         door_codes_map.setdefault(gid, []).append(code)
 
     member_rows = list((await db.execute(
@@ -152,6 +202,7 @@ async def list_groups(db: AsyncSession) -> list[dict]:
             "sync_status": st,
             "sync_status_label": sync_status_label(st),
             "schedule_template": format_schedule_template(g.plan_template_no),
+            "member_match_mode": resolve_member_match_mode(g),
         })
     return out
 
@@ -216,6 +267,7 @@ async def create_group(db: AsyncSession, data: dict) -> AccessGroup:
         is_active=bool(data.get("is_active", True)),
         plan_template_no=str(data.get("plan_template_no") or "1").strip() or "1",
         sync_status=SYNC_STATUS_TO_BE_APPLIED,
+        member_match_mode=_normalize_member_match_mode(data.get("member_match_mode")),
     )
     db.add(group)
     await db.flush()
@@ -248,6 +300,8 @@ async def update_group(db: AsyncSession, group_id: int, data: dict) -> AccessGro
         group.is_active = bool(data.get("is_active"))
     if "plan_template_no" in data:
         group.plan_template_no = str(data.get("plan_template_no") or "1").strip() or "1"
+    if "member_match_mode" in data and data.get("member_match_mode") is not None:
+        group.member_match_mode = _normalize_member_match_mode(data.get("member_match_mode"))
     if "doors" in data:
         doors = _normalize_doors(data.get("doors") or [])
         await _validate_doors(db, doors)
@@ -355,103 +409,977 @@ async def remove_member(db: AsyncSession, group_id: int, person_id: int) -> bool
     return True
 
 
-async def apply_group(db: AsyncSession, group_id: int, actor: str = "",
-                      device_ids: list[int] | None = None) -> dict | None:
-    from app.services import person_service
+def _parse_existing_user_rights(user_dict: dict[str, Any], max_doors: int = 0) -> tuple[list[int], dict[int, str]]:
+    """Extract sorted door list and per-door planTemplateNo map from a device UserInfo dict."""
+    from app.services.device_import_service import parse_user_door_rights
 
-    details = await get_group_details(db, group_id)
-    if details is None:
-        return None
-    group: AccessGroup = details["group"]
-    doors: list[AccessGroupDoor] = details["doors"]
-    members: list[Person] = details["members"]
-    doors_by_device: dict[int, list[int]] = {}
-    for d in doors:
-        if device_ids and d.device_id not in device_ids:
-            continue
-        doors_by_device.setdefault(d.device_id, []).append(int(d.door_no))
-    if not doors_by_device:
-        return {"group_id": group.id, "status": "no_doors", "ok": False,
-                "message": "Nhóm chưa có cửa thiết bị nào", "devices": [],
-                "members": len(members), "failed": 0}
-    if not members:
-        return {"group_id": group.id, "status": "no_members", "ok": False,
-                "message": "Nhóm chưa có thành viên", "devices": [],
-                "members": 0, "failed": 0}
+    doors, default_plan = parse_user_door_rights(user_dict, max_doors=max_doors)
+    plans: dict[int, str] = {d: default_plan for d in doors}
+    right_plan = user_dict.get("RightPlan")
+    if isinstance(right_plan, dict):
+        right_plan = [right_plan]
+    if isinstance(right_plan, list):
+        for rp in right_plan:
+            if not isinstance(rp, dict):
+                continue
+            try:
+                dno = int(rp.get("doorNo") or 0)
+            except (TypeError, ValueError):
+                dno = 0
+            pno = str(rp.get("planTemplateNo") or "").strip()
+            if dno in plans and pno and pno != "0":
+                plans[dno] = pno
+    return doors, plans
 
-    devices = {dev.id: dev for dev in (await db.execute(
-        select(Device).where(Device.id.in_(list(doors_by_device.keys())))
-    )).scalars().all()}
-    plan_no = group.plan_template_no or "1"
-    per_device = []
-    total_fail = 0
-    total_ok = 0
-    for device_id, door_nos in sorted(doors_by_device.items()):
-        dev = devices.get(device_id)
-        if dev is None:
-            total_fail += 1
-            continue
-        ok_count = 0
-        fail_count = 0
-        for person in members:
-            res = await person_service.push_person_to_device(
-                db, person, dev, door_rights=sorted(door_nos),
-                plan_template_no=plan_no, action="apply_group",
+
+def _validity_matches(person_snap: dict[str, Any], existing_user: dict[str, Any]) -> bool:
+    valid = existing_user.get("Valid") if isinstance(existing_user.get("Valid"), dict) else {}
+    if valid.get("enable") is False:
+        return False
+    v_start = person_snap.get("v_start")
+    v_end = person_snap.get("v_end")
+    if v_start:
+        ex_b = str(valid.get("beginTime") or "").strip()[:19]
+        if ex_b and ex_b != str(v_start)[:19]:
+            return False
+    if v_end:
+        ex_e = str(valid.get("endTime") or "").strip()[:19]
+        if ex_e and ex_e != str(v_end)[:19]:
+            return False
+    return True
+
+
+async def _push_full_snapshot_with_adapter(
+    adapter: Any,
+    device: Device,
+    snap: dict[str, Any],
+    door_rights: list[int],
+    plan_map: dict[int, str],
+    default_plan: str,
+    *,
+    is_new_user: bool = False,
+    action: str = "apply_group",
+) -> dict[str, Any]:
+    """Push UserInfo + Cards + Face (if supported) + Fingerprints using a shared adapter instance."""
+    emp_no = snap["employee_no"]
+    full_name = snap["full_name"]
+    v_start = snap["v_start"]
+    v_end = snap["v_end"]
+    pin = snap["pin"]
+    gender = snap["gender"]
+    cards = snap["cards"]
+    fingerprints = snap["fingerprints"]
+    face_bytes = snap["face_bytes"]
+    face_filename = snap["face_filename"]
+    has_face_path = snap["has_face_path"]
+
+    failures = 0
+    skipped = 0
+    logs: list[tuple[str, str, str]] = []
+
+    user_ok = False
+    try:
+        if is_new_user:
+            user_ok = await adapter.create_person(
+                emp_no, full_name,
+                validity_start=v_start, validity_end=v_end,
+                door_rights=door_rights, right_plan=plan_map, plan_template_no=default_plan,
+                pin=pin, gender=gender,
             )
-            if res["failures"] == 0:
-                ok_count += 1
+            if not user_ok:
+                user_ok = await adapter.update_person(
+                    emp_no, full_name,
+                    validity_start=v_start, validity_end=v_end,
+                    door_rights=door_rights, right_plan=plan_map, plan_template_no=default_plan,
+                    pin=pin, gender=gender,
+                )
+            msg = f"user {'created' if user_ok else 'create failed'} (doors {','.join(map(str, door_rights))})"
+        else:
+            user_ok = await adapter.update_person(
+                emp_no, full_name,
+                validity_start=v_start, validity_end=v_end,
+                door_rights=door_rights, right_plan=plan_map, plan_template_no=default_plan,
+                pin=pin, gender=gender,
+            )
+            if not user_ok:
+                user_ok = await adapter.create_person(
+                    emp_no, full_name,
+                    validity_start=v_start, validity_end=v_end,
+                    door_rights=door_rights, right_plan=plan_map, plan_template_no=default_plan,
+                    pin=pin, gender=gender,
+                )
+                msg = f"user {'created' if user_ok else 'create failed'} (doors {','.join(map(str, door_rights))})"
             else:
-                fail_count += 1
-        total_ok += ok_count
-        total_fail += fail_count
-        per_device.append({
-            "device_id": dev.id, "device_name": dev.name, "doors": sorted(door_nos),
-            "ok": ok_count, "failed": fail_count,
-        })
-        # Update person sync status summary where applied
-        for person in members:
-            person.sync_status = "synced" if fail_count == 0 else "partial"
-            person.sync_message = f"Access Group '{group.name}' áp dụng tới {dev.name}"
+                msg = f"user updated (doors {','.join(map(str, door_rights))})"
+    except Exception as e:
+        user_ok = False
+        msg = f"user error: {e}"
 
-    group.last_applied_at = datetime.now(timezone.utc)
-    total = total_ok + total_fail
-    if total_fail == 0:
-        status = "success"
-        group.sync_status = SYNC_STATUS_ALL_APPLIED
-        message = f"Đã áp dụng tới {len(per_device)} thiết bị cho {len(members)} người"
-    elif total_ok > 0:
-        status = "partial"
-        group.sync_status = SYNC_STATUS_PARTIALLY_APPLIED
-        message = f"Áp dụng một phần: {total_ok}/{total} thành công"
+    if user_ok:
+        logs.append((f"{action}_user", "success", msg))
     else:
-        status = "failed"
-        group.sync_status = SYNC_STATUS_APPLY_FAILED
-        message = f"Áp dụng thất bại ({total_fail} lỗi)"
-    group.last_apply_status = status
-    group.last_apply_message = message
-    for d in per_device:
-        dev_status = "SUCCESS" if d["failed"] == 0 else ("PARTIAL" if d["ok"] > 0 else "FAILED")
-        doors_lbl = ",".join(f"C{x}" for x in d["doors"])
+        failures += 1
+        logs.append((f"{action}_user", "failed", msg))
+
+    if user_ok:
+        for card_no, card_type in cards:
+            try:
+                card_ok = await adapter.set_card(
+                    emp_no, card_no, card_type or "normalCard",
+                    full_name=full_name, validity_start=v_start, validity_end=v_end,
+                )
+                cmsg = f"card {card_no} {'synced' if card_ok else 'failed'}"
+            except Exception as e:
+                card_ok = False
+                cmsg = f"card {card_no} error: {e}"
+            if card_ok:
+                logs.append((f"{action}_card", "success", cmsg))
+            else:
+                failures += 1
+                logs.append((f"{action}_card", "failed", cmsg))
+
+    if user_ok and has_face_path and _device_supports_face(device):
+        if face_bytes and hasattr(adapter, "upload_face_detailed"):
+            try:
+                face_res = await adapter.upload_face_detailed(
+                    emp_no, image_bytes=face_bytes, filename=face_filename,
+                )
+            except Exception as e:
+                face_res = {"ok": False, "skipped": False, "message": str(e)}
+            fstatus = "success" if face_res.get("ok") else ("skipped" if face_res.get("skipped") else "failed")
+            logs.append((f"{action}_face", fstatus, face_res.get("message") or fstatus))
+            if fstatus == "skipped":
+                skipped += 1
+            elif fstatus == "failed":
+                failures += 1
+        elif not face_bytes:
+            skipped += 1
+
+    if user_ok and fingerprints and hasattr(adapter, "push_user_fingerprint"):
+        reader_nos = sorted({r for d in door_rights for r in (2 * d - 1, 2 * d)}) if device.door_count > 1 else [1]
+        for fno, ftype, tdata in fingerprints:
+            try:
+                fp_res = await adapter.push_user_fingerprint(
+                    emp_no, fno, tdata,
+                    card_reader_nos=reader_nos,
+                    finger_type=ftype or "normalFP",
+                )
+            except Exception as e:
+                fp_res = {"ok": False, "skipped": False, "message": str(e)}
+            fp_status = "success" if fp_res.get("ok") else ("skipped" if fp_res.get("skipped") else "failed")
+            logs.append((f"{action}_fingerprint", fp_status, fp_res.get("message") or fp_status))
+            if fp_status == "skipped":
+                skipped += 1
+            elif fp_status == "failed":
+                failures += 1
+
+    return {"ok": failures == 0, "failures": failures, "skipped": skipped, "logs": logs}
+
+
+async def _execute_device_centric_apply(
+    db: AsyncSession,
+    target_groups: list[AccessGroup],
+    *,
+    only_changes: bool = True,
+    device_ids: list[int] | None = None,
+    actor: str = "",
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    cancel_event: asyncio.Event | None = None,
+) -> dict[str, Any]:
+    """Device-centric Smart Delta Apply engine.
+
+    - Aggregates affected devices across all `target_groups` so each person is processed AT MOST ONCE
+      per device with the full UNION of door rights from ALL active Access Groups in DB.
+    - When `only_changes=True` (Smart Delta), scans existing users once per device (`fetch_persons`) to:
+      1) Skip unchanged persons (0 write calls),
+      2) Issue 1 `UserInfo/Modify` for door-right-only updates (plus only newly added readers' FPs on multi-door),
+      3) Full push only for new/pending/missing-credential persons,
+      4) Revoke doors (or delete user) for DB-managed persons removed from target groups.
+    - Runs up to 6 distinct devices concurrently while keeping strict per-device sequential locking (`uIP/0.9`).
+    """
+    from app.services import device_service, person_service
+
+    def _emit(payload: dict[str, Any]) -> None:
+        if progress_cb is not None:
+            try:
+                progress_cb(payload)
+            except Exception:
+                pass
+
+    target_gids = [g.id for g in target_groups]
+    if not target_gids:
+        return {
+            "group_results": [],
+            "device_results": [],
+            "updated_count": 0,
+            "unchanged_skipped_count": 0,
+            "revoked_count": 0,
+            "failed_count": 0,
+            "cancelled": False,
+        }
+
+    # 1. Load doors & members for target groups
+    t_door_rows = list((await db.execute(
+        select(AccessGroupDoor.access_group_id, AccessGroupDoor.device_id, AccessGroupDoor.door_no)
+        .where(AccessGroupDoor.access_group_id.in_(target_gids))
+    )).all())
+    t_member_rows = list((await db.execute(
+        select(AccessGroupMember.access_group_id, AccessGroupMember.person_id)
+        .where(AccessGroupMember.access_group_id.in_(target_gids))
+    )).all())
+
+    group_doors_map: dict[int, dict[int, list[int]]] = {gid: {} for gid in target_gids}
+    target_doors_by_device: dict[int, set[int]] = {}
+    for gid, did, dno in t_door_rows:
+        did_i, dno_i = int(did), int(dno)
+        if device_ids and did_i not in device_ids:
+            continue
+        group_doors_map[gid].setdefault(did_i, []).append(dno_i)
+        target_doors_by_device.setdefault(did_i, set()).add(dno_i)
+
+    group_member_pids: dict[int, set[int]] = {gid: set() for gid in target_gids}
+    for gid, pid in t_member_rows:
+        group_member_pids[gid].add(int(pid))
+
+    affected_dev_ids = sorted(target_doors_by_device.keys())
+    if not affected_dev_ids:
+        empty_results = []
+        for g in target_groups:
+            empty_results.append({
+                "group_id": g.id, "group_name": g.name, "status": "no_doors", "ok": False,
+                "message": "Nhóm chưa có cửa thiết bị nào", "devices": [],
+                "members": len(group_member_pids[g.id]), "ok_count": 0, "failed": 0,
+            })
+        return {
+            "group_results": empty_results,
+            "device_results": [],
+            "updated_count": 0,
+            "unchanged_skipped_count": 0,
+            "revoked_count": 0,
+            "failed_count": 0,
+            "cancelled": False,
+        }
+
+    devices_map = {
+        d.id: d
+        for d in (await db.execute(select(Device).where(Device.id.in_(affected_dev_ids)))).scalars().all()
+    }
+
+    # 2. Compute COMPLETE desired rights UNION across ALL active Access Groups on affected devices
+    all_active_rights_rows = list((await db.execute(
+        select(
+            AccessGroupDoor.device_id,
+            AccessGroupDoor.door_no,
+            AccessGroup.plan_template_no,
+            AccessGroupMember.person_id,
+            AccessGroup.id,
+        )
+        .join(AccessGroup, AccessGroup.id == AccessGroupDoor.access_group_id)
+        .join(AccessGroupMember, AccessGroupMember.access_group_id == AccessGroup.id)
+        .where(
+            AccessGroupDoor.device_id.in_(affected_dev_ids),
+            AccessGroup.is_active.is_(True),
+        )
+    )).all())
+
+    # If a specific inactive group was explicitly requested via group_ids, still include its rows if present
+    active_desired_by_dev_pid: dict[int, dict[int, dict[str, Any]]] = {did: {} for did in affected_dev_ids}
+    needed_pids: set[int] = set()
+    for did, dno, plan_no, pid, gid in all_active_rights_rows:
+        did_i, dno_i, pid_i = int(did), int(dno), int(pid)
+        rec = active_desired_by_dev_pid[did_i].setdefault(pid_i, {"doors": set(), "plans": {}, "group_ids": set()})
+        rec["doors"].add(dno_i)
+        rec["plans"].setdefault(dno_i, str(plan_no or "1"))
+        rec["group_ids"].add(int(gid))
+        needed_pids.add(pid_i)
+
+    for g in target_groups:
+        needed_pids.update(group_member_pids[g.id])
+        if not g.is_active:
+            for did_i, dnos in group_doors_map[g.id].items():
+                for pid_i in group_member_pids[g.id]:
+                    rec = active_desired_by_dev_pid[did_i].setdefault(pid_i, {"doors": set(), "plans": {}, "group_ids": set()})
+                    for dno_i in dnos:
+                        rec["doors"].add(dno_i)
+                        rec["plans"].setdefault(dno_i, str(g.plan_template_no or "1"))
+                    rec["group_ids"].add(g.id)
+
+    # Load all persons needed + full known DB employee_no map (for safe revocation)
+    persons_by_id: dict[int, Person] = {}
+    if needed_pids:
+        for p in (await db.execute(select(Person).where(Person.id.in_(list(needed_pids))))).scalars().all():
+            persons_by_id[p.id] = p
+
+    all_db_emp_rows = list((await db.execute(select(Person.id, Person.employee_no))).all())
+    db_emp_to_pid: dict[str, int] = {str(eno).strip(): int(pid) for pid, eno in all_db_emp_rows if eno}
+    pid_to_emp: dict[int, str] = {int(pid): str(eno).strip() for pid, eno in all_db_emp_rows if eno}
+
+    # Build immutable person snapshots BEFORE asyncio.gather (never touch AsyncSession across tasks)
+    snaps_by_pid: dict[int, dict[str, Any]] = {}
+    sync_status_by_pid: dict[int, str] = {}
+    for pid, p in persons_by_id.items():
+        snaps_by_pid[pid] = person_service._build_person_snapshot(p)
+        sync_status_by_pid[pid] = (p.sync_status or "pending").strip().lower()
+
+    # Build per-device execution plan
+    device_plans: list[dict[str, Any]] = []
+    total_ops = 0
+    for did in affected_dev_ids:
+        dev = devices_map.get(did)
+        if dev is None:
+            continue
+        desired_by_emp: dict[str, dict[str, Any]] = {}
+        for pid, r in active_desired_by_dev_pid.get(did, {}).items():
+            snap = snaps_by_pid.get(pid)
+            if snap is None:
+                continue
+            emp_no = snap["employee_no"]
+            doors_sorted = sorted({d for d in r["doors"] if d >= 1}) or [1]
+            plans_map = {d: str(r["plans"].get(d, "1") or "1") for d in doors_sorted}
+            desired_by_emp[emp_no] = {
+                "person_id": pid,
+                "snap": snap,
+                "doors": doors_sorted,
+                "plans": plans_map,
+                "default_plan": next(iter(plans_map.values()), "1"),
+                "sync_status": sync_status_by_pid.get(pid, "pending"),
+                "group_ids": set(r["group_ids"]),
+            }
+        # Only execute devices that either have desired users OR target doors (for possible revocation)
+        dev_plan = {
+            "device": dev,
+            "device_id": dev.id,
+            "device_name": dev.name,
+            "host": dev.host,
+            "target_doors": sorted(target_doors_by_device.get(did, set())),
+            "desired_by_emp": desired_by_emp,
+        }
+        device_plans.append(dev_plan)
+        total_ops += max(1, len(desired_by_emp))
+
+    _emit({
+        "type": "plan_ready",
+        "total_groups": len(target_groups),
+        "total_devices": len(device_plans),
+        "total_operations": total_ops,
+        "current_step": f"Chuẩn bị đồng bộ {len(target_groups)} nhóm trên {len(device_plans)} thiết bị...",
+        "devices": [
+            {
+                "device_id": dp["device_id"],
+                "device_name": dp["device_name"],
+                "host": dp["host"],
+                "status": "pending",
+                "total_users": len(dp["desired_by_emp"]),
+                "processed_users": 0,
+                "updated": 0,
+                "unchanged_skipped": 0,
+                "revoked": 0,
+                "failed": 0,
+                "elapsed_ms": 0,
+                "message": "Đang chờ...",
+            }
+            for dp in device_plans
+        ],
+    })
+
+    sem = asyncio.Semaphore(6)
+    total_dev_count = len(device_plans)
+
+    async def _run_one_device(dev_idx: int, dp: dict[str, Any]) -> dict[str, Any]:
+        dev: Device = dp["device"]
+        dev_id = dev.id
+        dev_name = dev.name
+        desired_by_emp: dict[str, dict[str, Any]] = dp["desired_by_emp"]
+        target_door_set: set[int] = set(dp["target_doors"])
+        t0 = time.perf_counter()
+
+        emp_outcomes: dict[str, bool] = {}  # emp_no -> ok
+        pending_logs: list[tuple[int | None, str | None, str, str, str]] = []
+        updated = 0
+        unchanged_skipped = 0
+        revoked = 0
+        failed = 0
+        processed = 0
+        tripped_auth_error = False
+        cancelled_here = False
+        dev_message = ""
+
+        async with sem:
+            async with _get_device_lock(dev):
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled_here = True
+                    dev_message = "Đã dừng trước khi chạy"
+                    _emit({
+                        "type": "device_update",
+                        "device_id": dev_id,
+                        "device_name": dev_name,
+                        "status": "cancelled",
+                        "elapsed_ms": int((time.perf_counter() - t0) * 1000),
+                        "message": dev_message,
+                    })
+                    return {
+                        "device": dev, "device_id": dev_id, "device_name": dev_name,
+                        "doors": sorted(target_door_set),
+                        "updated": 0, "unchanged_skipped": 0, "revoked": 0, "failed": 0,
+                        "ok_count": 0, "emp_outcomes": emp_outcomes, "logs": pending_logs,
+                        "tripped_auth_error": False, "cancelled": True, "message": dev_message,
+                    }
+
+                if (getattr(dev, "status", None) or "").strip().lower() == "auth_error":
+                    failed = max(1, len(desired_by_emp))
+                    for eno in desired_by_emp:
+                        emp_outcomes[eno] = False
+                    dev_message = dev.last_error or "HTTP 401 (auth_error — Circuit Breaker đang bật)"
+                    _emit({
+                        "type": "device_update",
+                        "device_id": dev_id, "device_name": dev_name, "status": "failed",
+                        "total_users": len(desired_by_emp), "processed_users": len(desired_by_emp),
+                        "failed": failed, "elapsed_ms": int((time.perf_counter() - t0) * 1000),
+                        "message": dev_message,
+                        "current_step": f"Bỏ qua {dev_name}: lỗi xác thực 401",
+                        "log_level": "danger", "log_text": dev_message,
+                    })
+                    return {
+                        "device": dev, "device_id": dev_id, "device_name": dev_name,
+                        "doors": sorted(target_door_set),
+                        "updated": 0, "unchanged_skipped": 0, "revoked": 0, "failed": failed,
+                        "ok_count": 0, "emp_outcomes": emp_outcomes, "logs": pending_logs,
+                        "tripped_auth_error": False, "cancelled": False, "message": dev_message,
+                    }
+
+                adapter = device_service.adapter_for_device(dev)
+
+                # Step 1: Fast read-only scan of existing users on device (1 batched search)
+                existing_map: dict[str, dict[str, Any]] | None = None
+                if hasattr(adapter, "fetch_persons"):
+                    _emit({
+                        "type": "device_update",
+                        "device_id": dev_id, "device_name": dev_name, "status": "scanning",
+                        "current_step": f"Đang kiểm tra {dev_name} ({dev_idx}/{total_dev_count} thiết bị) — đối chiếu {len(desired_by_emp)} nhân sự...",
+                        "message": f"Đang đọc danh sách hiện có trên {dev_name}...",
+                    })
+                    try:
+                        raw_users = await asyncio.wait_for(adapter.fetch_persons(), timeout=45.0)
+                        if getattr(adapter, "auth_failed", False):
+                            tripped_auth_error = True
+                        elif not getattr(adapter, "last_error", None) and isinstance(raw_users, list):
+                            existing_map = {
+                                str(u.get("employeeNo") or "").strip(): u
+                                for u in raw_users
+                                if isinstance(u, dict) and str(u.get("employeeNo") or "").strip()
+                            }
+                    except Exception as e:
+                        if getattr(adapter, "auth_failed", False):
+                            tripped_auth_error = True
+                        else:
+                            logger.debug("Smart delta pre-scan on %s failed (%s); falling back to direct push", dev_name, e)
+                            existing_map = None
+
+                if tripped_auth_error:
+                    failed = max(1, len(desired_by_emp))
+                    for eno in desired_by_emp:
+                        emp_outcomes[eno] = False
+                    dev_message = "HTTP 401 — Lỗi xác thực (Circuit Breaker đã kích hoạt)"
+                    _emit({
+                        "type": "device_update",
+                        "device_id": dev_id, "device_name": dev_name, "status": "failed",
+                        "total_users": len(desired_by_emp), "processed_users": len(desired_by_emp),
+                        "failed": failed, "elapsed_ms": int((time.perf_counter() - t0) * 1000),
+                        "message": dev_message,
+                        "log_level": "danger", "log_text": dev_message,
+                    })
+                    return {
+                        "device": dev, "device_id": dev_id, "device_name": dev_name,
+                        "doors": sorted(target_door_set),
+                        "updated": 0, "unchanged_skipped": 0, "revoked": 0, "failed": failed,
+                        "ok_count": 0, "emp_outcomes": emp_outcomes, "logs": pending_logs,
+                        "tripped_auth_error": True, "cancelled": False, "message": dev_message,
+                    }
+
+                # Determine revoke candidates (DB-managed users on device holding target doors but no longer desired)
+                revoke_candidates: list[tuple[str, dict[str, Any], list[int], dict[int, str]]] = []
+                if existing_map is not None:
+                    for ex_emp, ex_user in sorted(existing_map.items()):
+                        if ex_emp in desired_by_emp:
+                            continue
+                        if ex_emp not in db_emp_to_pid:
+                            continue
+                        ex_doors, ex_plans = _parse_existing_user_rights(ex_user, max_doors=dev.door_count)
+                        if not (set(ex_doors) & target_door_set):
+                            continue
+                        remaining_doors = sorted(set(ex_doors) - target_door_set)
+                        revoke_candidates.append((ex_emp, ex_user, remaining_doors, ex_plans))
+
+                total_for_dev = len(desired_by_emp) + len(revoke_candidates)
+                _emit({
+                    "type": "device_update",
+                    "device_id": dev_id, "device_name": dev_name, "status": "applying",
+                    "total_users": total_for_dev,
+                    "processed_users": 0,
+                    "message": f"Đang đồng bộ {len(desired_by_emp)} nhân sự" + (f" & thu hồi {len(revoke_candidates)}" if revoke_candidates else "") + "...",
+                    "current_step": f"Đang đồng bộ {dev_name} ({dev_idx}/{total_dev_count} thiết bị)...",
+                })
+
+                # Step 2: Apply desired users (Smart Delta when only_changes=True)
+                desired_items = sorted(desired_by_emp.items(), key=lambda kv: kv[0])
+                changes_done_on_dev = 0
+                for idx_u, (emp_no, entry) in enumerate(desired_items, start=1):
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled_here = True
+                        break
+                    snap = entry["snap"]
+                    pid = entry["person_id"]
+                    desired_doors = entry["doors"]
+                    desired_plans = entry["plans"]
+                    default_plan = entry["default_plan"]
+                    person_pending = entry["sync_status"] == "pending"
+
+                    existing = existing_map.get(emp_no) if existing_map is not None else None
+                    if only_changes and existing is not None:
+                        ex_doors, ex_plans = _parse_existing_user_rights(existing, max_doors=dev.door_count)
+                        ex_name = str(existing.get("name") or "").strip()
+                        ex_num_cards = existing.get("numOfCard")
+                        ex_num_fp = existing.get("numOfFP")
+                        cards_missing = (ex_num_cards is not None and len(snap["cards"]) > int(ex_num_cards))
+                        fps_missing = (ex_num_fp is not None and len(snap["fingerprints"]) > int(ex_num_fp))
+                        rights_match = (
+                            ex_doors == desired_doors
+                            and all(str(ex_plans.get(d, "1")) == str(desired_plans.get(d, "1")) for d in desired_doors)
+                        )
+                        profile_match = (
+                            ex_name == (snap["full_name"] or emp_no)
+                            and _validity_matches(snap, existing)
+                        )
+
+                        # Case 1: Unchanged -> SKIP with 0 HTTP requests!
+                        if rights_match and profile_match and not person_pending and not cards_missing and not fps_missing:
+                            unchanged_skipped += 1
+                            processed += 1
+                            emp_outcomes[emp_no] = True
+                            if processed % 25 == 0 or processed == total_for_dev:
+                                _emit({
+                                    "type": "device_update",
+                                    "device_id": dev_id, "device_name": dev_name, "status": "applying",
+                                    "processed_users": processed, "updated": updated,
+                                    "unchanged_skipped": unchanged_skipped, "revoked": revoked, "failed": failed,
+                                })
+                            continue
+
+                        # Case 2: Door-right / profile only update -> 1 UserInfo/Modify call (no FP/card/face re-upload)
+                        if not person_pending and not cards_missing and not fps_missing:
+                            changes_done_on_dev += 1
+                            _emit({
+                                "type": "device_update",
+                                "device_id": dev_id, "device_name": dev_name, "status": "applying",
+                                "current_step": f"Đang cập nhật quyền cửa {dev_name}: {emp_no} {snap['full_name']} ({changes_done_on_dev} thay đổi)...",
+                            })
+                            u_ok = False
+                            u_err = ""
+                            try:
+                                u_ok = await adapter.update_person(
+                                    emp_no, snap["full_name"],
+                                    validity_start=snap["v_start"], validity_end=snap["v_end"],
+                                    door_rights=desired_doors, right_plan=desired_plans, plan_template_no=default_plan,
+                                    pin=snap["pin"], gender=snap["gender"],
+                                )
+                            except Exception as e:
+                                u_ok = False
+                                u_err = str(e)
+
+                            fp_fail = 0
+                            # On multi-door controller, if new doors were added, push FP ONLY to newly added doors' readers
+                            if u_ok and dev.door_count > 1 and snap["fingerprints"] and hasattr(adapter, "push_user_fingerprint"):
+                                added_doors = sorted(set(desired_doors) - set(ex_doors))
+                                if added_doors:
+                                    added_readers = sorted({r for d in added_doors for r in (2 * d - 1, 2 * d)})
+                                    for fno, ftype, tdata in snap["fingerprints"]:
+                                        try:
+                                            fp_res = await adapter.push_user_fingerprint(
+                                                emp_no, fno, tdata,
+                                                card_reader_nos=added_readers,
+                                                finger_type=ftype or "normalFP",
+                                            )
+                                        except Exception as e:
+                                            fp_res = {"ok": False, "skipped": False, "message": str(e)}
+                                        if not fp_res.get("ok") and not fp_res.get("skipped"):
+                                            fp_fail += 1
+                                            pending_logs.append((pid, emp_no, "apply_group_fingerprint", "failed", fp_res.get("message") or "failed"))
+
+                            if u_ok and fp_fail == 0:
+                                updated += 1
+                                emp_outcomes[emp_no] = True
+                                pending_logs.append((
+                                    pid, emp_no, "apply_group_user", "success",
+                                    f"delta doorRight {','.join(map(str, ex_doors))} -> {','.join(map(str, desired_doors))}",
+                                ))
+                            else:
+                                failed += 1
+                                emp_outcomes[emp_no] = False
+                                pending_logs.append((
+                                    pid, emp_no, "apply_group_user", "failed",
+                                    u_err or f"delta update failed (doors {','.join(map(str, desired_doors))})",
+                                ))
+                            processed += 1
+                            _emit({
+                                "type": "device_update",
+                                "device_id": dev_id, "device_name": dev_name, "status": "applying",
+                                "processed_users": processed, "updated": updated,
+                                "unchanged_skipped": unchanged_skipped, "revoked": revoked, "failed": failed,
+                            })
+                            continue
+
+                    # Case 3: New user, pending person, missing cards/FPs, Apply All, or no pre-scan map -> Full push
+                    changes_done_on_dev += 1
+                    _emit({
+                        "type": "device_update",
+                        "device_id": dev_id, "device_name": dev_name, "status": "applying",
+                        "current_step": f"Đang đẩy đầy đủ {dev_name}: {emp_no} {snap['full_name']} ({idx_u}/{len(desired_items)})...",
+                    })
+                    is_new = (existing_map is not None and existing is None)
+                    push_res = await _push_full_snapshot_with_adapter(
+                        adapter, dev, snap,
+                        door_rights=desired_doors, plan_map=desired_plans, default_plan=default_plan,
+                        is_new_user=is_new, action="apply_group",
+                    )
+                    for lact, lst, lmsg in push_res["logs"]:
+                        pending_logs.append((pid, emp_no, lact, lst, lmsg))
+                    if push_res["ok"]:
+                        updated += 1
+                        emp_outcomes[emp_no] = True
+                    else:
+                        failed += 1
+                        emp_outcomes[emp_no] = False
+                    processed += 1
+                    _emit({
+                        "type": "device_update",
+                        "device_id": dev_id, "device_name": dev_name, "status": "applying",
+                        "processed_users": processed, "updated": updated,
+                        "unchanged_skipped": unchanged_skipped, "revoked": revoked, "failed": failed,
+                    })
+                    if getattr(adapter, "auth_failed", False):
+                        tripped_auth_error = True
+                        break
+
+                # Step 3: Revoke removed DB-managed members on this device
+                if not cancelled_here and not tripped_auth_error:
+                    for ex_emp, ex_user, remaining_doors, ex_plans in revoke_candidates:
+                        if cancel_event is not None and cancel_event.is_set():
+                            cancelled_here = True
+                            break
+                        rev_pid = db_emp_to_pid.get(ex_emp)
+                        ex_name = str(ex_user.get("name") or ex_emp).strip()
+                        _emit({
+                            "type": "device_update",
+                            "device_id": dev_id, "device_name": dev_name, "status": "applying",
+                            "current_step": f"Đang thu hồi quyền cửa trên {dev_name}: {ex_emp} {ex_name}...",
+                        })
+                        rev_ok = False
+                        rev_msg = ""
+                        try:
+                            if remaining_doors:
+                                rem_plans = {d: ex_plans.get(d, "1") for d in remaining_doors}
+                                rev_ok = await adapter.update_person(
+                                    ex_emp, ex_name,
+                                    door_rights=remaining_doors,
+                                    right_plan=rem_plans,
+                                    plan_template_no=next(iter(rem_plans.values()), "1"),
+                                )
+                                rev_msg = f"thu hồi cửa -> còn cửa {','.join(map(str, remaining_doors))}"
+                            else:
+                                if hasattr(adapter, "delete_person"):
+                                    rev_ok = bool(await adapter.delete_person(ex_emp))
+                                rev_msg = "thu hồi toàn bộ quyền trên thiết bị (đã xóa user khỏi bộ AC)"
+                        except Exception as e:
+                            rev_ok = False
+                            rev_msg = f"lỗi thu hồi: {e}"
+
+                        if rev_ok:
+                            revoked += 1
+                            pending_logs.append((rev_pid, ex_emp, "apply_group_revoke", "success", rev_msg))
+                        else:
+                            failed += 1
+                            pending_logs.append((rev_pid, ex_emp, "apply_group_revoke", "failed", rev_msg))
+                        processed += 1
+                        _emit({
+                            "type": "device_update",
+                            "device_id": dev_id, "device_name": dev_name, "status": "applying",
+                            "processed_users": processed, "updated": updated,
+                            "unchanged_skipped": unchanged_skipped, "revoked": revoked, "failed": failed,
+                        })
+
+                elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                final_status = "cancelled" if cancelled_here else ("failed" if failed > 0 and (updated + unchanged_skipped + revoked) == 0 else "done")
+                if cancelled_here:
+                    dev_message = f"Đã dừng ({updated} cập nhật, {unchanged_skipped} bỏ qua, {revoked} thu hồi)"
+                else:
+                    parts = []
+                    if updated:
+                        parts.append(f"{updated} cập nhật")
+                    if unchanged_skipped:
+                        parts.append(f"{unchanged_skipped} đã khớp")
+                    if revoked:
+                        parts.append(f"{revoked} thu hồi")
+                    if failed:
+                        parts.append(f"{failed} lỗi")
+                    dev_message = ", ".join(parts) if parts else "Không có thay đổi"
+
+                _emit({
+                    "type": "device_update",
+                    "device_id": dev_id, "device_name": dev_name, "status": final_status,
+                    "total_users": total_for_dev, "processed_users": processed,
+                    "updated": updated, "unchanged_skipped": unchanged_skipped,
+                    "revoked": revoked, "failed": failed,
+                    "elapsed_ms": elapsed_ms, "message": dev_message,
+                    "log_level": "warning" if (failed > 0 or cancelled_here) else "success",
+                    "log_text": f"{dev_name}: {dev_message} ({elapsed_ms}ms)",
+                })
+
+                return {
+                    "device": dev,
+                    "device_id": dev_id,
+                    "device_name": dev_name,
+                    "doors": sorted(target_door_set),
+                    "updated": updated,
+                    "unchanged_skipped": unchanged_skipped,
+                    "revoked": revoked,
+                    "failed": failed,
+                    "ok_count": updated + unchanged_skipped,
+                    "elapsed_ms": elapsed_ms,
+                    "emp_outcomes": emp_outcomes,
+                    "logs": pending_logs,
+                    "tripped_auth_error": tripped_auth_error,
+                    "cancelled": cancelled_here,
+                    "message": dev_message,
+                }
+
+    device_raw_results = await asyncio.gather(
+        *(_run_one_device(idx, dp) for idx, dp in enumerate(device_plans, start=1))
+    )
+
+    # 3. Persist logs, device auth_error flags, person sync_status, and per-group sync status
+    dev_res_by_id: dict[int, dict[str, Any]] = {}
+    any_cancelled = False
+    total_updated = 0
+    total_unchanged_skipped = 0
+    total_revoked = 0
+    total_failed_ops = 0
+
+    person_dev_ok: dict[int, bool] = {}
+    person_dev_names: dict[int, list[str]] = {}
+
+    for dr in device_raw_results:
+        dev: Device = dr["device"]
+        dev_res_by_id[dev.id] = dr
+        if dr["cancelled"]:
+            any_cancelled = True
+        if dr["tripped_auth_error"]:
+            device_service.mark_device_auth_error(dev)
+            db.add(dev)
+        total_updated += dr["updated"]
+        total_unchanged_skipped += dr["unchanged_skipped"]
+        total_revoked += dr["revoked"]
+        total_failed_ops += dr["failed"]
+
+        for pid, emp_no, lact, lst, lmsg in dr["logs"]:
+            db.add(PersonSyncLog(
+                device_id=dev.id,
+                device_name=dev.name[:120],
+                person_id=pid,
+                employee_no=emp_no,
+                action=lact,
+                status=lst,
+                message=(lmsg or "")[:2000],
+            ))
+        for emp_no, ok_flag in dr["emp_outcomes"].items():
+            pid = db_emp_to_pid.get(emp_no)
+            if pid is None:
+                continue
+            prev = person_dev_ok.get(pid, True)
+            person_dev_ok[pid] = prev and ok_flag
+            person_dev_names.setdefault(pid, []).append(dev.name)
+
+    for pid, all_ok in person_dev_ok.items():
+        p = persons_by_id.get(pid)
+        if p is None:
+            continue
+        p.sync_status = "synced" if all_ok else "partial"
+        p.sync_message = f"Đã đồng bộ tới {', '.join(person_dev_names.get(pid, [])[:4])}"
+
+    now = datetime.now(timezone.utc)
+    group_results: list[dict[str, Any]] = []
+    for g in target_groups:
+        g_devs = group_doors_map.get(g.id, {})
+        g_member_ids = group_member_pids.get(g.id, set())
+        g_member_emps = [pid_to_emp[pid] for pid in g_member_ids if pid in pid_to_emp]
+
+        if not g_devs:
+            group_results.append({
+                "group_id": g.id, "group_name": g.name, "status": "no_doors", "ok": False,
+                "message": "Nhóm chưa có cửa thiết bị nào", "devices": [],
+                "members": len(g_member_emps), "ok_count": 0, "failed": 0,
+            })
+            continue
+
+        g_per_dev: list[dict[str, Any]] = []
+        g_ok = 0
+        g_fail = 0
+        g_rev = 0
+        g_skip = 0
+        g_upd = 0
+        g_cancelled = False
+
+        for did, dnos in sorted(g_devs.items()):
+            dr = dev_res_by_id.get(did)
+            if dr is None:
+                g_fail += 1
+                continue
+            if dr["cancelled"]:
+                g_cancelled = True
+            d_ok = 0
+            d_fail = 0
+            for eno in g_member_emps:
+                if eno in dr["emp_outcomes"]:
+                    if dr["emp_outcomes"][eno]:
+                        d_ok += 1
+                    else:
+                        d_fail += 1
+            if not g_member_emps and dr["failed"] > 0:
+                d_fail += dr["failed"]
+            g_ok += d_ok
+            g_fail += d_fail
+            g_rev += dr["revoked"]
+            g_skip += dr["unchanged_skipped"]
+            g_upd += dr["updated"]
+            g_per_dev.append({
+                "device_id": did,
+                "device_name": dr["device_name"],
+                "doors": sorted(dnos),
+                "ok": d_ok,
+                "failed": d_fail,
+                "updated": dr["updated"],
+                "unchanged_skipped": dr["unchanged_skipped"],
+                "revoked": dr["revoked"],
+            })
+
+        if not g_member_emps and g_rev == 0 and g_fail == 0:
+            group_results.append({
+                "group_id": g.id, "group_name": g.name, "status": "no_members", "ok": False,
+                "message": "Nhóm chưa có thành viên", "devices": g_per_dev,
+                "members": 0, "ok_count": 0, "failed": 0,
+            })
+            continue
+
+        if g_cancelled:
+            status_str = "cancelled"
+            message = f"Đã dừng giữa chừng ({g_ok} thành công, {g_fail} lỗi)"
+        elif g_fail == 0:
+            status_str = "success"
+            g.sync_status = SYNC_STATUS_ALL_APPLIED
+            detail_bits = []
+            if g_upd:
+                detail_bits.append(f"{g_upd} cập nhật")
+            if g_skip:
+                detail_bits.append(f"{g_skip} đã khớp sẵn")
+            if g_rev:
+                detail_bits.append(f"{g_rev} thu hồi")
+            suffix = f" ({', '.join(detail_bits)})" if detail_bits else ""
+            message = f"Đã áp dụng tới {len(g_per_dev)} thiết bị cho {len(g_member_emps)} người{suffix}"
+        elif g_ok > 0 or g_rev > 0:
+            status_str = "partial"
+            g.sync_status = SYNC_STATUS_PARTIALLY_APPLIED
+            message = f"Áp dụng một phần: {g_ok}/{g_ok + g_fail} thành công"
+        else:
+            status_str = "failed"
+            g.sync_status = SYNC_STATUS_APPLY_FAILED
+            message = f"Áp dụng thất bại ({g_fail} lỗi)"
+
+        g.last_applied_at = now
+        g.last_apply_status = status_str
+        g.last_apply_message = message
+
+        for d in g_per_dev:
+            dev_status = "SUCCESS" if d["failed"] == 0 else ("PARTIAL" if d["ok"] > 0 else "FAILED")
+            doors_lbl = ",".join(f"C{x}" for x in d["doors"])
+            db.add(PersonSyncLog(
+                device_id=d["device_id"],
+                device_name=d["device_name"][:120],
+                person_id=None,
+                employee_no=None,
+                action="apply_group_device",
+                status=dev_status,
+                message=f"{g.name}: {d['ok']}/{d['ok'] + d['failed']} thành công ({doors_lbl})",
+            ))
         db.add(PersonSyncLog(
-            device_id=d["device_id"],
-            device_name=d["device_name"][:120],
+            device_id=None,
+            device_name=", ".join(d["device_name"] for d in g_per_dev)[:120],
             person_id=None,
             employee_no=None,
-            action="apply_group_device",
-            status=dev_status,
-            message=f"{group.name}: {d['ok']}/{d['ok'] + d['failed']} thành công ({doors_lbl})",
+            action="apply_group",
+            status=status_str.upper(),
+            message=f"{g.name}: {message}",
         ))
-    db.add(PersonSyncLog(
-        device_id=None, device_name=", ".join(d["device_name"] for d in per_device)[:120],
-        person_id=None, employee_no=None, action="apply_group", status=status.upper(),
-        message=f"{group.name}: {message}",
-    ))
+        group_results.append({
+            "group_id": g.id,
+            "group_name": g.name,
+            "status": status_str,
+            "sync_status": g.sync_status,
+            "sync_status_label": sync_status_label(g.sync_status),
+            "ok": g_fail == 0 and not g_cancelled,
+            "message": message,
+            "devices": g_per_dev,
+            "members": len(g_member_emps),
+            "ok_count": g_ok,
+            "failed": g_fail,
+            "updated_count": g_upd,
+            "unchanged_skipped_count": g_skip,
+            "revoked_count": g_rev,
+        })
+
     await db.flush()
-    return {"group_id": group.id, "group_name": group.name, "status": status,
-            "sync_status": group.sync_status, "sync_status_label": sync_status_label(group.sync_status),
-            "ok": total_fail == 0,
-            "message": message, "devices": per_device, "members": len(members),
-            "ok_count": total_ok, "failed": total_fail}
+    return {
+        "group_results": group_results,
+        "device_results": [
+            {
+                "device_id": dr["device_id"],
+                "device_name": dr["device_name"],
+                "doors": dr["doors"],
+                "updated": dr["updated"],
+                "unchanged_skipped": dr["unchanged_skipped"],
+                "revoked": dr["revoked"],
+                "failed": dr["failed"],
+                "elapsed_ms": dr.get("elapsed_ms", 0),
+                "message": dr.get("message", ""),
+            }
+            for dr in device_raw_results
+        ],
+        "updated_count": total_updated,
+        "unchanged_skipped_count": total_unchanged_skipped,
+        "revoked_count": total_revoked,
+        "failed_count": total_failed_ops,
+        "cancelled": any_cancelled,
+    }
+
+
+async def apply_group(db: AsyncSession, group_id: int, actor: str = "",
+                      device_ids: list[int] | None = None,
+                      only_changes: bool = True) -> dict | None:
+    group = await db.get(AccessGroup, group_id)
+    if group is None:
+        return None
+    plan_res = await _execute_device_centric_apply(
+        db,
+        [group],
+        only_changes=only_changes,
+        device_ids=device_ids,
+        actor=actor,
+    )
+    if not plan_res["group_results"]:
+        return {
+            "group_id": group.id, "group_name": group.name, "status": "no_doors", "ok": False,
+            "message": "Nhóm chưa có cửa thiết bị nào", "devices": [],
+            "members": 0, "ok_count": 0, "failed": 0,
+        }
+    return plan_res["group_results"][0]
 
 
 async def apply_groups_bulk(
@@ -459,11 +1387,16 @@ async def apply_groups_bulk(
     group_ids: list[int] | None = None,
     only_changes: bool = False,
     actor: str = "",
+    device_ids: list[int] | None = None,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    cancel_event: asyncio.Event | None = None,
 ) -> dict:
-    """Apply multiple Access Groups to their target devices.
+    """Apply multiple Access Groups using Device-centric Smart Delta Apply.
 
-    When `only_changes=True` (Apply Changes to Device), skips groups already in `all_applied`
-    state and pushes only `to_be_applied`, `apply_failed`, or `partially_applied` groups.
+    - When `only_changes=True` (Apply Changes to Device), skips groups already in `all_applied`
+      state and uses Smart Delta diff per device to skip unchanged users & send minimal requests.
+    - When `only_changes=False` (Apply All to Device), pushes all selected/active groups using
+      device-centric deduplication (each person processed once per device with union of door rights).
     """
     q = select(AccessGroup).order_by(AccessGroup.id)
     if group_ids:
@@ -489,6 +1422,16 @@ async def apply_groups_bulk(
             if only_changes and skipped_all_applied > 0
             else "Không có nhóm truy cập nào để áp dụng."
         )
+        if progress_cb is not None:
+            progress_cb({
+                "type": "plan_ready",
+                "total_groups": 0,
+                "skipped_all_applied": skipped_all_applied,
+                "total_devices": 0,
+                "total_operations": 0,
+                "devices": [],
+                "current_step": msg,
+            })
         return {
             "ok": True,
             "only_changes": only_changes,
@@ -498,20 +1441,31 @@ async def apply_groups_bulk(
             "applied_partial": 0,
             "applied_failed": 0,
             "skipped_empty": 0,
+            "updated_count": 0,
+            "unchanged_skipped_count": 0,
+            "revoked_count": 0,
+            "failed_count": 0,
+            "cancelled": False,
             "message": msg,
             "results": [],
+            "devices": [],
         }
 
-    results: list[dict] = []
+    plan_res = await _execute_device_centric_apply(
+        db,
+        targets,
+        only_changes=only_changes,
+        device_ids=device_ids,
+        actor=actor,
+        progress_cb=progress_cb,
+        cancel_event=cancel_event,
+    )
+    results = plan_res["group_results"]
     applied_ok = 0
     applied_partial = 0
     applied_failed = 0
     skipped_empty = 0
-    for g in targets:
-        res = await apply_group(db, g.id, actor=actor)
-        if res is None:
-            continue
-        results.append(res)
+    for res in results:
         st = res.get("status")
         if st == "success":
             applied_ok += 1
@@ -519,20 +1473,31 @@ async def apply_groups_bulk(
             applied_partial += 1
         elif st in ("no_doors", "no_members"):
             skipped_empty += 1
+        elif st == "cancelled":
+            pass
         else:
             applied_failed += 1
 
-    ok_overall = applied_failed == 0 and applied_partial == 0
-    mode_lbl = "Apply Changes" if only_changes else "Apply All"
+    cancelled = bool(plan_res.get("cancelled"))
+    ok_overall = (not cancelled) and applied_failed == 0 and applied_partial == 0 and plan_res["failed_count"] == 0
+    mode_lbl = "Apply Changes (Smart Delta)" if only_changes else "Apply All"
     parts = [f"{mode_lbl}: {applied_ok}/{len(targets)} nhóm thành công"]
+    if plan_res["updated_count"]:
+        parts.append(f"{plan_res['updated_count']} cập nhật")
+    if plan_res["unchanged_skipped_count"]:
+        parts.append(f"{plan_res['unchanged_skipped_count']} đã khớp (bỏ qua nhanh)")
+    if plan_res["revoked_count"]:
+        parts.append(f"{plan_res['revoked_count']} thu hồi")
     if applied_partial:
         parts.append(f"{applied_partial} một phần")
     if applied_failed:
         parts.append(f"{applied_failed} lỗi")
     if skipped_empty:
-        parts.append(f"{skipped_empty} nhóm trống cửa/thành viên")
+        parts.append(f"{skipped_empty} nhóm trống")
     if skipped_all_applied:
-        parts.append(f"bỏ qua {skipped_all_applied} nhóm đã All applied")
+        parts.append(f"bỏ qua {skipped_all_applied} nhóm All applied")
+    if cancelled:
+        parts.append("đã dừng theo yêu cầu")
     return {
         "ok": ok_overall,
         "only_changes": only_changes,
@@ -542,8 +1507,14 @@ async def apply_groups_bulk(
         "applied_partial": applied_partial,
         "applied_failed": applied_failed,
         "skipped_empty": skipped_empty,
+        "updated_count": plan_res["updated_count"],
+        "unchanged_skipped_count": plan_res["unchanged_skipped_count"],
+        "revoked_count": plan_res["revoked_count"],
+        "failed_count": plan_res["failed_count"],
+        "cancelled": cancelled,
         "message": " · ".join(parts),
         "results": results,
+        "devices": plan_res["device_results"],
     }
 
 
@@ -999,7 +1970,10 @@ async def rescan_doors_and_reconcile_groups(
                 matched = match_isapi_door_name(raw_name, device_host=dev.host) if raw_name else None
                 if matched:
                     channels_matched_isapi += 1
+                    is_custom = bool(cur.get("custom"))
                     for field in ("code", "name", "room_no", "area"):
+                        if is_custom and field in ("code", "name"):
+                            continue
                         if matched.get(field) != cur.get(field):
                             cur[field] = matched.get(field, "")
                             dev_changed = True

@@ -108,7 +108,15 @@
           <label class="form-check-label small fw-semibold" for="is_active">Kích hoạt nhóm quyền (Active)</label>
         </div>
       </div>
-      <div class="col-12">
+      <div class="col-md-5">
+        <label class="form-label small fw-semibold mb-1">Chế độ khớp thành viên khi đồng bộ từ thiết bị</label>
+        {% set mmode = (group.member_match_mode if group else 'all_doors')|string %}
+        <select id="member_match_mode" class="form-select form-select-sm">
+          <option value="all_doors" {% if mmode != 'any_door' %}selected{% endif %}>Đủ tất cả cửa trong nhóm (Phép giao — mặc định)</option>
+          <option value="any_door" {% if mmode == 'any_door' %}selected{% endif %}>Có bất kỳ cửa nào trong nhóm (Phép hợp — Union)</option>
+        </select>
+      </div>
+      <div class="col-md-7">
         <label class="form-label small fw-semibold mb-1">Mô tả / Bộ phận quản lý</label>
         <input id="description" class="form-control form-control-sm" value="{{ group.description if group and group.description else '' }}" placeholder="VD: [STT 01 | Bộ phận: QC] Mô tả nhóm cửa...">
       </div>
@@ -563,6 +571,7 @@ function collectPayload() {
     description: document.getElementById('description').value.trim(),
     is_active: document.getElementById('is_active').checked,
     plan_template_no: document.getElementById('plan_template_no').value.trim() || '1',
+    member_match_mode: document.getElementById('member_match_mode')?.value || 'all_doors',
     doors: collectDoors(),
     member_ids: Array.from(assignedMemberSet),
   };

@@ -449,6 +449,108 @@ async def read_isapi_door_names(db: AsyncSession, device: Device) -> dict:
     }
 
 
+async def rename_device_door(
+    db: AsyncSession,
+    device: Device,
+    door_no: int,
+    door_name: str,
+    door_code: str | None = None,
+    push_to_device: bool = False,
+) -> dict:
+    """Rename a door channel in Device.door_labels (DB) and optionally push doorName via ISAPI."""
+    try:
+        dno = int(door_no)
+    except (TypeError, ValueError):
+        raise ValueError("Số kênh cửa không hợp lệ")
+    max_ch = device.door_count if device.door_count > 0 else 1
+    if dno < 1 or dno > max_ch:
+        raise ValueError(f"Cửa {dno} không hợp lệ trên {device.name} (1..{max_ch})")
+    clean_name = (door_name or "").strip()[:160]
+    if not clean_name:
+        raise ValueError("Tên cửa không được để trống")
+
+    labels = parse_door_labels(getattr(device, "door_labels", None))
+    key = str(dno)
+    old_entry = dict(labels.get(key) or {"code": "", "name": "", "room_no": "", "area": "", "isapi_door_name": ""})
+    old_name = old_entry.get("name", "")
+    old_display = format_door_label(old_entry, dno)
+
+    new_entry = dict(old_entry)
+    new_entry["name"] = clean_name
+    if door_code is not None:
+        new_entry["code"] = door_code.strip()[:64]
+    new_entry["custom"] = True
+
+    device_push: dict | None = None
+    if push_to_device:
+        if _effective_status(device) == "auth_error":
+            device_push = {
+                "ok": False,
+                "supported": False,
+                "auth_error": True,
+                "message": device.last_error or AUTH_ERROR_MESSAGE,
+            }
+        else:
+            adapter = adapter_for_device(device)
+            try:
+                device_push = await asyncio.wait_for(adapter.set_door_name(dno, clean_name), timeout=15.0)
+            except Exception as e:
+                device_push = {
+                    "ok": False,
+                    "supported": False,
+                    "auth_error": bool(getattr(adapter, "auth_failed", False)),
+                    "message": str(e),
+                }
+            if device_push.get("auth_error") or getattr(adapter, "auth_failed", False):
+                mark_device_auth_error(device)
+            elif device_push.get("ok"):
+                new_entry["isapi_door_name"] = clean_name
+
+    labels[key] = new_entry
+    device.door_labels = dump_door_labels(labels)
+    db.add(device)
+    await db.flush()
+    await db.refresh(device)
+
+    ser = serialize_device(device)
+    new_display = format_door_label(new_entry, dno)
+    door_item = next((x for x in ser["door_label_list"] if x["door_no"] == dno), None)
+    if not door_item:
+        door_item = {
+            "door_no": dno,
+            "code": new_entry.get("code", ""),
+            "name": new_entry.get("name", ""),
+            "room_no": new_entry.get("room_no", ""),
+            "area": new_entry.get("area", ""),
+            "isapi_door_name": new_entry.get("isapi_door_name", ""),
+            "display": new_display,
+        }
+
+    msg = f"Đã đổi tên {device.name} Cửa {dno} thành '{clean_name}'"
+    if push_to_device and device_push:
+        if device_push.get("ok"):
+            msg += " · Đã ghi xuống thiết bị (ISAPI)"
+        else:
+            msg += f" · Lưu DB thành công nhưng chưa ghi được xuống thiết bị: {device_push.get('message', '')}"
+
+    return {
+        "ok": True,
+        "device_id": device.id,
+        "device_name": device.name,
+        "door_no": dno,
+        "old_name": old_name,
+        "old_display": old_display,
+        "new_name": clean_name,
+        "new_display": new_display,
+        "door": door_item,
+        "door_labels": ser["door_labels"],
+        "door_label_list": ser["door_label_list"],
+        "push_to_device": bool(push_to_device),
+        "device_push": device_push,
+        "message": msg,
+    }
+
+
 async def check_device_health() -> dict:
     """Legacy single-device health check based on .env settings (kept for API compatibility)."""
     if not settings.device_host:

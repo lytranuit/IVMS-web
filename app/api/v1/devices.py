@@ -34,6 +34,12 @@ class DoorControlIn(BaseModel):
     cmd: str = "open"
 
 
+class DoorRenameIn(BaseModel):
+    door_name: str
+    door_code: str | None = None
+    push_to_device: bool = False
+
+
 class SyncEventsIn(BaseModel):
     hours: float = 24
 
@@ -267,6 +273,44 @@ async def get_device_doors_status(
     result = await device_service.get_device_door_statuses(device, db=db)
     if result.pop("tripped_auth_error", False):
         await db.commit()
+    return result
+
+
+@router.put("/{device_id}/doors/{door_no}/name", dependencies=[Depends(require_csrf)])
+@router.put("/{device_id}/doors/{door_no}", dependencies=[Depends(require_csrf)])
+async def rename_door(
+    device_id: int, door_no: int, body: DoorRenameIn, request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_role("ADMIN")),
+):
+    device = await device_service.get_device(db, device_id)
+    if device is None:
+        raise HTTPException(status_code=404, detail="Device not found")
+    try:
+        result = await device_service.rename_device_door(
+            db,
+            device,
+            door_no=door_no,
+            door_name=body.door_name,
+            door_code=body.door_code,
+            push_to_device=bool(body.push_to_device),
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    push_note = ""
+    if body.push_to_device and isinstance(result.get("device_push"), dict):
+        dp = result["device_push"]
+        push_note = f" [ISAPI push={'ok' if dp.get('ok') else 'failed'}: {dp.get('message', '')}]"
+    await audit_service.log(
+        db,
+        current_user.username,
+        "DOOR_RENAME",
+        "device",
+        str(device_id),
+        f"{device.name} Cửa {door_no}: '{result['old_display']}' -> '{result['new_display']}'{push_note}",
+        _ip(request),
+    )
+    await db.commit()
     return result
 
 

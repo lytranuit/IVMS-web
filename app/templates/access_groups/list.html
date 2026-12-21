@@ -122,7 +122,7 @@
           <button class="btn btn-sm btn-outline-secondary" type="button" onclick="toggleDevChecks(true)">Chọn tất cả</button>
           <button class="btn btn-sm btn-outline-secondary" type="button" onclick="toggleDevChecks(false)">Bỏ chọn</button>
           <div class="form-check form-check-inline ms-2 mb-0">
-            <input class="form-check-input" type="checkbox" id="chkIncludeTa">
+            <input class="form-check-input" type="checkbox" id="chkIncludeTa" checked>
             <label class="form-check-label small" for="chkIncludeTa">Gom cả thiết bị chấm công T&amp;A (<code>door_count=0</code>) vào cửa của nhóm quyền</label>
           </div>
         </div>
@@ -227,6 +227,10 @@
       {% endif %}
       <button type="button" class="btn btn-outline-secondary ivms-btn" id="btnApplyingStatus" onclick="openApplyingStatusModal()" title="Xem trạng thái & lịch sử Apply xuống thiết bị">
         <i class="bi bi-arrow-down-circle"></i> Applying Status
+      </button>
+      <button type="button" class="btn btn-primary ivms-btn d-none" id="btnLiveJobBadge" onclick="reopenLiveApplyModal()" title="Mở lại bảng theo dõi tiến trình đang chạy">
+        <span class="spinner-border spinner-border-sm" id="liveJobBadgeSpinner"></span>
+        <span id="liveJobBadgeText">Đang Apply 0%</span>
       </button>
       <span class="small text-muted ms-1 d-none" id="selectedCountLabel"></span>
     </div>
@@ -419,6 +423,117 @@
   </div>
 </div>
 
+<!-- Live Applying Progress Modal -->
+<div class="modal fade" id="liveApplyProgressModal" tabindex="-1" data-bs-backdrop="static" aria-hidden="true">
+  <div class="modal-dialog modal-xl modal-dialog-scrollable">
+    <div class="modal-content">
+      <div class="modal-header">
+        <div>
+          <h5 class="modal-title mb-0">
+            <i class="bi bi-speedometer2 text-primary me-1"></i>
+            <span id="liveApplyTitle">Tiến trình đồng bộ xuống thiết bị (Applying Progress)</span>
+          </h5>
+          <div class="small text-muted" id="liveApplySubtitle">Smart Delta Sync · Song song 6 thiết bị</div>
+        </div>
+        <div class="d-flex align-items-center gap-2">
+          <span class="badge bg-primary font-monospace" id="liveApplyElapsed">00:00s</span>
+          <span class="badge bg-info text-dark" id="liveApplyStatusBadge">Đang chạy</span>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div id="liveApplySummaryAlert" class="alert d-none py-2 small mb-3"></div>
+
+        <!-- Progress Bar & Current Step -->
+        <div class="mb-3">
+          <div class="d-flex justify-content-between align-items-center small mb-1">
+            <span class="fw-semibold text-truncate" id="liveApplyStep">Đang khởi tạo...</span>
+            <span class="fw-bold font-monospace ms-2" id="liveApplyPctText">0%</span>
+          </div>
+          <div class="progress" style="height:20px">
+            <div class="progress-bar progress-bar-striped progress-bar-animated bg-primary" id="liveApplyBar" role="progressbar" style="width:0%" aria-valuenow="0" aria-valuemin="0" aria-valuemax="100">0%</div>
+          </div>
+          <div class="small text-muted mt-1" id="liveApplyMeta"></div>
+        </div>
+
+        <!-- 4 KPI Cards -->
+        <div class="row g-2 mb-3">
+          <div class="col-6 col-md-3">
+            <div class="card border-primary-subtle">
+              <div class="card-body py-2 px-3">
+                <div class="small text-muted">Đã cập nhật</div>
+                <div class="fs-4 fw-bold text-primary" id="kpiApplyUpdated">0</div>
+              </div>
+            </div>
+          </div>
+          <div class="col-6 col-md-3">
+            <div class="card border-success-subtle">
+              <div class="card-body py-2 px-3">
+                <div class="small text-muted">Đã khớp (Bỏ qua nhanh)</div>
+                <div class="fs-4 fw-bold text-success" id="kpiApplySkipped">0</div>
+              </div>
+            </div>
+          </div>
+          <div class="col-6 col-md-3">
+            <div class="card border-warning-subtle">
+              <div class="card-body py-2 px-3">
+                <div class="small text-muted">Thu hồi quyền</div>
+                <div class="fs-4 fw-bold text-warning" id="kpiApplyRevoked">0</div>
+              </div>
+            </div>
+          </div>
+          <div class="col-6 col-md-3">
+            <div class="card border-danger-subtle">
+              <div class="card-body py-2 px-3">
+                <div class="small text-muted">Lỗi</div>
+                <div class="fs-4 fw-bold text-danger" id="kpiApplyFailed">0</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Per-Device Progress Table -->
+        <div class="small fw-semibold mb-1"><i class="bi bi-hdd-network me-1"></i> Tiến trình theo từng thiết bị (<span id="liveDevDoneRatio">0/0</span>):</div>
+        <div class="table-responsive mb-3" style="max-height:300px">
+          <table class="table table-sm table-striped align-middle mb-0">
+            <thead>
+              <tr>
+                <th>Thiết bị</th>
+                <th>Trạng thái</th>
+                <th class="text-center">Cập nhật</th>
+                <th class="text-center">Bỏ qua</th>
+                <th class="text-center">Thu hồi</th>
+                <th class="text-center">Lỗi</th>
+                <th class="text-end">Thời gian</th>
+                <th>Chi tiết</th>
+              </tr>
+            </thead>
+            <tbody id="liveApplyDeviceRows">
+              <tr><td colspan="8" class="text-center text-muted py-3">Đang lập kế hoạch theo thiết bị...</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Recent Live Log Stream -->
+        <details id="liveApplyLogsDetails">
+          <summary class="small text-muted" style="cursor:pointer"><i class="bi bi-terminal me-1"></i> Nhật ký chi tiết gần nhất (<span id="liveApplyLogCount">0</span> dòng)</summary>
+          <div class="border rounded p-2 mt-2 font-monospace small bg-body-tertiary" id="liveApplyLogBox" style="max-height:170px;overflow-y:auto"></div>
+        </details>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-outline-danger btn-sm me-auto" id="btnCancelApplyJob" onclick="cancelActiveApplyJob()">
+          <i class="bi bi-stop-circle"></i> Dừng (Cancel)
+        </button>
+        <button type="button" class="btn btn-outline-secondary btn-sm" id="btnMinimizeApplyModal" onclick="minimizeLiveApplyModal()">
+          <i class="bi bi-box-arrow-down-right"></i> Thu gọn chạy nền
+        </button>
+        <button type="button" class="btn btn-primary btn-sm d-none" id="btnCloseApplyModal" onclick="closeAndRefreshAfterApply()">
+          <i class="bi bi-check2-circle"></i> Đóng &amp; Làm mới bảng
+        </button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- Applying Status Modal -->
 <div class="modal fade" id="applyingStatusModal" tabindex="-1" aria-hidden="true">
   <div class="modal-dialog modal-xl modal-dialog-scrollable">
@@ -602,53 +717,271 @@ async function bulkDeleteSelected(){
   }
 }
 
+// -------- Live Progress Background Apply Job --------
+let ACTIVE_APPLY_JOB_ID = null;
+let LIVE_APPLY_POLL_TIMER = null;
+let LIVE_APPLY_FINISHED_NEEDS_REFRESH = false;
+
+function fmtElapsedSec(sec){
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return String(m).padStart(2, '0') + ':' + String(r).padStart(2, '0') + 's';
+}
+
+function renderDeviceJobBadge(st){
+  if(st === 'done') return '<span class="badge bg-success"><i class="bi bi-check2"></i> Hoàn tất</span>';
+  if(st === 'scanning') return '<span class="badge bg-info text-dark"><span class="spinner-border spinner-border-sm me-1" style="width:.6rem;height:.6rem"></span>Đang quét</span>';
+  if(st === 'applying') return '<span class="badge bg-primary"><span class="spinner-border spinner-border-sm me-1" style="width:.6rem;height:.6rem"></span>Đang ghi</span>';
+  if(st === 'failed') return '<span class="badge bg-danger"><i class="bi bi-x-circle"></i> Lỗi</span>';
+  if(st === 'cancelled') return '<span class="badge bg-warning text-dark"><i class="bi bi-stop-circle"></i> Đã dừng</span>';
+  return '<span class="badge bg-secondary">Đang chờ</span>';
+}
+
+function renderLiveApplyJob(job){
+  if(!job) return;
+  ACTIVE_APPLY_JOB_ID = job.job_id;
+  const st = job.status || 'running';
+  const pct = Math.max(0, Math.min(100, parseInt(job.percent || 0, 10)));
+  const isRunning = st === 'running';
+
+  document.getElementById('liveApplyTitle').textContent = job.only_changes
+    ? 'Tiến trình Apply Changes (Smart Delta Sync)'
+    : 'Tiến trình Apply All to Device';
+  document.getElementById('liveApplySubtitle').textContent = job.only_changes
+    ? 'Chỉ đẩy nhân sự có thay đổi quyền/thông tin · Bỏ qua người đã khớp · Song song 6 thiết bị'
+    : 'Đẩy đầy đủ quyền cửa (gộp Device-centric 1 lần/người/thiết bị) · Song song 6 thiết bị';
+  document.getElementById('liveApplyElapsed').textContent = fmtElapsedSec(job.elapsed_seconds);
+
+  const stBadge = document.getElementById('liveApplyStatusBadge');
+  const stMap = {
+    running: ['bg-info text-dark', 'Đang chạy'],
+    completed: ['bg-success', 'Hoàn tất'],
+    partial: ['bg-warning text-dark', 'Hoàn tất một phần'],
+    failed: ['bg-danger', 'Thất bại'],
+    cancelled: ['bg-secondary', 'Đã dừng'],
+  };
+  const [cls, lbl] = stMap[st] || ['bg-secondary', st];
+  stBadge.className = 'badge ' + cls;
+  stBadge.textContent = lbl;
+
+  document.getElementById('liveApplyStep').textContent = job.current_step || '...';
+  document.getElementById('liveApplyPctText').textContent = pct + '%';
+  const bar = document.getElementById('liveApplyBar');
+  bar.style.width = pct + '%';
+  bar.setAttribute('aria-valuenow', String(pct));
+  bar.textContent = pct + '%';
+  bar.className = 'progress-bar ' + (
+    isRunning ? 'progress-bar-striped progress-bar-animated bg-primary'
+    : (st === 'completed' ? 'bg-success' : (st === 'partial' || st === 'cancelled' ? 'bg-warning text-dark' : 'bg-danger'))
+  );
+
+  const metaBits = [
+    'Nhóm: ' + (job.done_groups || 0) + '/' + (job.total_groups || 0),
+    'Thiết bị: ' + (job.done_devices || 0) + '/' + (job.total_devices || 0),
+  ];
+  if(job.skipped_all_applied) metaBits.push('Bỏ qua ' + job.skipped_all_applied + ' nhóm All applied');
+  document.getElementById('liveApplyMeta').textContent = metaBits.join(' · ');
+
+  document.getElementById('kpiApplyUpdated').textContent = String(job.updated_count || 0);
+  document.getElementById('kpiApplySkipped').textContent = String(job.unchanged_skipped_count || 0);
+  document.getElementById('kpiApplyRevoked').textContent = String(job.revoked_count || 0);
+  document.getElementById('kpiApplyFailed').textContent = String(job.failed_count || 0);
+  document.getElementById('liveDevDoneRatio').textContent = (job.done_devices || 0) + '/' + (job.total_devices || 0);
+
+  const devs = job.device_progress || [];
+  const devBody = document.getElementById('liveApplyDeviceRows');
+  if(!devs.length){
+    devBody.innerHTML = '<tr><td colspan="8" class="text-center text-muted py-3">' +
+      esc(isRunning ? 'Đang lập kế hoạch theo thiết bị...' : (job.message || 'Không có thiết bị nào cần đồng bộ')) + '</td></tr>';
+  } else {
+    devBody.innerHTML = devs.map(d =>
+      '<tr>' +
+        '<td class="text-nowrap"><strong>' + esc(d.device_name) + '</strong> <span class="text-muted small">(' + esc(d.host || '') + ')</span></td>' +
+        '<td>' + renderDeviceJobBadge(d.status) + '</td>' +
+        '<td class="text-center fw-semibold text-primary">' + (d.updated || 0) + '</td>' +
+        '<td class="text-center text-success">' + (d.unchanged_skipped || 0) + '</td>' +
+        '<td class="text-center text-warning">' + (d.revoked || 0) + '</td>' +
+        '<td class="text-center ' + ((d.failed || 0) > 0 ? 'text-danger fw-bold' : 'text-muted') + '">' + (d.failed || 0) + '</td>' +
+        '<td class="text-end font-monospace small">' + (d.elapsed_ms ? (d.elapsed_ms + 'ms') : '--') + '</td>' +
+        '<td class="small text-muted">' + esc(d.message || '') + '</td>' +
+      '</tr>'
+    ).join('');
+  }
+
+  const logs = job.recent_logs || [];
+  document.getElementById('liveApplyLogCount').textContent = String(logs.length);
+  const logBox = document.getElementById('liveApplyLogBox');
+  if(logBox){
+    logBox.innerHTML = logs.slice().reverse().map(l => {
+      const c = l.level === 'danger' ? 'text-danger' : (l.level === 'warning' ? 'text-warning' : (l.level === 'success' ? 'text-success' : ''));
+      return '<div class="' + c + '">[' + esc(l.ts) + '] ' + (l.device_name ? ('<strong>' + esc(l.device_name) + '</strong>: ') : '') + esc(l.text) + '</div>';
+    }).join('') || '<div class="text-muted">Chưa có log</div>';
+  }
+
+  // Toolbar floating badge
+  const badgeBtn = document.getElementById('btnLiveJobBadge');
+  const badgeSpinner = document.getElementById('liveJobBadgeSpinner');
+  const badgeText = document.getElementById('liveJobBadgeText');
+  if(badgeBtn){
+    if(isRunning){
+      badgeBtn.classList.remove('d-none', 'btn-success', 'btn-warning', 'btn-danger');
+      badgeBtn.classList.add('btn-primary');
+      if(badgeSpinner) badgeSpinner.classList.remove('d-none');
+      if(badgeText) badgeText.textContent = 'Đang Apply ' + pct + '% (' + (job.done_devices || 0) + '/' + (job.total_devices || 0) + ' TB)';
+    } else {
+      badgeBtn.classList.remove('d-none', 'btn-primary');
+      badgeBtn.classList.add(st === 'completed' ? 'btn-success' : (st === 'failed' ? 'btn-danger' : 'btn-warning'));
+      if(badgeSpinner) badgeSpinner.classList.add('d-none');
+      if(badgeText) badgeText.textContent = lbl + ' (' + (job.updated_count || 0) + ' upd · ' + (job.unchanged_skipped_count || 0) + ' skip)';
+    }
+  }
+
+  // Buttons & Summary Alert
+  const cancelBtn = document.getElementById('btnCancelApplyJob');
+  const minBtn = document.getElementById('btnMinimizeApplyModal');
+  const closeBtn = document.getElementById('btnCloseApplyModal');
+  const sumAlert = document.getElementById('liveApplySummaryAlert');
+  if(isRunning){
+    if(cancelBtn){ cancelBtn.classList.remove('d-none'); cancelBtn.disabled = !!job.cancel_requested; }
+    if(minBtn) minBtn.classList.remove('d-none');
+    if(closeBtn) closeBtn.classList.add('d-none');
+    if(sumAlert) sumAlert.classList.add('d-none');
+  } else {
+    if(cancelBtn) cancelBtn.classList.add('d-none');
+    if(minBtn) minBtn.classList.add('d-none');
+    if(closeBtn) closeBtn.classList.remove('d-none');
+    if(sumAlert && job.message){
+      const aType = st === 'completed' ? 'success' : (st === 'failed' ? 'danger' : 'warning');
+      sumAlert.className = 'alert alert-' + aType + ' py-2 small mb-3';
+      sumAlert.textContent = job.message;
+    }
+    stopLiveApplyPolling();
+    if(!LIVE_APPLY_FINISHED_NEEDS_REFRESH){
+      LIVE_APPLY_FINISHED_NEEDS_REFRESH = true;
+      refreshGroupTableStatuses();
+    }
+  }
+}
+
+function stopLiveApplyPolling(){
+  if(LIVE_APPLY_POLL_TIMER){
+    clearInterval(LIVE_APPLY_POLL_TIMER);
+    LIVE_APPLY_POLL_TIMER = null;
+  }
+}
+
+function startLiveApplyPolling(jobId){
+  stopLiveApplyPolling();
+  LIVE_APPLY_FINISHED_NEEDS_REFRESH = false;
+  ACTIVE_APPLY_JOB_ID = jobId;
+  LIVE_APPLY_POLL_TIMER = setInterval(async () => {
+    if(!ACTIVE_APPLY_JOB_ID) { stopLiveApplyPolling(); return; }
+    try{
+      const job = await api('/api/v1/access-groups/apply-jobs/' + encodeURIComponent(ACTIVE_APPLY_JOB_ID));
+      renderLiveApplyJob(job);
+    }catch(e){
+      stopLiveApplyPolling();
+    }
+  }, 700);
+}
+
+async function startApplyJobUI(groupIds, onlyChanges){
+  try{
+    const job = await api('/api/v1/access-groups/apply-jobs', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({group_ids: groupIds && groupIds.length ? groupIds : null, only_changes: !!onlyChanges}),
+    });
+    renderLiveApplyJob(job);
+    const modal = bootstrap.Modal.getOrCreateInstance(document.getElementById('liveApplyProgressModal'));
+    modal.show();
+    if(job.status === 'running'){
+      startLiveApplyPolling(job.job_id);
+    }
+  }catch(e){
+    showAlert('Lỗi khởi chạy Apply: ' + e.message, 'danger');
+  }
+}
+
+function minimizeLiveApplyModal(){
+  bootstrap.Modal.getOrCreateInstance(document.getElementById('liveApplyProgressModal')).hide();
+}
+
+function reopenLiveApplyModal(){
+  if(!ACTIVE_APPLY_JOB_ID) return;
+  bootstrap.Modal.getOrCreateInstance(document.getElementById('liveApplyProgressModal')).show();
+  api('/api/v1/access-groups/apply-jobs/' + encodeURIComponent(ACTIVE_APPLY_JOB_ID)).then(renderLiveApplyJob).catch(()=>{});
+}
+
+async function cancelActiveApplyJob(){
+  if(!ACTIVE_APPLY_JOB_ID) return;
+  const btn = document.getElementById('btnCancelApplyJob');
+  if(btn) btn.disabled = true;
+  try{
+    const job = await api('/api/v1/access-groups/apply-jobs/' + encodeURIComponent(ACTIVE_APPLY_JOB_ID) + '/cancel', {
+      method: 'POST',
+    });
+    renderLiveApplyJob(job);
+  }catch(e){
+    showAlert('Lỗi dừng tiến trình: ' + e.message, 'warning');
+  }
+}
+
+async function refreshGroupTableStatuses(){
+  try{
+    const groups = await api('/api/v1/access-groups');
+    const byId = {};
+    (groups || []).forEach(g => { byId[g.id] = g; });
+    document.querySelectorAll('#groupTableBody tr[data-id]').forEach(tr => {
+      const gid = parseInt(tr.dataset.id, 10);
+      const g = byId[gid];
+      if(!g) return;
+      tr.dataset.syncStatus = g.sync_status || 'to_be_applied';
+      const tds = tr.querySelectorAll('td');
+      if(tds.length >= 6){
+        tds[5].title = g.last_apply_message || '';
+        tds[5].innerHTML = formatStatusHtml(g.sync_status, g.sync_status_label);
+      }
+    });
+    if(DRAWER_GROUP_ID) loadGroupDetailDrawer(DRAWER_GROUP_ID);
+  }catch(e){}
+}
+
+function closeAndRefreshAfterApply(){
+  bootstrap.Modal.getOrCreateInstance(document.getElementById('liveApplyProgressModal')).hide();
+  refreshGroupTableStatuses();
+}
+
 async function applyAllToDevice(){
   const ids = getSelectedIds();
   const msg = ids.length
-    ? ('Áp dụng ' + ids.length + ' nhóm đang chọn xuống các thiết bị của nhóm? Thao tác này ghi quyền cửa lên thiết bị.')
-    : 'Chưa tick chọn nhóm riêng lẻ. Bạn có muốn áp dụng TOÀN BỘ các Access Group đang kích hoạt xuống thiết bị không?';
+    ? ('Áp dụng ĐẦY ĐỦ ' + ids.length + ' nhóm đang chọn xuống các thiết bị của nhóm? Thao tác này ghi quyền cửa lên thiết bị.')
+    : 'Chưa tick chọn nhóm riêng lẻ. Bạn có muốn áp dụng ĐẦY ĐỦ TOÀN BỘ các Access Group đang kích hoạt xuống thiết bị không?';
   if (!confirm(msg)) return;
-  const btn = document.getElementById('btnApplyAll');
-  const orig = btn ? btn.innerHTML : '';
-  if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Applying...'; }
-  try {
-    const res = await api('/api/v1/access-groups/apply-all', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({group_ids: ids.length ? ids : null}),
-    });
-    showAlert(res.message || 'Đã hoàn tất Apply All', res.ok ? 'success' : 'warning');
-    setTimeout(() => location.reload(), 1200);
-  } catch (e) {
-    showAlert('Lỗi Apply All: ' + e.message, 'danger');
-  }
-  if (btn) { btn.disabled = false; btn.innerHTML = orig; }
+  await startApplyJobUI(ids, false);
 }
 
 async function applyChangesToDevice(){
   const ids = getSelectedIds();
   const msg = ids.length
-    ? ('Chỉ áp dụng các nhóm có thay đổi (To be applied / Apply failed) trong ' + ids.length + ' nhóm đang chọn xuống thiết bị?')
-    : 'Áp dụng tất cả các nhóm có thay đổi chưa đồng bộ (To be applied / Apply failed) xuống thiết bị? Các nhóm All applied sẽ được bỏ qua.';
+    ? ('Chỉ áp dụng các thay đổi (Smart Delta) trong ' + ids.length + ' nhóm đang chọn xuống thiết bị?')
+    : 'Áp dụng các thay đổi chưa đồng bộ (Smart Delta — tự động bỏ qua nhân sự đã khớp) xuống thiết bị?';
   if (!confirm(msg)) return;
-  const btn = document.getElementById('btnApplyChanges');
-  const orig = btn ? btn.innerHTML : '';
-  if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Applying Changes...'; }
-  try {
-    const res = await api('/api/v1/access-groups/apply-changes', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({group_ids: ids.length ? ids : null}),
-    });
-    showAlert(res.message || 'Đã hoàn tất Apply Changes', res.ok ? 'success' : 'warning');
-    if ((res.total_candidates || 0) > 0) {
-      setTimeout(() => location.reload(), 1200);
-    }
-  } catch (e) {
-    showAlert('Lỗi Apply Changes: ' + e.message, 'danger');
-  }
-  if (btn) { btn.disabled = false; btn.innerHTML = orig; }
+  await startApplyJobUI(ids, true);
 }
+
+// Check if an Apply Job is already running in background on page load
+document.addEventListener('DOMContentLoaded', () => {
+  api('/api/v1/access-groups/apply-jobs/active').then(res => {
+    if(res && res.job){
+      renderLiveApplyJob(res.job);
+      if(res.job.status === 'running'){
+        startLiveApplyPolling(res.job.job_id);
+      }
+    }
+  }).catch(() => {});
+});
 
 function openApplyingStatusModal(){
   const modalEl = document.getElementById('applyingStatusModal');
@@ -1094,20 +1427,8 @@ async function quickAddMemberToDrawer(personId) {
 
 async function applyDrawerGroup() {
   if (!DRAWER_GROUP_ID) return;
-  if (!confirm('Áp dụng riêng Access Group này xuống các bộ điều khiển cửa của nhóm?')) return;
-  const btn = document.getElementById('btnDrawerApplyOne');
-  const orig = btn.innerHTML;
-  btn.disabled = true;
-  btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Applying...';
-  try {
-    const res = await api('/api/v1/access-groups/' + DRAWER_GROUP_ID + '/apply', {
-      method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}',
-    });
-    showDrawerAlert(res.message || 'Đã áp dụng', res.ok ? 'success' : 'warning');
-    await loadGroupDetailDrawer(DRAWER_GROUP_ID);
-  } catch (e) { showDrawerAlert('Lỗi Apply: ' + e.message, 'danger'); }
-  btn.disabled = false;
-  btn.innerHTML = orig;
+  if (!confirm('Áp dụng riêng Access Group này (Smart Delta) xuống các bộ điều khiển cửa của nhóm?')) return;
+  await startApplyJobUI([DRAWER_GROUP_ID], true);
 }
 </script>
 {% endblock %}
