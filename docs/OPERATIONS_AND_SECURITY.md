@@ -1,0 +1,153 @@
+# Hướng dẫn Vận hành & Kiến trúc Bảo mật
+
+Tài liệu này hướng dẫn chi tiết cách cấu hình triển khai thực tế, sao lưu/khôi phục, đồng bộ SQL Server, cài đặt đầu đọc vân tay USB, xử lý các sự cố phần cứng Hikvision thường gặp và các lớp bảo mật được áp dụng trong **iVMS-Web**.
+
+---
+
+## Phần 1: Hướng dẫn Vận hành Thực tế
+
+### 1.1. Khai báo danh mục thiết bị & cửa bằng `config/factory_seed.local.json`
+Thay vì nhập tay hàng chục thiết bị trong lần cài đầu tiên, bạn có thể khai báo tập trung qua file seed cục bộ (tệp `*.local.json` đã nằm trong `.gitignore`, tuyệt đối không bị commit lên Git):
+
+1. Sao chép file mẫu:
+   ```powershell
+   Copy-Item config\factory_seed.example.json config\factory_seed.local.json
+   ```
+2. Đảm bảo trong `.env` có dòng:
+   ```ini
+   FACTORY_SEED_FILE=config/factory_seed.local.json
+   ```
+3. Chỉnh sửa `config/factory_seed.local.json` theo cấu trúc chuẩn:
+   - `area_names`: Danh sách các Khu vực hiển thị theo đúng thứ tự mong muốn trên `/devices` và `/doors`.
+   - `dismantled_hosts`: Danh sách IP các bộ điều khiển đã tháo dỡ (nếu có) để bỏ qua khi nạp tự động.
+   - `devices`: Danh sách thiết bị kèm `name`, `host` (ví dụ `192.168.1.201`), `port`, `model`, `serial`, `username`, `password`, `door_count`, `device_type` (`Access Controller` hoặc `T&A Controller`), `area_name`, và `door_labels` ánh xạ từng kênh cửa `1..4` (`code`, `name`, `room_no`, `area`).
+   - `isapi_door_rules`: Quy tắc tùy chọn hỗ trợ chuẩn hóa mã cửa khi chạy `rescan-doors`.
+   - `doors_markdown`: Bảng Markdown mô tả danh mục nhóm cửa mặc định (chỉ nạp khi bảng `access_groups` còn trống).
+4. Khi server khởi động (`start-native.ps1`), hệ thống tự động nạp các thiết bị chưa tồn tại và **mã hóa ngay mật khẩu thiết bị bằng Fernet (`enc:...`)** trong SQLite.
+
+---
+
+### 1.2. Quy trình Sao lưu & Khôi phục Trực tuyến (`/backup`)
+
+Trang **`/backup`** (yêu cầu quyền `ADMIN`) cho phép sao lưu và khôi phục dữ liệu không cần dừng máy chủ thủ công:
+
+- **Sao lưu nóng (Hot Backup)**:
+  - Sử dụng trực tiếp API `sqlite3.backup` trên chế độ WAL để chụp nhất quán toàn bộ file cơ sở dữ liệu ngay khi server đang ghi log sự kiện.
+  - Đóng gói `hikaccess.db`, toàn bộ ảnh khuôn mặt trong `app/static/uploads/faces/` và metadata `manifest.json` thành tệp `.zip` lưu tại thư mục `BACKUP_DIR` (mặc định `backups/`).
+- **Lịch sao lưu tự động hằng ngày**:
+  - Cấu hình `enabled`, giờ/phút chạy (ví dụ `02:00` hằng ngày) và `keep_count` (mặc định giữ 14 bản gần nhất theo `BACKUP_RETENTION_COUNT`).
+  - Nên kết hợp copy định kỳ thư mục `backups/` sang ổ đĩa mạng (NAS) hoặc máy chủ dự phòng khác.
+- **Quy trình khôi phục an toàn (Restore)**:
+  - Có thể chọn khôi phục trực tiếp từ một bản backup trên server (`POST /api/v1/backup/{filename}/restore`) hoặc tải lên tệp `.zip` / `.db` từ máy quản trị (`POST /api/v1/backup/restore-upload`, giới hạn 500 MB).
+  - Trước khi ghi đè dữ liệu hiện tại, hệ thống **tự động thực hiện 3 bước bảo vệ**:
+    1. Kiểm tra an toàn tệp nén (chống **Zip Slip**, giới hạn số tệp & dung lượng giải nén tối đa 2 GB).
+    2. Xác thực toàn vẹn SQLite và kiểm tra đủ các bảng cốt lõi (`users`, `devices`, `persons`, `access_groups`).
+    3. Tự động chụp một bản sao lưu khẩn cấp **`pre_restore_*.zip`** để có thể quay lui ngay lập tức nếu chọn nhầm bản backup.
+
+---
+
+### 1.3. Cấu hình đẩy sự kiện sang Microsoft SQL Server (`/sql-server`)
+
+Module **`/sql-server`** thay thế hoàn toàn chức năng *Apply to Database* của iVMS-4200 với độ ổn định cao hơn:
+
+1. **Thiết lập kết nối**:
+   - Nhập `Host` (ví dụ `192.168.1.100`), `Port` (`1433`), `Database` (ví dụ `HR_Database`), `Username`, `Password`, `Schema` (`dbo`), `Table` (ví dụ `access_events_log`).
+   - Chọn **Driver Preference**: Mặc định `auto` sẽ **ưu tiên pure-TDS `pymssql`** (tránh hoàn toàn lỗi `IM004` của Windows ODBC Driver Manager khi chạy tiến trình nền) và tự động chuyển sang `pyodbc` nếu `pymssql` không khả dụng.
+2. **Ánh xạ 9 cột chuẩn iVMS-4200**:
+   - `employee_no` (`ID`), `event_datetime` (`datetime`), `event_date` (`date`), `event_time` (`time`), `direction` (`status`), `device_name` (`device`), `device_serial` (`deviceno`), `person_name` (`person_name`), `card_no` (`card`).
+   - Dùng nút **Preview SQL** để xem trước câu lệnh `CREATE TABLE` / `INSERT` và nhấn **Test Connection** trước khi bật đồng bộ (`enabled = true`).
+3. **Cơ chế chống trùng, retry & hiệu năng triệu bản ghi**:
+   - Chỉ đẩy các sự kiện có mã nhân viên hợp lệ (khi bật `only_valid_auth`).
+   - Mỗi câu lệnh chèn sử dụng điều kiện **`IF NOT EXISTS`** theo cặp khóa `(ID, datetime)` giúp chạy song song an toàn với lịch sử sẵn có của iVMS-4200 mà không gây trùng dữ liệu.
+   - Sự kiện mới được đẩy theo lô (`BATCH_COMMIT_SIZE = 50`). Nếu SQL Server mất kết nối tạm thời, sự kiện vẫn nằm an toàn trong hàng đợi SQLite (`sql_synced = 0`) và tự động đẩy bù khi kết nối phục hồi (hoặc bấm **Sync Now**).
+   - Hệ thống tự tạo các **Partial Index** (`ix_access_events_sql_pending`, `ix_access_events_sql_errors`) giúp thống kê hàng đợi trên bảng có hàng triệu sự kiện phản hồi dưới **`15 ms`**.
+
+---
+
+### 1.4. Cài đặt Cầu nối Đầu đọc Vân tay USB `DS-K1F820-F` trên máy trạm
+
+Do trình duyệt web không thể gọi trực tiếp thiết bị USB qua SDK C/C++ của Hikvision, dự án cung cấp công cụ cầu nối cục bộ [`tools/dsk1f820_local_bridge.py`](../tools/dsk1f820_local_bridge.py) chạy ngay trên máy trạm Windows nơi cắm đầu đọc USB `DS-K1F820-F`:
+
+1. Sao chép thư viện SDK **`FPModule_SDK.dll`** của Hikvision (phải **khớp kiến trúc 64-bit hoặc 32-bit** với bản Python trên máy trạm) vào thư mục:
+   ```text
+   drivers\dsk1f820f\FPModule_SDK.dll
+   ```
+   *(Hoặc khai báo biến môi trường `HIK_FP_SDK_DLL` trỏ tới đường dẫn đầy đủ của file DLL.)*
+2. Cắm đầu đọc USB `DS-K1F820-F` và chạy cầu nối trên máy trạm:
+   ```powershell
+   .\venv\Scripts\python.exe tools\dsk1f820_local_bridge.py
+   ```
+   Bridge sẽ lắng nghe nội bộ tại `http://127.0.0.1:18820` (bật sẵn CORS cho trình duyệt).
+3. Trên giao diện Web iVMS-Web: mở **Persons → Add / Edit → Credential → Fingerprint (+)** → chọn chế độ **`Local (DS_K1F820_F)`** → nhấn **Start** và đặt ngón tay lên cảm biến.
+4. *(Thay thế không cần đầu đọc USB)*: Bạn luôn có thể chọn chế độ **Card Reader / Network Device** để quét vân tay trực tiếp qua các thiết bị Hikvision có cảm biến vân tay trong LAN (`CaptureFingerPrint`), hoặc kéo toàn bộ 10 slot vân tay có sẵn từ thiết bị về bằng nút **Pull from Device**.
+
+---
+
+### 1.5. Xử lý Sự cố Thường gặp (Troubleshooting)
+
+#### A. Thiết bị báo trạng thái `Auth Error (401 Circuit Breaker)`
+- **Nguyên nhân**: Mật khẩu ISAPI cấu hình trong iVMS-Web không khớp với thiết bị. Bộ điều khiển Hikvision (đặc biệt dòng `DS-K2604T`) sẽ tự động khóa tài khoản `admin` trong **30 phút** nếu nhận quá ~5–7 request HTTP 401 liên tiếp.
+- **Cơ chế bảo vệ**: Ngay sau **1 lần** nhận HTTP `401`, hệ thống lập tức ngắt các request tiếp theo, đặt `status='auth_error'` và loại thiết bị khỏi vòng lặp polling/status nền.
+- **Cách khắc phục**:
+  1. Kiểm tra lại mật khẩu đăng nhập web của thiết bị (nếu thiết bị đã bị khóa từ trước bởi phần mềm khác, chờ hết thời gian khóa hoặc khởi động lại nhẹ theo quy trình nội bộ).
+  2. Vào **Devices → Edit** thiết bị đó → nhập mật khẩu chính xác → nhấn **Save**. Hệ thống sẽ tự động gỡ trạng thái `auth_error` và kết nối lại.
+
+#### B. Cảnh báo `deployExceedMax` khi chạy song song với iVMS-4200
+- **Nguyên nhân**: Nhiều bộ điều khiển Hikvision (như `DS-K2604T`) chỉ cho phép **1 phiên `AlertStream` duy nhất** tại một thời điểm. Nếu một máy khác đang mở iVMS-4200 desktop và giữ phiên stream này, thiết bị sẽ trả lỗi `deployExceedMax`.
+- **Cơ chế tự xử lý**: Hệ thống tự động nhận diện lỗi `deployExceedMax`, đánh dấu thiết bị ở chế độ `slot_busy` và kích hoạt **`Fast-Poll 5s`** (truy vấn `POST /ISAPI/AccessControl/AcsEvent?format=json` không chiếm slot stream), đồng thời thử mở lại `AlertStream` mỗi 90–120 giây. Toàn bộ sự kiện vẫn được thu nhận đầy đủ trong vòng 5 giây và đẩy sang SQL Server bình thường.
+- **Lưu ý khi dừng server**: Luôn dùng `.\stop-native.ps1` thay vì kill nóng từ Task Manager để tiến trình đóng socket `AlertStream` bằng gói TCP `FIN` sạch, tránh thiết bị giữ slot treo thêm nhiều phút.
+
+#### C. Máy khác trong mạng LAN không truy cập được cổng `8000`
+1. Kiểm tra trong `.env` đã đặt `HOST=0.0.0.0` và `PORT=8000`.
+2. Nhấp đúp `enable-lan-firewall.bat` (chấp nhận quyền Administrator / UAC) để tạo rule Windows Firewall cho phép inbound TCP `8000`.
+3. Kiểm tra bằng PowerShell trên máy chủ:
+   ```powershell
+   Get-NetTCPConnection -LocalPort 8000 -State Listen
+   Invoke-WebRequest -Uri "http://127.0.0.1:8000/login" -UseBasicParsing
+   ```
+
+#### D. Bộ điều khiển `DS-K2604T` (`uIP/0.9`) bị reset kết nối khi đồng bộ người dùng / thẻ
+- **Nguyên nhân**: Stack TCP nhúng `uIP/0.9` trên firmware cũ dễ gửi TCP `RST` nếu HTTP client tách header và JSON/XML body thành 2 gói ghi riêng.
+- **Cơ chế tự xử lý**: `HikvisionAdapter` tự phát hiện lỗi ngắt kết nối và tự động chuyển sang chế độ **HTTP/1.1 Single-Write** (gửi toàn bộ request trong 1 lần `write()` duy nhất) cho các lần gọi sau trên cùng thiết bị.
+
+---
+
+## Phần 2: Kiến trúc Bảo mật & Hardening
+
+### 2.1. Mã hóa Mật khẩu At-Rest (Fernet) & Bảo vệ Dữ liệu Sinh trắc học
+- Mật khẩu kết nối thiết bị (`devices.password`) và mật khẩu SQL Server (`third_party_db_configs.password_encrypted`) được mã hóa đối xứng bằng **Fernet (`AES-128-CBC + HMAC-SHA256`)** với tiền tố `enc:`.
+- Khóa mã hóa lấy từ `ENCRYPTION_KEY` (hoặc tự động dẫn xuất SHA-256 từ `SECRET_KEY` nếu `ENCRYPTION_KEY` để trống).
+- Khi khởi động, `_migrate_plaintext_secrets` tự động mã hóa bất kỳ bản ghi plaintext cũ nào trong DB.
+- API serialization **không bao giờ** trả về mật khẩu thiết bị/SQL Server (chỉ trả cờ `has_password: true`) và **không bao giờ** trả về dữ liệu sinh trắc học thô (`template_data` của vân tay — chỉ trả `has_template`, `finger_no`, `template_size`).
+- Mật khẩu tài khoản quản trị Web được băm bằng **`bcrypt`**.
+
+### 2.2. Phân quyền theo Vai trò (RBAC)
+
+| Vai trò | Phạm vi quyền hạn |
+|---|---|
+| **`ADMIN`** | Toàn quyền hệ thống: quản lý thiết bị, điều khiển cửa từ xa, quản lý Access Group & Apply xuống thiết bị, quản lý Nhân sự, cấu hình SQL Server, Sao lưu & Khôi phục, tạo/thu hồi API Key, xem Audit Log |
+| **`HR`** | Quản lý Nhân sự (tạo/sửa/xóa trên DB, nhập/xuất CSV, ảnh khuôn mặt, thẻ từ, vân tay, đồng bộ nhân sự xuống thiết bị, gọi `provision-person` / `revoke-person`); xem thiết bị, trạng thái cửa, sự kiện và nhóm quyền |
+| **`VIEWER`** | Chỉ đọc (`GET`): xem Dashboard, danh sách thiết bị, trạng thái cửa, danh sách nhân sự, nhóm quyền, tra cứu/xuất sự kiện ra vào |
+
+### 2.3. Bảo vệ CSRF (Double-Submit Cookie)
+- Mọi phiên đăng nhập trình duyệt (`access_token` lưu trong cookie `HttpOnly`, `SameSite=Lax`) được cấp kèm cookie `csrf_token`.
+- Tất cả các request làm thay đổi dữ liệu (`POST`, `PUT`, `PATCH`, `DELETE`) từ trình duyệt bắt buộc gửi header `X-CSRF-Token` khớp hằng-thời-gian (`hmac.compare_digest`) với cookie `csrf_token`, nếu thiếu hoặc sai sẽ trả về **`403 Forbidden`**.
+- Các lời gọi API stateless sử dụng **`X-API-Key`** hoặc **`Authorization: Bearer ...`** được miễn kiểm tra CSRF một cách an toàn.
+
+### 2.4. Bảo vệ Webhook Thiết bị (`/api/v1/events/hikvision-push`)
+- Mặc định `WEBHOOK_ALLOWED_DEVICE_IPS_ONLY=true`: Chỉ chấp nhận đẩy sự kiện từ địa chỉ IP nguồn trùng với `Device.host` của một thiết bị đang hoạt động (`is_active=True`) trong DB. Mọi IP lạ bị từ chối bằng **`403 Forbidden`**.
+- Hỗ trợ xác thực bổ sung qua header **`X-Webhook-Token`** khớp với biến `WEBHOOK_SECRET` (sử dụng `hmac.compare_digest`), và kiểm tra chữ ký `X-Event-Signature` (`HMAC-SHA256`) nếu cấu hình `DEVICE_SECRET`.
+
+### 2.5. Rate Limiting, Security Headers & An toàn File Upload
+- **Brute-force Login Rate Limiter**: Giới hạn số lần đăng nhập sai theo IP trên cả `/login` (Web) và `/api/v1/auth/login` (API), cấu hình qua `LOGIN_RATE_LIMIT_MAX_ATTEMPTS` (mặc định 10) và `LOGIN_RATE_LIMIT_WINDOW_SECONDS` (mặc định 300 giây). Khi vượt ngưỡng trả về **`429 Too Many Requests`** kèm header `Retry-After`.
+- **HTTP Security Headers**: Middleware tự động gắn `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy: camera=(self), microphone=(), geolocation=()`.
+- **Upload ảnh khuôn mặt an toàn**: Kiểm tra **Magic Bytes** thực sự của tệp (chỉ chấp nhận JPEG `\xff\xd8\xff`, PNG `\x89PNG`, WEBP `RIFF...WEBP`), giới hạn dung lượng `5 MB`, và đổi tên tệp sang `face_<uuid>.<ext>` (không bao giờ dùng tên tệp do client gửi lên).
+
+### 2.6. Checklist An toàn trước khi Commit / Push Git
+1. **Không bao giờ track các file chứa thông tin nội bộ**: Kiểm tra `git status` để chắc chắn `.env`, `config/factory_seed.local.json`, `hikaccess.db*`, `backups/`, `logs/`, `app/static/uploads/` đều đang bị bỏ qua bởi `.gitignore`.
+2. **Không hardcode dữ liệu nhạy cảm** vào mã nguồn hay tài liệu (không chứa IP thực tế của nhà máy, mật khẩu, chuỗi serial thiết bị thật, tên cơ sở dữ liệu thật hay đường dẫn cá nhân).
+3. **Chạy bộ kiểm thử hồi quy bảo mật** trước khi push:
+   ```powershell
+   .\venv\Scripts\python.exe -m pytest tests/test_security_hardening.py -v
+   ```
+   Bài test `test_zero_hardcoded_secrets_in_git_tracked_files` sẽ tự động quét toàn bộ tệp được Git quản lý để đảm bảo **`0` rò rỉ**.
