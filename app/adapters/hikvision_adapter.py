@@ -348,6 +348,8 @@ class HikvisionAdapter(DeviceAdapter):
         self._nonce_retry_delay: float = 0.2
         self._prefer_single_write: bool = False
         self._fp_needs_card_reader: bool = False
+        self._online_readers_cache: set[int] | None = None
+        self._online_readers_checked: bool = False
 
     def __repr__(self) -> str:
         # Never expose credentials in repr/logs
@@ -1715,6 +1717,84 @@ class HikvisionAdapter(DeviceAdapter):
                 pass
         return entries, total_st
 
+    @staticmethod
+    def _extract_online_reader_ids(raw_readers: Any) -> set[int]:
+        """Extract 1-based online card reader IDs from AcsWorkStatus.cardReaderOnlineStatus."""
+        vals = _coerce_status_array(raw_readers)
+        if not vals:
+            return set()
+        is_bitmap = (
+            any(isinstance(x, bool) for x in vals)
+            or any(x == 0 for x in vals)
+            or (
+                len(vals) > 1
+                and len(set(vals)) < len(vals)
+                and all(x in (0, 1) for x in vals)
+            )
+        )
+        if is_bitmap:
+            return {idx + 1 for idx, val in enumerate(vals) if bool(val)}
+        return {int(x) for x in vals if int(x) >= 1}
+
+    @staticmethod
+    def _filter_readers_by_online(
+        readers: list[int],
+        online_readers: set[int] | None,
+        max_reader: int,
+    ) -> list[int]:
+        """Keep only online RS-485 readers per door on multi-door controllers (e.g. DS-K2604T [1,3,5,7]).
+
+        If a requested door has no online readers reported (or AcsWorkStatus is unavailable),
+        keeps that door's original requested reader pair so failures are still detected and reported.
+        """
+        if not online_readers or max_reader < 2 or len(readers) <= 1:
+            return readers
+        by_door: dict[int, list[int]] = {}
+        for r in readers:
+            dno = (r + 1) // 2
+            by_door.setdefault(dno, []).append(r)
+        filtered: list[int] = []
+        for dno in sorted(by_door.keys()):
+            d_readers = by_door[dno]
+            d_online = [r for r in d_readers if r in online_readers]
+            filtered.extend(d_online if d_online else d_readers)
+        return sorted(set(filtered))
+
+    async def get_online_card_readers(self) -> set[int] | None:
+        """Read and cache online card reader IDs from AcsWorkStatus (read-only, 1 GET per adapter)."""
+        if self._online_readers_checked:
+            return self._online_readers_cache
+        if self.auth_failed:
+            return None
+        self._online_readers_checked = True
+        try:
+            st, text = await self._request(
+                "GET",
+                "/ISAPI/AccessControl/AcsWorkStatus?format=json",
+                timeout=min(self.timeout, 5.0),
+            )
+            if st != 200 or not text:
+                return None
+            payload = self._safe_json(text)
+            if not isinstance(payload, dict):
+                payload = _parse_acs_work_status_xml(text)
+            if not isinstance(payload, dict):
+                return None
+            node = (
+                payload.get("AcsWorkStatus")
+                if isinstance(payload.get("AcsWorkStatus"), dict)
+                else payload
+            )
+            if "cardReaderOnlineStatus" not in node:
+                return None
+            online = self._extract_online_reader_ids(node.get("cardReaderOnlineStatus"))
+            if online:
+                self._online_readers_cache = online
+                return online
+        except Exception as e:
+            logger.debug("get_online_card_readers %s failed: %s", self.host, e)
+        return None
+
     async def push_user_fingerprint(
         self,
         employee_no: str,
@@ -1745,6 +1825,13 @@ class HikvisionAdapter(DeviceAdapter):
             readers = [1]
         if not readers:
             readers = [1]
+
+        # Avoid pushing to unwired/offline RS-485 readers (e.g. even readers 2,4,6,8 on DS-K2604T)
+        if max_reader >= 2 and len(readers) > 1:
+            online_readers = await self.get_online_card_readers()
+            if self.auth_failed:
+                return {"ok": False, "skipped": False, "message": "HTTP 401: Lỗi xác thực thiết bị"}
+            readers = self._filter_readers_by_online(readers, online_readers, max_reader)
 
         allowed_types = caps.get("finger_types") or ["normalFP"]
         ftype = str(finger_type or "normalFP").strip()

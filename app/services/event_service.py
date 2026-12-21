@@ -18,31 +18,49 @@ from app.models.person import Person, PersonCard
 
 logger = logging.getLogger("hik-access")
 
-# Common Hikvision AccessControl major/minor codes
+# Common Hikvision AccessControl major/minor codes (aligned with HCNetSDK / ISAPI MAJOR_EVENT=5)
 EVENT_LABELS: dict[tuple[int, int], str] = {
     (5, 1): "Thẻ hợp lệ / Mở cửa",
     (5, 2): "Thẻ + mật khẩu hợp lệ",
-    (5, 4): "Thẻ + vân tay hợp lệ",
-    (5, 6): "Thẻ + khuôn mặt hợp lệ",
+    (5, 3): "Sai mật khẩu thẻ",
+    (5, 4): "Hết thời gian nhập mật khẩu",
+    (5, 5): "Quá số lần nhập mật khẩu",
+    (5, 6): "Không có quyền mở cửa (thiếu quyền cửa)",
+    (5, 7): "Ngoài khung giờ cho phép",
+    (5, 8): "Thẻ / tài khoản đã hết hạn",
+    (5, 9): "Thẻ chưa đăng ký / Không hợp lệ",
+    (5, 10): "Lỗi chống quay vòng (Anti-passback)",
+    (5, 11): "Cửa liên động chưa đóng",
     (5, 21): "Cửa mở",
     (5, 22): "Cửa đóng",
-    (5, 23): "Cửa mở quá lâu",
-    (5, 27): "Xác thực hợp lệ",
+    (5, 23): "Nhấn nút mở cửa (Exit)",
+    (5, 24): "Nhả nút mở cửa (Exit)",
+    (5, 25): "Cánh cửa mở",
+    (5, 26): "Cánh cửa đóng",
+    (5, 27): "Mở cửa bất thường",
+    (5, 28): "Cửa mở quá thời gian",
+    (5, 37): "Từ chối truy cập (không có quyền)",
     (5, 38): "Xác thực thành công / Mở cửa",
-    (5, 39): "Xác thực thất bại",
-    (5, 40): "Xác thực thất bại (hết hiệu lực)",
-    (5, 41): "Từ chối truy cập",
+    (5, 39): "Vân tay không khớp (Xác thực thất bại)",
+    (5, 40): "Thẻ + vân tay hợp lệ",
+    (5, 41): "Thẻ + vân tay thất bại",
+    (5, 42): "Thẻ + vân tay hết thời gian",
+    (5, 43): "Thẻ + vân tay + mật khẩu hợp lệ",
+    (5, 44): "Thẻ + vân tay + mật khẩu thất bại",
+    (5, 46): "Vân tay + mật khẩu hợp lệ",
+    (5, 47): "Vân tay + mật khẩu thất bại",
+    (5, 49): "Không tồn tại vân tay trên đầu đọc",
     (5, 75): "Xác thực khuôn mặt thành công",
     (5, 76): "Xác thực khuôn mặt thất bại",
-    (5, 77): "Xác thực thẻ thất bại",
-    (5, 37): "Từ chối truy cập (không có quyền)",
+    (5, 77): "Mã NV + vân tay hợp lệ",
+    (5, 78): "Mã NV + vân tay thất bại",
     (3, 1028): "Thay đổi cấu hình thiết bị",
     (3, 1049): "Đăng nhập từ xa",
     (3, 1050): "Đăng xuất từ xa",
 }
 
-GRANTED_MINORS = {1, 2, 4, 5, 6, 7, 8, 27, 38, 75}
-DENIED_MINORS = {37, 39, 40, 41, 76, 77, 78, 79}
+GRANTED_MINORS = {1, 2, 38, 40, 43, 46, 75, 77}
+DENIED_MINORS = {3, 4, 5, 6, 7, 8, 9, 10, 11, 37, 39, 41, 42, 44, 45, 47, 48, 49, 76, 78, 79}
 
 MAJOR_LABELS = {
     1: "Báo động",
@@ -66,9 +84,12 @@ def label_for(major: int | None, minor: int | None) -> str:
 
 def event_kind(major: int | None, minor: int | None) -> str:
     try:
+        mj = int(major) if major is not None else 5
         mn = int(minor or 0)
     except (TypeError, ValueError):
-        mn = 0
+        return "EVENT"
+    if mj != 5:
+        return "EVENT"
     if mn in GRANTED_MINORS:
         return "ACCESS_GRANTED"
     if mn in DENIED_MINORS:

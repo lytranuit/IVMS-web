@@ -42,24 +42,24 @@ _poll_stop_event: asyncio.Event | None = None
 
 
 def _ensure_safe_tempdir() -> str:
-    """Ensure TEMP/TMP/tempfile.tempdir points to a persistent, existing directory.
+    """Ensure TEMP/TMP/tempfile.tempdir points to a persistent, existing, writable directory.
 
-    Prevents WinError 3 in tempfile/UploadFile when the process was spawned from
-    an ephemeral shell whose TEMP path (e.g. acp-temp) was deleted after exit.
+    Prevents WinError 3 / PermissionError in tempfile/UploadFile when spawned from an
+    ephemeral shell (e.g. acp-temp) or under NT AUTHORITY\\SYSTEM (systemprofile).
     """
-    def _is_ephemeral_or_missing(path_str: str | None) -> bool:
+    def _is_ephemeral_or_unusable(path_str: str | None) -> bool:
         if not path_str or not path_str.strip():
             return True
         low = path_str.replace("/", "\\").lower()
-        if "acp-temp" in low or "\\orca\\" in low:
+        if "acp-temp" in low or "\\orca\\" in low or "systemprofile" in low:
             return True
         return not os.path.isdir(path_str)
 
     current_tmp = os.environ.get("TEMP") or os.environ.get("TMP") or tempfile.tempdir
-    if not _is_ephemeral_or_missing(current_tmp):
+    if not _is_ephemeral_or_unusable(current_tmp):
         try:
             actual = tempfile.gettempdir()
-            if not _is_ephemeral_or_missing(actual):
+            if not _is_ephemeral_or_unusable(actual):
                 return actual
         except Exception:
             pass
@@ -67,7 +67,7 @@ def _ensure_safe_tempdir() -> str:
     project_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     candidates: list[str] = []
     local_app_data = os.environ.get("LOCALAPPDATA")
-    if local_app_data:
+    if local_app_data and "systemprofile" not in local_app_data.replace("/", "\\").lower():
         candidates.append(os.path.join(local_app_data, "Temp"))
     candidates.append(os.path.join(project_dir, "logs", "tmp"))
 

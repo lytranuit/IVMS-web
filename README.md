@@ -158,6 +158,10 @@ IVMS-web/
 ├── start-usb-bridge.bat     # Tiện ích 1-click chạy riêng USB Bridge 127.0.0.1:18820 trên máy trạm nhân sự khác trong LAN
 ├── stop-native.bat          # Nhấp đúp để dừng server an toàn trên Windows (bỏ qua ExecutionPolicy)
 ├── stop-native.ps1          # Script PowerShell dừng server mềm (gửi TCP FIN giải phóng AlertStream)
+├── enable-autostart.bat     # Nhấp đúp (1-click UAC) để đăng ký Windows Scheduled Task tự khởi động khi mở máy
+├── enable-autostart.ps1     # Script PowerShell tạo Scheduled Task `iVMS-Web-AutoStart` (SYSTEM, AtStartup + AtLogOn)
+├── disable-autostart.bat    # Nhấp đúp (1-click UAC) để gỡ bỏ tự khởi động cùng Windows
+├── disable-autostart.ps1    # Script PowerShell xóa Scheduled Task `iVMS-Web-AutoStart`
 └── enable-lan-firewall.bat  # Mở cổng TCP 8000 trên Windows Defender Firewall cho mạng LAN
 ```
 
@@ -205,6 +209,8 @@ Copy-Item config\factory_seed.example.json config\factory_seed.local.json
 | **Khởi chạy (PowerShell)** | `.\start-native.ps1` | Tự đọc `HOST`/`PORT` từ `.env`, tách tiến trình nền (`logs\server.pid`), chờ health check HTTP 200 |
 | **Dừng server an toàn** | Nhấp đúp `stop-native.bat` hoặc `.\stop-native.ps1` | Thực hiện graceful shutdown trước để đóng socket `AlertStream` sạch bằng TCP FIN, tránh treo slot trên thiết bị |
 | **Mở cổng mạng LAN** | Nhấp đúp `enable-lan-firewall.bat` (chấp nhận UAC) | Tạo Windows Firewall Inbound Rule `Hik Access System LAN (TCP 8000)` cho phép các máy trong LAN truy cập Web UI & API |
+| **Bật tự khởi động cùng Windows** | Nhấp đúp `enable-autostart.bat` (chấp nhận UAC) | Đăng ký Scheduled Task `iVMS-Web-AutoStart` chạy dưới quyền `NT AUTHORITY\SYSTEM` (`AtStartup` trễ 15s + `AtLogOn` dự phòng, không cần đăng nhập Windows) |
+| **Tắt tự khởi động cùng Windows** | Nhấp đúp `disable-autostart.bat` (chấp nhận UAC) | Gỡ bỏ sạch Scheduled Task `iVMS-Web-AutoStart` khỏi Windows Task Scheduler |
 
 Sau khi khởi động thành công:
 - **Đăng nhập cục bộ**: `http://localhost:8000/login`

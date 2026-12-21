@@ -77,7 +77,23 @@ Dự án đã **đóng gói sẵn bộ SDK chính hãng Hikvision `FPModule_SDK`
 
 ---
 
-### 1.5. Xử lý Sự cố Thường gặp (Troubleshooting)
+### 1.5. Tự động khởi chạy cùng Windows (Windows Task Scheduler)
+
+Trên máy chủ triển khai chính, có thể bật chế độ tự động khởi động **iVMS-Web** ngay khi bật nguồn máy tính (không cần đăng nhập màn hình khóa / Remote Desktop):
+
+1. **Bật tự động khởi động (1-click)**:
+   - Nhấp đúp **`enable-autostart.bat`** (hoặc chạy `.\enable-autostart.ps1` bằng PowerShell) và chấp nhận quyền Administrator (UAC).
+   - Script sẽ tự đăng ký Windows Scheduled Task tên **`iVMS-Web-AutoStart`** với cấu hình tối ưu cho máy chủ:
+     - **Trigger**: `AtStartup` (độ trễ `PT15S` 15 giây để card mạng LAN khởi tạo xong IP) + `AtLogOn` (dự phòng an toàn — `start-native.ps1` tự kiểm tra `logs\server.pid` và cổng lắng nghe nên không chạy trùng tiến trình).
+     - **Principal**: `NT AUTHORITY\SYSTEM` với `RunLevel = Highest` (không đòi lưu mật khẩu tài khoản Windows, không bị gián đoạn khi đổi mật khẩu).
+     - **Settings**: `AllowStartIfOnBatteries`, `DontStopIfGoingOnBatteries`, `StartWhenAvailable`, `ExecutionTimeLimit = PT0S` (không tự dừng sau 72 giờ), `MultipleInstances = IgnoreNew`.
+     - **TEMP/TMP an toàn**: Khi chạy dưới `SYSTEM`, `start-native.ps1` tự động tạo và trỏ `TEMP`/`TMP` vào thư mục `logs\tmp` ngay trong thư mục ứng dụng.
+2. **Gỡ bỏ tự động khởi động (1-click)**:
+   - Nhấp đúp **`disable-autostart.bat`** (chấp nhận UAC) để xóa sạch task `iVMS-Web-AutoStart`.
+
+---
+
+### 1.6. Xử lý Sự cố Thường gặp (Troubleshooting)
 
 #### A. Thiết bị báo trạng thái `Auth Error (401 Circuit Breaker)`
 - **Nguyên nhân**: Mật khẩu ISAPI cấu hình trong iVMS-Web không khớp với thiết bị. Bộ điều khiển Hikvision (đặc biệt dòng `DS-K2604T`) sẽ tự động khóa tài khoản `admin` trong **30 phút** nếu nhận quá ~5–7 request HTTP 401 liên tiếp.

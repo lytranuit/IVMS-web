@@ -40,25 +40,64 @@ if (Test-Path $PidFile) {
     }
 }
 
-# Sanitize TEMP / TMP so detached server never inherits an ephemeral agent/shell temp dir
-# (e.g. acp-temp/orca) that gets deleted when the launching shell exits.
-$userTemp = [System.Environment]::GetEnvironmentVariable("TEMP", "User")
-if (-not $userTemp -or $userTemp -match '(?i)acp-temp|\\orca\\') {
-    if ($env:LOCALAPPDATA) {
-        $userTemp = Join-Path $env:LOCALAPPDATA "Temp"
-    } else {
-        $userTemp = Join-Path $LogDir "tmp"
+# Secondary idempotency guard (e.g. AtStartup + AtLogOn overlap before server.pid is written)
+$existingListener = Get-NetTCPConnection -LocalPort $BindPort -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($existingListener -and $existingListener.OwningProcess -gt 0) {
+    $existingPid = [int]$existingListener.OwningProcess
+    $existingPid | Out-File -Encoding ascii $PidFile
+    Write-Host "Server dang chay san tren cong $BindPort (PID $existingPid): http://localhost:$BindPort" -ForegroundColor Yellow
+    exit 0
+}
+
+# Sanitize TEMP / TMP so detached server never inherits an ephemeral shell temp dir
+# (e.g. acp-temp/orca) or an inaccessible systemprofile Temp when running as NT AUTHORITY\SYSTEM at boot.
+$AppTempDir = Join-Path $LogDir "tmp"
+$isSystemAccount = $false
+try {
+    $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+    if ($identity -and $identity.User -and $identity.User.Value -eq "S-1-5-18") {
+        $isSystemAccount = $true
+    }
+} catch { }
+
+function Test-WritableDir([string]$DirPath) {
+    if (-not $DirPath) { return $false }
+    try {
+        if (-not (Test-Path -LiteralPath $DirPath)) {
+            New-Item -ItemType Directory -Force -Path $DirPath -ErrorAction Stop | Out-Null
+        }
+        $probe = Join-Path $DirPath (".probe_" + [Guid]::NewGuid().ToString("N"))
+        [System.IO.File]::WriteAllText($probe, "ok")
+        Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue
+        return $true
+    } catch {
+        return $false
     }
 }
-if (-not $env:TEMP -or (-not (Test-Path -LiteralPath $env:TEMP)) -or ($env:TEMP -match '(?i)acp-temp|\\orca\\')) {
-    $env:TEMP = $userTemp
-}
-if (-not $env:TMP -or (-not (Test-Path -LiteralPath $env:TMP)) -or ($env:TMP -match '(?i)acp-temp|\\orca\\')) {
-    $env:TMP = $env:TEMP
-}
-New-Item -ItemType Directory -Force -Path $env:TEMP | Out-Null
-if ($env:TMP -ne $env:TEMP) {
-    New-Item -ItemType Directory -Force -Path $env:TMP | Out-Null
+
+if ($isSystemAccount) {
+    New-Item -ItemType Directory -Force -Path $AppTempDir | Out-Null
+    $env:TEMP = $AppTempDir
+    $env:TMP = $AppTempDir
+} else {
+    $userTemp = [System.Environment]::GetEnvironmentVariable("TEMP", "User")
+    if (-not $userTemp -or $userTemp -match '(?i)acp-temp|\\orca\\|systemprofile') {
+        if ($env:LOCALAPPDATA -and ($env:LOCALAPPDATA -notmatch '(?i)systemprofile')) {
+            $userTemp = Join-Path $env:LOCALAPPDATA "Temp"
+        } else {
+            $userTemp = $AppTempDir
+        }
+    }
+    if (-not $env:TEMP -or ($env:TEMP -match '(?i)acp-temp|\\orca\\|systemprofile') -or (-not (Test-WritableDir $env:TEMP))) {
+        $env:TEMP = if (Test-WritableDir $userTemp) { $userTemp } else { $AppTempDir }
+    }
+    if (-not $env:TMP -or ($env:TMP -match '(?i)acp-temp|\\orca\\|systemprofile') -or (-not (Test-WritableDir $env:TMP))) {
+        $env:TMP = $env:TEMP
+    }
+    New-Item -ItemType Directory -Force -Path $env:TEMP | Out-Null
+    if ($env:TMP -ne $env:TEMP) {
+        New-Item -ItemType Directory -Force -Path $env:TMP | Out-Null
+    }
 }
 
 # Spawn via WMI Win32_Process.Create so the server is detached from any
