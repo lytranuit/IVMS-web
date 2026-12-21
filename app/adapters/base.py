@@ -39,7 +39,7 @@ class DeviceAdapter(ABC):
                              validity_start: str | None = None, validity_end: str | None = None) -> bool:
         return False
 
-    async def set_card(self, employee_number: str, card_number: str) -> bool:
+    async def set_card(self, employee_number: str, card_number: str, *args, **kwargs) -> bool:
         return False
 
     async def upload_face(self, employee_number: str, image_bytes: bytes = b"", face_url: str | None = None) -> bool:

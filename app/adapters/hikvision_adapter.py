@@ -1638,6 +1638,83 @@ class HikvisionAdapter(DeviceAdapter):
 
         return [by_fno[k] for k in sorted(by_fno.keys())]
 
+    def _parse_fp_status_response(self, text: str) -> tuple[list[dict[str, Any]], int | None]:
+        """Parse Hikvision FingerPrintStatus from JSON or XML into normalized reader entries."""
+        entries: list[dict[str, Any]] = []
+        total_st: int | None = None
+
+        data = self._safe_json(text)
+        if isinstance(data, dict):
+            fp_st = data.get("FingerPrintStatus", data)
+            if isinstance(fp_st, dict):
+                raw_total = fp_st.get("totalStatus")
+                if raw_total is not None and str(raw_total).strip() != "":
+                    try:
+                        total_st = int(raw_total)
+                    except (TypeError, ValueError):
+                        total_st = None
+                raw_list = fp_st.get("StatusList")
+                if isinstance(raw_list, dict):
+                    raw_list = [raw_list]
+                if isinstance(raw_list, list):
+                    for s in raw_list:
+                        if not isinstance(s, dict):
+                            continue
+                        raw_id = s.get("id")
+                        rid: int | None = None
+                        if raw_id is not None and str(raw_id).strip() != "":
+                            try:
+                                rid = int(raw_id)
+                            except (TypeError, ValueError):
+                                rid = None
+                        try:
+                            recv_st = int(s.get("cardReaderRecvStatus", 0) or 0)
+                        except (TypeError, ValueError):
+                            recv_st = 0
+                        entries.append({
+                            "id": rid,
+                            "recv_status": recv_st,
+                            "error_msg": str(s.get("errorMsg") or "").strip(),
+                        })
+            return entries, total_st
+
+        if text and "<" in text:
+            try:
+                root = ET.fromstring(text)
+                for el in root.iter():
+                    tag = el.tag.split("}")[-1] if "}" in el.tag else el.tag
+                    if tag == "totalStatus" and el.text and el.text.strip():
+                        try:
+                            total_st = int(el.text.strip())
+                        except (TypeError, ValueError):
+                            pass
+                    elif tag == "StatusList":
+                        for ch in list(el):
+                            row: dict[str, str] = {}
+                            for sub in list(ch):
+                                stg = sub.tag.split("}")[-1] if "}" in sub.tag else sub.tag
+                                row[stg] = (sub.text or "").strip()
+                            if not row:
+                                continue
+                            rid = None
+                            if row.get("id"):
+                                try:
+                                    rid = int(row["id"])
+                                except (TypeError, ValueError):
+                                    rid = None
+                            try:
+                                recv_st = int(row.get("cardReaderRecvStatus") or 0)
+                            except (TypeError, ValueError):
+                                recv_st = 0
+                            entries.append({
+                                "id": rid,
+                                "recv_status": recv_st,
+                                "error_msg": str(row.get("errorMsg") or "").strip(),
+                            })
+            except Exception:
+                pass
+        return entries, total_st
+
     async def push_user_fingerprint(
         self,
         employee_no: str,
@@ -1686,11 +1763,17 @@ class HikvisionAdapter(DeviceAdapter):
             }
         }
 
+        door_readers: dict[int, list[int]] = {}
+        for r in readers:
+            dno = (r + 1) // 2 if max_reader >= 2 else 1
+            door_readers.setdefault(dno, []).append(r)
+
         endpoints = [
             "/ISAPI/AccessControl/FingerPrint/SetUp?format=json",
             "/ISAPI/AccessControl/FingerPrintDownload?format=json",
         ]
         last_msg = "Không đẩy được vân tay"
+        status_fail_msg: str | None = None
         for ep in endpoints:
             if self.auth_failed:
                 return {"ok": False, "skipped": False, "message": "HTTP 401"}
@@ -1710,24 +1793,54 @@ class HikvisionAdapter(DeviceAdapter):
                 last_msg = f"HTTP {st}: notSupport"
                 continue
             if _is_ok_response(st, text):
-                data = self._safe_json(text) or {}
-                fp_st = data.get("FingerPrintStatus", data) if isinstance(data, dict) else {}
-                total_st = fp_st.get("totalStatus") if isinstance(fp_st, dict) else None
-                status_list = fp_st.get("StatusList") if isinstance(fp_st, dict) else None
-                if isinstance(status_list, list) and status_list:
-                    ok_readers = [s for s in status_list if int(s.get("cardReaderRecvStatus", 0) or 0) == 1]
-                    if ok_readers or total_st == 1:
+                status_entries, total_st = self._parse_fp_status_response(text or "")
+                if status_entries:
+                    status_by_id = {
+                        e["id"]: e for e in status_entries if e.get("id") is not None
+                    }
+                    ok_all = [e for e in status_entries if e["recv_status"] == 1]
+                    if status_by_id:
+                        failed_doors: list[str] = []
+                        for dno in sorted(door_readers.keys()):
+                            d_readers = door_readers[dno]
+                            reported = [status_by_id[r] for r in d_readers if r in status_by_id]
+                            if any(e["recv_status"] == 1 for e in reported):
+                                continue
+                            if not reported and total_st == 1 and ok_all:
+                                continue
+                            r_label = ",".join(f"R{r}" for r in d_readers)
+                            if reported:
+                                detail = ", ".join(
+                                    f"R{e['id']}:{e['error_msg']}({e['recv_status']})"
+                                    if e["error_msg"] and e["error_msg"].lower() != "ok"
+                                    else f"R{e['id']}:{e['recv_status']}"
+                                    for e in reported
+                                )
+                            else:
+                                detail = "không có phản hồi từ đầu đọc"
+                            failed_doors.append(f"Cửa {dno} ({r_label}) không nhận được vân tay: {detail}")
+                        if not failed_doors:
+                            return {"ok": True, "skipped": False, "message": f"Đã đẩy vân tay #{fno} (readers={readers})"}
+                        status_fail_msg = "; ".join(failed_doors)
+                        last_msg = status_fail_msg
+                        continue
+                    if ok_all or total_st == 1:
                         return {"ok": True, "skipped": False, "message": f"Đã đẩy vân tay #{fno} (readers={readers})"}
                     err_msgs = ", ".join(
-                        f"R{s.get('id')}:{s.get('errorMsg') or s.get('cardReaderRecvStatus')}"
-                        for s in status_list
+                        f"R{e.get('id')}:{e.get('error_msg') or e.get('recv_status')}"
+                        for e in status_entries
                     )
-                    last_msg = f"Reader status: {err_msgs}"
+                    status_fail_msg = f"Reader status: {err_msgs}"
+                    last_msg = status_fail_msg
+                    continue
+                if total_st is not None and total_st == 0:
+                    status_fail_msg = f"Thiết bị trả về totalStatus=0 (readers={readers})"
+                    last_msg = status_fail_msg
                     continue
                 return {"ok": True, "skipped": False, "message": f"Đã đẩy vân tay #{fno}"}
             last_msg = f"HTTP {st}: {(text or '')[:160]}"
 
-        return {"ok": False, "skipped": False, "message": last_msg}
+        return {"ok": False, "skipped": False, "message": status_fail_msg or last_msg}
 
     async def get_right_plan_template(self, template_no: int) -> dict | None:
         try:
@@ -1921,34 +2034,147 @@ class HikvisionAdapter(DeviceAdapter):
             logger.warning("Delete person %s on %s error: %s", employee_number, self.host, e)
         return False
 
-    async def set_card(self, employee_number: str, card_number: str, card_type: str = "normalCard",
-                       full_name: str | None = None, validity_start: str | None = None,
-                       validity_end: str | None = None) -> bool:
+    @staticmethod
+    def _is_endpoint_unsupported(status: int, text: str) -> bool:
+        if status in (404, 405, 501):
+            return True
+        low = (text or "").lower()
+        return any(
+            tok in low
+            for tok in ("notsupport", "badurl", "invalidoperation", "methodnotallowed")
+        )
+
+    async def set_card(
+        self,
+        employee_number: str,
+        card_number: str,
+        card_type: str = "normalCard",
+        full_name: str | None = None,
+        validity_start: str | None = None,
+        validity_end: str | None = None,
+        *,
+        door_rights: list[int] | None = None,
+        right_plan: dict[int, str] | None = None,
+        plan_template_no: str = "1",
+        pin: str | None = None,
+        gender: str | None = None,
+    ) -> bool:
         try:
             caps = await self.get_card_capabilities()
+            if self.auth_failed:
+                return False
             if caps["supported"]:
+                emp_no = str(employee_number)[:32]
+                card_no = str(card_number)
                 body = {"CardInfo": {
-                    "employeeNo": str(employee_number)[:32],
-                    "cardNo": str(card_number),
+                    "employeeNo": emp_no,
+                    "cardNo": card_no,
                     "cardType": card_type or "normalCard",
                 }}
+
+                # 1) Prefer CardInfo/SetUp (upsert): creates or updates card without ever touching UserInfo.doorRight
                 status, text = await self._request(
-                    "POST", "/ISAPI/AccessControl/CardInfo/Record?format=json",
+                    "PUT", "/ISAPI/AccessControl/CardInfo/SetUp?format=json",
                     content=body, headers={"Content-Type": "application/json"},
                 )
                 if _is_ok_response(status, text):
                     self.last_error = None
-                    logger.info("Set card %s for %s on %s", card_number, employee_number, self.host)
+                    logger.info("Set card %s (SetUp) for %s on %s", card_no, emp_no, self.host)
                     return True
-                self.last_error = f"HTTP {status}: {(text or '')[:200]}"
-                logger.warning("CardInfo/Record %s for %s on %s: HTTP %s - %s",
-                               card_number, employee_number, self.host, status, text[:300])
                 if self.auth_failed:
+                    self.last_error = f"HTTP {status}: {(text or '')[:200]}"
                     return False
-            # Fallback: firmware that only accepts cardNo inside UserInfo
+
+                if self._is_endpoint_unsupported(status, text):
+                    # 2) Fallback to CardInfo/Record when firmware does not implement SetUp
+                    status, text = await self._request(
+                        "POST", "/ISAPI/AccessControl/CardInfo/Record?format=json",
+                        content=body, headers={"Content-Type": "application/json"},
+                    )
+                    if _is_ok_response(status, text):
+                        self.last_error = None
+                        logger.info("Set card %s (Record) for %s on %s", card_no, emp_no, self.host)
+                        return True
+                    if self.auth_failed:
+                        self.last_error = f"HTTP {status}: {(text or '')[:200]}"
+                        return False
+
+                    low_rec = (text or "").lower()
+                    already_exists = (
+                        ("cardnoalreadyexist" in low_rec or "alreadyexist" in low_rec)
+                        and "belongtoother" not in low_rec
+                    )
+                    if already_exists:
+                        # 3) Card already exists -> update via CardInfo/Modify (never UserInfo/Modify!)
+                        m_status, m_text = await self._request(
+                            "PUT", "/ISAPI/AccessControl/CardInfo/Modify?format=json",
+                            content=body, headers={"Content-Type": "application/json"},
+                        )
+                        if _is_ok_response(m_status, m_text):
+                            self.last_error = None
+                            logger.info("Set card %s (Modify) for %s on %s", card_no, emp_no, self.host)
+                            return True
+                        if self.auth_failed:
+                            self.last_error = f"HTTP {m_status}: {(m_text or '')[:200]}"
+                            return False
+                        if self._is_endpoint_unsupported(m_status, m_text):
+                            # Firmware lacks both SetUp & Modify; verify card already belongs to this employee
+                            s_status, s_text = await self._request(
+                                "POST", "/ISAPI/AccessControl/CardInfo/Search?format=json",
+                                content={
+                                    "CardInfoSearchCond": {
+                                        "searchID": "chk_" + uuid.uuid4().hex[:10],
+                                        "searchResultPosition": 0,
+                                        "maxResults": 30,
+                                        "EmployeeNoList": [{"employeeNo": emp_no}],
+                                    }
+                                },
+                                headers={"Content-Type": "application/json"},
+                            )
+                            if s_status == 200 and s_text:
+                                s_data = self._safe_json(s_text) or {}
+                                s_node = s_data.get("CardInfoSearch", s_data)
+                                s_cards = s_node.get("CardInfo", []) or []
+                                if isinstance(s_cards, dict):
+                                    s_cards = [s_cards]
+                                if any(
+                                    str(c.get("cardNo") or "") == card_no
+                                    and str(c.get("employeeNo") or "") == emp_no
+                                    for c in s_cards if isinstance(c, dict)
+                                ):
+                                    self.last_error = None
+                                    logger.info(
+                                        "Card %s already assigned to %s on %s (verified via Search)",
+                                        card_no, emp_no, self.host,
+                                    )
+                                    return True
+                        self.last_error = f"HTTP {m_status}: {(m_text or '')[:200]}"
+                        logger.warning(
+                            "CardInfo/Modify %s for %s on %s failed: HTTP %s - %s",
+                            card_no, emp_no, self.host, m_status, (m_text or "")[:300],
+                        )
+                        return False
+
+                # Never fall through to UserInfo/Modify when CardInfo API is supported
+                self.last_error = f"HTTP {status}: {(text or '')[:200]}"
+                logger.warning(
+                    "CardInfo set_card %s for %s on %s failed: HTTP %s - %s",
+                    card_no, emp_no, self.host, status, (text or "")[:300],
+                )
+                return False
+
+            # Legacy fallback: firmware without CardInfo API that only accepts cardNo inside UserInfo
             body = self._user_info_body(
-                employee_number, full_name or employee_number, card_number=card_number,
-                validity_start=validity_start, validity_end=validity_end,
+                employee_number,
+                full_name or employee_number,
+                card_number=card_number,
+                validity_start=validity_start,
+                validity_end=validity_end,
+                door_rights=door_rights,
+                right_plan=right_plan,
+                plan_template_no=plan_template_no,
+                pin=pin,
+                gender=gender,
             )
             status, text = await self._request(
                 "PUT", "/ISAPI/AccessControl/UserInfo/Modify?format=json",

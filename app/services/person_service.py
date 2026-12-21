@@ -854,6 +854,8 @@ async def push_person_to_device(db: AsyncSession, person: Person, device: Device
                 card_ok = await adapter.set_card(
                     person.employee_no, card.card_no, card.card_type or "normalCard",
                     full_name=person.full_name, validity_start=v_start, validity_end=v_end,
+                    door_rights=door_rights, right_plan=plan_map, plan_template_no=default_plan,
+                    pin=person.pin, gender=person.gender,
                 )
                 cmsg = f"card {card.card_no} {'synced' if card_ok else 'failed'}"
             except Exception as e:
@@ -995,6 +997,8 @@ async def _push_person_snapshot_to_device(
                 card_ok = await adapter.set_card(
                     emp_no, card_no, card_type or "normalCard",
                     full_name=full_name, validity_start=v_start, validity_end=v_end,
+                    door_rights=door_rights, right_plan=plan_map, plan_template_no=default_plan,
+                    pin=pin, gender=gender,
                 )
                 cmsg = f"card {card_no} {'synced' if card_ok else 'failed'}"
             except Exception as e:

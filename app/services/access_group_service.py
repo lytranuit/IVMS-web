@@ -583,6 +583,8 @@ async def _push_full_snapshot_with_adapter(
                 card_ok = await adapter.set_card(
                     emp_no, card_no, card_type or "normalCard",
                     full_name=full_name, validity_start=v_start, validity_end=v_end,
+                    door_rights=door_rights, right_plan=plan_map, plan_template_no=default_plan,
+                    pin=pin, gender=gender,
                 )
                 cmsg = f"card {card_no} {'synced' if card_ok else 'failed'}"
                 if not card_ok:
