@@ -152,7 +152,90 @@ Thu hồi nhanh toàn bộ quyền ra vào của nhân sự khi nghỉ việc ho
 
 ---
 
-### 2.3. Đồng bộ riêng 1 nhân sự xuống thiết bị — `POST /api/v1/persons/{id}/sync-devices`
+### 2.3. Áp dụng Delta phân quyền cửa từ hệ thống Trình ký / ChangeRequest — `POST /api/v1/integrations/apply-access-changes`
+**Vai trò yêu cầu**: `ADMIN` hoặc `HR` (hỗ trợ `X-API-Key` miễn CSRF)
+
+Endpoint tích hợp chuyên dụng cho hệ thống trình ký điện tử / phê duyệt phiếu thay đổi quyền cửa (`ChangeRequest`). Trong **1 lời gọi duy nhất**, hệ thống:
+1. Chuẩn hóa `employee_no` (tự động khớp `7` ↔ `00000007`), tự tạo nhân sự mới khi `grant: true` và `auto_create_person: true`, hoặc bỏ qua an toàn khi `grant: false` cho nhân sự chưa tồn tại (idempotent 100%).
+2. Tra cứu Access Group theo thứ tự ưu tiên `access_group_id` → `stt` (`[STT N ...]`) → `access_group_name`.
+3. Cập nhật **delta** thành viên (`grant: true` thêm vào nhóm, `grant: false` gỡ khỏi nhóm) mà **không ghi đè** các thành viên khác.
+4. Khi `sync_to_devices: true`, **chỉ đẩy/thu hồi đúng các `(nhân sự, thiết bị)` bị ảnh hưởng** với quyền cửa hợp (`union`) từ toàn bộ Access Group đang hoạt động — không đẩy lại hàng trăm thành viên không đổi khác! Chạy tuần tự trên từng mạch điều khiển và song song tối đa 6 mạch khác nhau.
+
+#### Request Body
+```json
+{
+  "request_ref": "CR-2026-0042",
+  "sync_to_devices": true,
+  "auto_create_person": true,
+  "changes": [
+    {
+      "employee_no": "7",
+      "full_name": "Nguyen Van A",
+      "stt": 1,
+      "access_group_id": null,
+      "access_group_name": null,
+      "grant": true
+    },
+    {
+      "employee_no": "00000462",
+      "full_name": "Tran Thi B",
+      "stt": 2,
+      "grant": false
+    }
+  ]
+}
+```
+
+#### Response (`200 OK`)
+```json
+{
+  "ok": true,
+  "request_ref": "CR-2026-0042",
+  "summary": {
+    "total_changes": 2,
+    "persons_created": 0,
+    "memberships_added": 1,
+    "memberships_removed": 1,
+    "memberships_unchanged": 0,
+    "devices_targeted": 1,
+    "device_ops_succeeded": 2,
+    "device_ops_failed": 0
+  },
+  "changes": [
+    {
+      "employee_no_input": "7",
+      "employee_no": "00000007",
+      "person_id": 1,
+      "person_created": false,
+      "access_group_id": 1,
+      "access_group_name": "Main Entrance",
+      "stt": 1,
+      "grant": true,
+      "action": "added",
+      "membership_changed": true
+    }
+  ],
+  "device_results": [
+    {
+      "employee_no": "00000007",
+      "person_id": 1,
+      "device_id": 13,
+      "device_name": "AC.CTRL.1",
+      "operation": "upsert_rights",
+      "doors": [1, 2],
+      "ok": true,
+      "message": "OK"
+    }
+  ],
+  "message": "Đã áp dụng 2 thay đổi, đồng bộ 2/2 tác vụ thiết bị thành công"
+}
+```
+
+> **Kiểm tra trạng thái phía client**: Kiểm tra `ok === true` (`device_ops_failed === 0`). Nếu có thiết bị tạm thời offline (`ok === false`), client có thể retry nguyên request cũ — hệ thống tự động đẩy lại đúng các thiết bị bị ảnh hưởng một cách **idempotent**.
+
+---
+
+### 2.4. Đồng bộ riêng 1 nhân sự xuống thiết bị — `POST /api/v1/persons/{id}/sync-devices`
 **Vai trò yêu cầu**: `ADMIN` hoặc `HR`
 
 *(Alias tương đương: `POST /api/v1/persons/{id}/sync`)*

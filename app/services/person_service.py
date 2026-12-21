@@ -1011,9 +1011,10 @@ async def sync_person_to_devices(
         return None
     rights = await get_person_device_rights(db, person_id)
     devices: list[Device] = []
-    if device_ids:
-        result = await db.execute(select(Device).where(Device.id.in_(device_ids)))
-        devices = list(result.scalars().all())
+    if device_ids is not None:
+        if device_ids:
+            result = await db.execute(select(Device).where(Device.id.in_(device_ids)))
+            devices = list(result.scalars().all())
     elif rights:
         result = await db.execute(select(Device).where(Device.id.in_(list(rights.keys()))))
         devices = list(result.scalars().all())
@@ -1077,6 +1078,7 @@ async def sync_person_to_devices(
             rev_devs = list((await db.execute(select(Device).where(Device.id.in_(rev_ids)))).scalars().all())
             revoked_results = await _revoke_snapshot_on_devices(db, person, snap, rev_devs)
 
+    revoke_failures = sum(1 for r in revoked_results if not r.get("ok"))
     if devices:
         if total_failures == 0:
             person.sync_status = "synced"
@@ -1102,15 +1104,23 @@ async def sync_person_to_devices(
             status=summary_status,
             message=person.sync_message,
         ))
+    elif revoked_results:
+        person.sync_status = "synced" if revoke_failures == 0 else "partial"
+        person.sync_message = (
+            "Đã thu hồi trên " + ", ".join(r["device_name"] for r in revoked_results)
+            if revoke_failures == 0
+            else f"Thu hồi lỗi trên {revoke_failures}/{len(revoked_results)} thiết bị"
+        )
     await db.flush()
+    ok_overall = (total_failures == 0) and (revoke_failures == 0)
     return {
         "person_id": person.id,
         "employee_no": person.employee_no,
         "devices": device_results,
         "revoked_devices": revoked_results,
-        "ok": total_failures == 0,
+        "ok": ok_overall,
         "synced": len(devices) - sum(1 for r in device_results if r["failures"]),
-        "failed": sum(1 for r in device_results if r["failures"]),
+        "failed": sum(1 for r in device_results if r["failures"]) + revoke_failures,
         "skipped": total_skipped,
         "message": person.sync_message or "Hoàn tất",
     }

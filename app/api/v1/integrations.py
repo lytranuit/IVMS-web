@@ -1,4 +1,7 @@
+import asyncio
+import re
 import socket
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -10,15 +13,17 @@ from app.core.config import settings
 from app.core.csrf import require_csrf
 from app.core.database import get_db
 from app.core.deps import require_role
-from app.models.access_group import AccessGroup, AccessGroupDoor
+from app.models.access_group import AccessGroup, AccessGroupDoor, AccessGroupMember
 from app.models.device import Device
-from app.models.person import PersonCard
+from app.models.person import Person, PersonCard
 from app.models.person_folder import PersonFolder
+from app.models.person_sync_log import PersonSyncLog
 from app.models.user import User
 from app.services import (
     access_group_service,
     api_key_service,
     audit_service,
+    device_service,
     folder_service,
     person_service,
 )
@@ -63,6 +68,22 @@ class RevokePersonIn(BaseModel):
     remove_from_groups: bool = True
     delete_on_devices: bool = True
     device_ids: list[int] | None = None
+
+
+class AccessChangeItemIn(BaseModel):
+    employee_no: str
+    full_name: str | None = None
+    stt: int | None = None
+    access_group_id: int | None = None
+    access_group_name: str | None = None
+    grant: bool = True
+
+
+class ApplyAccessChangesIn(BaseModel):
+    request_ref: str | None = None
+    sync_to_devices: bool = True
+    auto_create_person: bool = True
+    changes: list[AccessChangeItemIn]
 
 
 def _ip(request: Request) -> str | None:
@@ -118,6 +139,7 @@ async def get_network_info(
         "swagger_url": f"{base_url}/docs",
         "provision_url": f"{base_url}/api/v1/integrations/provision-person",
         "revoke_url": f"{base_url}/api/v1/integrations/revoke-person",
+        "apply_access_changes_url": f"{base_url}/api/v1/integrations/apply-access-changes",
     }
 
 
@@ -442,3 +464,510 @@ async def revoke_person(
     )
     await db.commit()
     return res
+
+
+def _extract_group_stt(group: AccessGroup) -> int | None:
+    desc = group.description or ""
+    m = re.match(r"^\s*\[STT\s+0*(\d+)(?:\s|\||\])", desc)
+    return int(m.group(1)) if m else None
+
+
+async def _find_person_by_macc(db: AsyncSession, raw_emp: str) -> Person | None:
+    """Lookup Person by exact employee_no, then 8-digit zero-padded, then stripped leading zeros."""
+    candidates = [raw_emp]
+    if raw_emp.isdigit():
+        padded = raw_emp.zfill(8)
+        if padded not in candidates:
+            candidates.append(padded)
+        stripped = raw_emp.lstrip("0") or "0"
+        if stripped not in candidates:
+            candidates.append(stripped)
+    for cand in candidates:
+        p = await person_service.get_by_employee_no(db, cand)
+        if p is not None:
+            return p
+    return None
+
+
+@router.post("/apply-access-changes", dependencies=[Depends(require_csrf)])
+async def apply_access_changes(
+    body: ApplyAccessChangesIn,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_role(*WRITE_ROLES)),
+):
+    """Delta access-rights integration endpoint (e.g. Esign / ChangeRequest approval):
+
+    1. Resolves each change row (MACC normalization + AccessGroup lookup by id/stt/name).
+    2. Applies delta membership add/remove without overwriting other members in the group.
+    3. When sync_to_devices=True, pushes/revokes ONLY the affected (person, device) pairs
+       with full UNION doorRight across active groups, sequential per device and parallel across devices.
+    """
+    req_ref = (body.request_ref or "").strip() or None
+    items = list(body.changes or [])
+
+    if not items:
+        return {
+            "ok": True,
+            "request_ref": req_ref,
+            "summary": {
+                "total_changes": 0,
+                "persons_created": 0,
+                "memberships_added": 0,
+                "memberships_removed": 0,
+                "memberships_unchanged": 0,
+                "devices_targeted": 0,
+                "device_ops_succeeded": 0,
+                "device_ops_failed": 0,
+            },
+            "changes": [],
+            "device_results": [],
+            "message": "Không có thay đổi nào để áp dụng",
+        }
+
+    # 1. Load AccessGroups & doors upfront and validate ALL rows before writing anything
+    all_groups = list((await db.execute(select(AccessGroup))).scalars().all())
+    group_by_id: dict[int, AccessGroup] = {g.id: g for g in all_groups}
+    group_by_lower_name: dict[str, AccessGroup] = {g.name.strip().lower(): g for g in all_groups}
+    group_by_stt: dict[int, AccessGroup] = {}
+    group_stt_map: dict[int, int | None] = {}
+    for g in all_groups:
+        stt_val = _extract_group_stt(g)
+        group_stt_map[g.id] = stt_val
+        if stt_val is not None and stt_val not in group_by_stt:
+            group_by_stt[stt_val] = g
+
+    door_rows = list((await db.execute(
+        select(AccessGroupDoor.access_group_id, AccessGroupDoor.device_id)
+    )).all())
+    group_device_ids: dict[int, set[int]] = {}
+    for gid, did in door_rows:
+        group_device_ids.setdefault(int(gid), set()).add(int(did))
+
+    validated_rows: list[tuple[int, AccessChangeItemIn, str, AccessGroup, int | None]] = []
+    for idx, item in enumerate(items, start=1):
+        raw_emp = (item.employee_no or "").strip()[:32]
+        if not raw_emp:
+            raise HTTPException(status_code=400, detail=f"Dòng #{idx}: employee_no là bắt buộc")
+
+        grp: AccessGroup | None = None
+        if item.access_group_id is not None:
+            grp = group_by_id.get(int(item.access_group_id))
+        elif item.stt is not None:
+            grp = group_by_stt.get(int(item.stt)) or group_by_id.get(int(item.stt))
+        elif item.access_group_name and item.access_group_name.strip():
+            grp = group_by_lower_name.get(item.access_group_name.strip().lower())
+
+        if grp is None:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Dòng #{idx}: không tìm thấy AccessGroup phù hợp "
+                    f"(access_group_id={item.access_group_id}, stt={item.stt}, "
+                    f"access_group_name={item.access_group_name!r})"
+                ),
+            )
+        resolved_stt = group_stt_map.get(grp.id) if group_stt_map.get(grp.id) is not None else item.stt
+        validated_rows.append((idx, item, raw_emp, grp, resolved_stt))
+
+    # 2. Apply person resolution & delta membership updates in DB
+    initial_group_sync_status: dict[int, str] = {
+        g.id: access_group_service.resolve_sync_status(g) for g in all_groups
+    }
+    persons_cache: dict[str, Person] = {}
+    persons_by_id: dict[int, Person] = {}
+    touched_devices_by_person: dict[int, set[int]] = {}
+    touched_groups: dict[int, AccessGroup] = {}
+    group_membership_changed: dict[int, bool] = {}
+
+    persons_created = 0
+    memberships_added = 0
+    memberships_removed = 0
+    memberships_unchanged = 0
+    change_outputs: list[dict[str, Any]] = []
+
+    for idx, item, raw_emp, grp, resolved_stt in validated_rows:
+        person = persons_cache.get(raw_emp)
+        if person is None:
+            person = await _find_person_by_macc(db, raw_emp)
+            if person is not None:
+                persons_cache[raw_emp] = person
+                persons_cache[person.employee_no] = person
+
+        person_created = False
+        if person is None:
+            if item.grant:
+                if not body.auto_create_person:
+                    raise HTTPException(
+                        status_code=404,
+                        detail=f"Dòng #{idx}: nhân sự employee_no='{raw_emp}' chưa tồn tại trong hệ thống",
+                    )
+                norm_emp = raw_emp.zfill(8) if (raw_emp.isdigit() and len(raw_emp) < 8) else raw_emp
+                full_name = (item.full_name or "").strip()[:128] or f"NV {norm_emp}"
+                person = await person_service.create_person(
+                    db,
+                    {"employee_no": norm_emp, "full_name": full_name, "status": "active"},
+                )
+                persons_cache[raw_emp] = person
+                persons_cache[person.employee_no] = person
+                person_created = True
+                persons_created += 1
+            else:
+                norm_emp = raw_emp.zfill(8) if (raw_emp.isdigit() and len(raw_emp) < 8) else raw_emp
+                memberships_unchanged += 1
+                change_outputs.append({
+                    "employee_no_input": raw_emp,
+                    "employee_no": norm_emp,
+                    "person_id": None,
+                    "person_created": False,
+                    "access_group_id": grp.id,
+                    "access_group_name": grp.name,
+                    "stt": resolved_stt,
+                    "grant": False,
+                    "action": "noop_person_not_found",
+                    "membership_changed": False,
+                })
+                continue
+        else:
+            if item.grant and person.status == "inactive":
+                person.status = "active"
+
+        persons_by_id[person.id] = person
+        touched_groups[grp.id] = grp
+
+        existing_mem = (await db.execute(
+            select(AccessGroupMember).where(
+                AccessGroupMember.access_group_id == grp.id,
+                AccessGroupMember.person_id == person.id,
+            )
+        )).scalar_one_or_none()
+
+        membership_changed = False
+        if item.grant:
+            if existing_mem is None:
+                db.add(AccessGroupMember(access_group_id=grp.id, person_id=person.id))
+                action_str = "added"
+                membership_changed = True
+                memberships_added += 1
+            else:
+                action_str = "already_member"
+                memberships_unchanged += 1
+        else:
+            if existing_mem is not None:
+                await db.delete(existing_mem)
+                action_str = "removed"
+                membership_changed = True
+                memberships_removed += 1
+            else:
+                action_str = "already_absent"
+                memberships_unchanged += 1
+
+        if membership_changed:
+            group_membership_changed[grp.id] = True
+
+        # Always record touched devices for valid rows (even when membership_changed=False) for idempotent retry
+        dev_ids = group_device_ids.get(grp.id, set())
+        if dev_ids:
+            touched_devices_by_person.setdefault(person.id, set()).update(dev_ids)
+
+        change_outputs.append({
+            "employee_no_input": raw_emp,
+            "employee_no": person.employee_no,
+            "person_id": person.id,
+            "person_created": person_created,
+            "access_group_id": grp.id,
+            "access_group_name": grp.name,
+            "stt": resolved_stt,
+            "grant": bool(item.grant),
+            "action": action_str,
+            "membership_changed": membership_changed,
+        })
+
+    await db.flush()
+
+    # 3. Sync ONLY affected (person, device) pairs when sync_to_devices=True
+    all_targeted_dev_ids = sorted({did for dset in touched_devices_by_person.values() for did in dset})
+    device_results: list[dict[str, Any]] = []
+    device_ops_succeeded = 0
+    device_ops_failed = 0
+
+    if body.sync_to_devices and all_targeted_dev_ids:
+        devices_map = {
+            d.id: d
+            for d in (await db.execute(select(Device).where(Device.id.in_(all_targeted_dev_ids)))).scalars().all()
+        }
+
+        # Build work items BEFORE concurrency (never share AsyncSession across gather tasks)
+        work_items: list[dict[str, Any]] = []
+        for pid in sorted(touched_devices_by_person.keys()):
+            person = persons_by_id[pid]
+            await db.refresh(person, ["cards", "fingerprints"])
+            snap = person_service._build_person_snapshot(person)
+            rights = await person_service.get_person_device_rights(db, pid)
+            for did in sorted(touched_devices_by_person[pid]):
+                dev = devices_map.get(did)
+                if dev is None:
+                    continue
+                entry = rights.get(did)
+                if entry and entry["doors"]:
+                    doors = sorted({int(d) for d in entry["doors"] if int(d) >= 1}) or [1]
+                    plans = {d: str(entry["plans"].get(d, "1") or "1") for d in doors}
+                    work_items.append({
+                        "operation": "upsert_rights",
+                        "person_id": pid,
+                        "employee_no": person.employee_no,
+                        "snap": snap,
+                        "device": dev,
+                        "doors": doors,
+                        "plans": plans,
+                    })
+                else:
+                    work_items.append({
+                        "operation": "revoke_device",
+                        "person_id": pid,
+                        "employee_no": person.employee_no,
+                        "snap": snap,
+                        "device": dev,
+                        "doors": [],
+                        "plans": {},
+                    })
+
+        # Group work items by device so each device runs strictly sequentially under its own lock,
+        # while up to 6 distinct devices run concurrently via Semaphore(6).
+        items_by_dev: dict[int, list[dict[str, Any]]] = {}
+        for wi in work_items:
+            items_by_dev.setdefault(wi["device"].id, []).append(wi)
+
+        sem = asyncio.Semaphore(6)
+
+        async def _execute_device_queue(dev_id: int, queue: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            dev = devices_map[dev_id]
+            out_rows: list[dict[str, Any]] = []
+            async with sem:
+                async with access_group_service._get_device_lock(dev):
+                    if (getattr(dev, "status", None) or "").strip().lower() == "auth_error":
+                        err_msg = dev.last_error or "HTTP 401 (auth_error)"
+                        for wi in queue:
+                            out_rows.append({
+                                "employee_no": wi["employee_no"],
+                                "person_id": wi["person_id"],
+                                "device_id": dev.id,
+                                "device_name": dev.name,
+                                "operation": wi["operation"],
+                                "doors": wi["doors"],
+                                "ok": False,
+                                "message": err_msg,
+                                "_logs": [("integration_apply_auth_error", "failed", err_msg)],
+                                "_tripped_auth": False,
+                            })
+                        return out_rows
+
+                    adapter = device_service.adapter_for_device(dev)
+                    for wi in queue:
+                        op = wi["operation"]
+                        snap = wi["snap"]
+                        emp_no = wi["employee_no"]
+                        if getattr(adapter, "auth_failed", False):
+                            out_rows.append({
+                                "employee_no": emp_no,
+                                "person_id": wi["person_id"],
+                                "device_id": dev.id,
+                                "device_name": dev.name,
+                                "operation": op,
+                                "doors": wi["doors"],
+                                "ok": False,
+                                "message": "HTTP 401 (auth_error)",
+                                "_logs": [("integration_apply", "failed", "HTTP 401")],
+                                "_tripped_auth": True,
+                            })
+                            continue
+
+                        if op == "upsert_rights":
+                            res = await access_group_service._push_full_snapshot_with_adapter(
+                                adapter,
+                                dev,
+                                snap,
+                                door_rights=wi["doors"],
+                                plan_map=wi["plans"],
+                                default_plan=next(iter(wi["plans"].values()), "1"),
+                                is_new_user=False,
+                                action="integration_apply",
+                            )
+                            ok_flag = bool(res["ok"])
+                            msg_txt = "OK" if ok_flag else "; ".join(
+                                m for _, st_l, m in res["logs"] if st_l == "failed"
+                            ) or "Push failed"
+                            out_rows.append({
+                                "employee_no": emp_no,
+                                "person_id": wi["person_id"],
+                                "device_id": dev.id,
+                                "device_name": dev.name,
+                                "operation": op,
+                                "doors": wi["doors"],
+                                "ok": ok_flag,
+                                "message": msg_txt,
+                                "_logs": res["logs"],
+                                "_tripped_auth": bool(getattr(adapter, "auth_failed", False)),
+                            })
+                        else:
+                            errors: list[str] = []
+                            for card_no, _ in snap["cards"]:
+                                if hasattr(adapter, "delete_card"):
+                                    try:
+                                        await adapter.delete_card(emp_no, card_no)
+                                    except Exception as e:
+                                        errors.append(f"card {card_no}: {e}")
+                            if access_group_service._device_supports_face(dev) and hasattr(adapter, "delete_face"):
+                                try:
+                                    await adapter.delete_face(emp_no)
+                                except Exception as e:
+                                    errors.append(f"face: {e}")
+                            rev_ok = False
+                            try:
+                                if hasattr(adapter, "delete_person"):
+                                    rev_ok = bool(await adapter.delete_person(emp_no))
+                            except Exception as e:
+                                errors.append(f"user: {e}")
+                            msg_txt = "OK" if rev_ok else ("; ".join(errors) or "Không xóa được trên thiết bị")
+                            out_rows.append({
+                                "employee_no": emp_no,
+                                "person_id": wi["person_id"],
+                                "device_id": dev.id,
+                                "device_name": dev.name,
+                                "operation": op,
+                                "doors": [],
+                                "ok": rev_ok,
+                                "message": msg_txt,
+                                "_logs": [("integration_revoke", "success" if rev_ok else "failed", msg_txt)],
+                                "_tripped_auth": bool(getattr(adapter, "auth_failed", False)),
+                            })
+            return out_rows
+
+        per_dev_batches = await asyncio.gather(
+            *(_execute_device_queue(did, q) for did, q in sorted(items_by_dev.items()))
+        )
+
+        # Persist logs, auth_error flags, person & group sync status
+        dev_ok_by_dev_id: dict[int, list[bool]] = {}
+        person_ok_map: dict[int, bool] = {}
+        person_dev_names: dict[int, list[str]] = {}
+        tripped_devs: set[int] = set()
+
+        for batch in per_dev_batches:
+            for row in batch:
+                did = row["device_id"]
+                pid = row["person_id"]
+                ok_flag = bool(row["ok"])
+                if ok_flag:
+                    device_ops_succeeded += 1
+                else:
+                    device_ops_failed += 1
+                dev_ok_by_dev_id.setdefault(did, []).append(ok_flag)
+                person_ok_map[pid] = person_ok_map.get(pid, True) and ok_flag
+                person_dev_names.setdefault(pid, []).append(row["device_name"])
+                if row.get("_tripped_auth"):
+                    tripped_devs.add(did)
+                for lact, lst, lmsg in row.get("_logs") or []:
+                    db.add(PersonSyncLog(
+                        device_id=did,
+                        device_name=row["device_name"][:120],
+                        person_id=pid,
+                        employee_no=row["employee_no"],
+                        action=lact,
+                        status=lst,
+                        message=(lmsg or "")[:2000],
+                    ))
+                device_results.append({
+                    "employee_no": row["employee_no"],
+                    "person_id": pid,
+                    "device_id": did,
+                    "device_name": row["device_name"],
+                    "operation": row["operation"],
+                    "doors": row["doors"],
+                    "ok": ok_flag,
+                    "message": row["message"],
+                })
+
+        for did in tripped_devs:
+            dev = devices_map.get(did)
+            if dev is not None:
+                device_service.mark_device_auth_error(dev)
+                db.add(dev)
+
+        for pid, all_ok in person_ok_map.items():
+            p = persons_by_id.get(pid)
+            if p is not None:
+                p.sync_status = "synced" if all_ok else "partial"
+                p.sync_message = f"Delta sync ({req_ref or 'API'}): {', '.join(person_dev_names.get(pid, [])[:4])}"
+
+        now = datetime.now(timezone.utc)
+        for gid, grp in touched_groups.items():
+            g_devs = group_device_ids.get(gid, set())
+            g_outcomes = [ok for d in g_devs for ok in dev_ok_by_dev_id.get(d, [])]
+            if not g_outcomes:
+                continue
+            g_ok = sum(1 for x in g_outcomes if x)
+            g_fail = len(g_outcomes) - g_ok
+            grp.last_applied_at = now
+            if g_fail == 0:
+                grp.last_apply_status = "success"
+                grp.last_apply_message = f"Delta sync ({req_ref or 'API'}): {g_ok}/{len(g_outcomes)} tác vụ thiết bị thành công"
+                # Keep all_applied if already all_applied; do not clear an unrelated prior to_be_applied
+                if initial_group_sync_status.get(gid) == access_group_service.SYNC_STATUS_ALL_APPLIED:
+                    grp.sync_status = access_group_service.SYNC_STATUS_ALL_APPLIED
+            elif g_ok > 0:
+                grp.last_apply_status = "partial"
+                grp.sync_status = access_group_service.SYNC_STATUS_PARTIALLY_APPLIED
+                grp.last_apply_message = f"Delta sync ({req_ref or 'API'}): {g_ok}/{len(g_outcomes)} thành công, {g_fail} lỗi"
+            else:
+                grp.last_apply_status = "failed"
+                grp.sync_status = access_group_service.SYNC_STATUS_APPLY_FAILED
+                grp.last_apply_message = f"Delta sync ({req_ref or 'API'}): thất bại ({g_fail} lỗi)"
+    else:
+        for gid, grp in touched_groups.items():
+            if group_membership_changed.get(gid):
+                grp.sync_status = access_group_service.SYNC_STATUS_TO_BE_APPLIED
+
+    ok_top = True if not body.sync_to_devices else (device_ops_failed == 0)
+    total_ops = device_ops_succeeded + device_ops_failed
+    if body.sync_to_devices:
+        msg = (
+            f"Đã áp dụng {len(change_outputs)} thay đổi, "
+            f"đồng bộ {device_ops_succeeded}/{total_ops} tác vụ thiết bị thành công"
+            + (f" ({device_ops_failed} lỗi)" if device_ops_failed else "")
+        )
+    else:
+        msg = f"Đã áp dụng {len(change_outputs)} thay đổi trong DB (không đẩy thiết bị)"
+
+    await audit_service.log(
+        db,
+        current_user.username,
+        "INTEGRATION_APPLY_ACCESS_CHANGES",
+        "access_group",
+        req_ref,
+        (
+            f"ref={req_ref or '-'} changes={len(change_outputs)} created={persons_created} "
+            f"added={memberships_added} removed={memberships_removed} unchanged={memberships_unchanged} "
+            f"sync={body.sync_to_devices} dev_ok={device_ops_succeeded} dev_fail={device_ops_failed}"
+        ),
+        _ip(request),
+    )
+    await db.commit()
+
+    return {
+        "ok": ok_top,
+        "request_ref": req_ref,
+        "summary": {
+            "total_changes": len(change_outputs),
+            "persons_created": persons_created,
+            "memberships_added": memberships_added,
+            "memberships_removed": memberships_removed,
+            "memberships_unchanged": memberships_unchanged,
+            "devices_targeted": len(all_targeted_dev_ids),
+            "device_ops_succeeded": device_ops_succeeded,
+            "device_ops_failed": device_ops_failed,
+        },
+        "changes": change_outputs,
+        "device_results": device_results,
+        "message": msg,
+    }

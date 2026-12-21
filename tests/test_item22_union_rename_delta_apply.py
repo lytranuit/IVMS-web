@@ -23,6 +23,7 @@ from app.core.security import create_access_token, hash_password
 from app.main import app
 from app.models.access_event import AccessEvent
 from app.models.access_group import AccessGroup, AccessGroupDoor, AccessGroupMember
+from app.models.api_key import ApiKey
 from app.models.audit_log import AuditLog
 from app.models.device import Device
 from app.models.person import Person, PersonFingerprint
@@ -30,6 +31,7 @@ from app.models.person_sync_log import PersonSyncLog
 from app.models.user import User
 from app.services import (
     access_group_service,
+    api_key_service,
     apply_job_service,
     device_import_service,
     device_service,
@@ -691,4 +693,322 @@ async def test_background_apply_job_progress_and_safe_cancel(db, monkeypatch):
         await db.delete(dev1)
         await db.delete(dev2)
         await db.delete(admin)
+        await db.commit()
+
+
+# ============================================================================
+# 4. Esign-GMP Delta Integration Endpoint + sync_person_to_devices empty device_ids
+# ============================================================================
+
+async def test_sync_person_to_devices_empty_device_ids_only_revokes(db, monkeypatch):
+    dev_keep = Device(
+        name=f"KeepAC-{_uid()}", host=f"10.22.9.{uuid.uuid4().int % 200 + 10}", port=80,
+        username="admin", password="pw", model="DS-K2604T", door_count=4, supports_face=False,
+        is_active=True, is_online=True, status="online",
+    )
+    dev_rev = Device(
+        name=f"RevAC-{_uid()}", host=f"10.22.10.{uuid.uuid4().int % 200 + 10}", port=80,
+        username="admin", password="pw", model="DS-K2604T", door_count=4, supports_face=False,
+        is_active=True, is_online=True, status="online",
+    )
+    db.add_all([dev_keep, dev_rev])
+    await db.flush()
+
+    p = await person_service.create_person(db, {"employee_no": f"RV_{_uid()}", "full_name": "Revoke Only"})
+    grp = await access_group_service.create_group(db, {
+        "name": f"KeepGrp-{_uid()}",
+        "doors": [{"device_id": dev_keep.id, "door_no": 1}],
+        "member_ids": [p.id],
+    })
+    await db.flush()
+
+    calls_keep: list[tuple] = []
+    calls_rev: list[tuple] = []
+
+    class _TrackAdapter:
+        def __init__(self, bucket, fail_delete=False):
+            self.bucket = bucket
+            self.fail_delete = fail_delete
+
+        async def update_person(self, emp, name, **kwargs):
+            self.bucket.append(("update_person", emp))
+            return True
+
+        async def create_person(self, emp, name, **kwargs):
+            self.bucket.append(("create_person", emp))
+            return True
+
+        async def delete_person(self, emp):
+            self.bucket.append(("delete_person", emp))
+            return not self.fail_delete
+
+        async def delete_card(self, emp, c=None):
+            return True
+
+        async def delete_face(self, emp):
+            return True
+
+    monkeypatch.setattr(
+        device_service,
+        "adapter_for_device",
+        lambda d: _TrackAdapter(calls_keep if d.id == dev_keep.id else calls_rev),
+    )
+
+    try:
+        # Passing device_ids=[] must NOT push to dev_keep; only revoke on dev_rev!
+        res = await person_service.sync_person_to_devices(
+            db, p.id, device_ids=[], revoke_device_ids=[dev_rev.id], action="test_revoke_only"
+        )
+        assert res["ok"] is True
+        assert res["devices"] == []
+        assert len(res["revoked_devices"]) == 1 and res["revoked_devices"][0]["ok"] is True
+        assert calls_keep == []
+        assert calls_rev == [("delete_person", p.employee_no)]
+
+        # When revoke fails, ok must be False
+        monkeypatch.setattr(
+            device_service,
+            "adapter_for_device",
+            lambda d: _TrackAdapter(calls_rev, fail_delete=True),
+        )
+        res_fail = await person_service.sync_person_to_devices(
+            db, p.id, device_ids=[], revoke_device_ids=[dev_rev.id], action="test_revoke_fail"
+        )
+        assert res_fail["ok"] is False
+    finally:
+        await db.execute(delete(PersonSyncLog).where(PersonSyncLog.person_id == p.id))
+        await access_group_service.delete_group(db, grp.id)
+        await person_service.delete_person(db, p.id)
+        await db.delete(dev_keep)
+        await db.delete(dev_rev)
+        await db.commit()
+
+
+async def test_integration_apply_access_changes_frozen_contract(db, monkeypatch):
+    admin = await _make_user(db, "ADMIN")
+    viewer = await _make_user(db, "VIEWER")
+    key_obj, raw_api_key = await api_key_service.create_api_key(db, f"EsignKey_{_uid()}", "ADMIN")
+
+    dev1 = Device(
+        name=f"IntAC1-{_uid()}", host=f"10.22.11.{uuid.uuid4().int % 200 + 10}", port=80,
+        username="admin", password="pw", model="DS-K2604T", door_count=4, supports_face=False,
+        is_active=True, is_online=True, status="online",
+    )
+    dev2 = Device(
+        name=f"IntAC2-{_uid()}", host=f"10.22.12.{uuid.uuid4().int % 200 + 10}", port=80,
+        username="admin", password="pw", model="DS-K2604T", door_count=4, supports_face=False,
+        is_active=True, is_online=True, status="online",
+    )
+    db.add_all([dev1, dev2])
+    await db.flush()
+
+    # Existing person with 8-digit zero-padded MACC & another untouched bystander in the group
+    emp_num = str(7000 + (uuid.uuid4().int % 900))
+    emp_padded = emp_num.zfill(8)
+    p_existing = await person_service.create_person(db, {
+        "employee_no": emp_padded, "full_name": "Existing Worker", "status": "inactive",
+    })
+    p_bystander = await person_service.create_person(db, {
+        "employee_no": f"BYST_{_uid()}", "full_name": "Untouched Member",
+    })
+    new_emp_short = str(8000 + (uuid.uuid4().int % 900))
+    new_emp_padded = new_emp_short.zfill(8)
+
+    stt_a = 910 + (uuid.uuid4().int % 40)
+    stt_b = stt_a + 1
+    stt_c = stt_a + 2
+
+    g1 = await access_group_service.create_group(db, {
+        "name": f"IntGrpA-{_uid()}",
+        "description": f"[STT {stt_a} | Dept: QA] Door 1",
+        "doors": [{"device_id": dev1.id, "door_no": 1}],
+        "member_ids": [p_bystander.id],
+    })
+    g1.sync_status = access_group_service.SYNC_STATUS_ALL_APPLIED
+
+    g2 = await access_group_service.create_group(db, {
+        "name": f"IntGrpB-{_uid()}",
+        "description": f"[STT {stt_b} | Dept: QA] Door 2",
+        "doors": [{"device_id": dev1.id, "door_no": 2}],
+        "member_ids": [p_existing.id, p_bystander.id],
+    })
+    g2.sync_status = access_group_service.SYNC_STATUS_ALL_APPLIED
+
+    g3 = await access_group_service.create_group(db, {
+        "name": f"IntGrpC-{_uid()}",
+        "description": f"[STT {stt_c} | Dept: Prod] Dev2 Door 1",
+        "doors": [{"device_id": dev2.id, "door_no": 1}],
+        "member_ids": [],
+    })
+    g3.sync_status = access_group_service.SYNC_STATUS_ALL_APPLIED
+    await db.flush()
+
+    ad1 = _SmartDeltaMockAdapter([])
+    ad2 = _SmartDeltaMockAdapter([])
+    monkeypatch.setattr(
+        device_service,
+        "adapter_for_device",
+        lambda d: ad1 if d.id == dev1.id else ad2,
+    )
+
+    async def override_get_db():
+        yield db
+
+    app.dependency_overrides[get_db] = override_get_db
+    created_new_pid = None
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1) VIEWER forbidden
+            r_v = await client.post(
+                "/api/v1/integrations/apply-access-changes",
+                headers=_bearer(viewer),
+                json={"request_ref": "CR-DENY", "changes": []},
+            )
+            assert r_v.status_code == 403
+
+            # 2) Invalid group -> 400 BEFORE any device write
+            r_bad = await client.post(
+                "/api/v1/integrations/apply-access-changes",
+                headers={"X-API-Key": raw_api_key},
+                json={
+                    "request_ref": "CR-BAD",
+                    "changes": [{"employee_no": emp_num, "stt": 999999, "grant": True}],
+                },
+            )
+            assert r_bad.status_code == 400
+            assert ad1.calls == [] and ad2.calls == []
+
+            # 3) auto_create_person=False for missing user with grant=True -> 404
+            r_404 = await client.post(
+                "/api/v1/integrations/apply-access-changes",
+                headers={"X-API-Key": raw_api_key},
+                json={
+                    "request_ref": "CR-404",
+                    "auto_create_person": False,
+                    "changes": [{"employee_no": new_emp_short, "stt": stt_c, "grant": True}],
+                },
+            )
+            assert r_404.status_code == 404
+
+            # 4) Main delta request via X-API-Key (no CSRF needed):
+            #    - Grant g1 (by stt) to unpadded MACC emp_num -> matches p_existing (0000xxxx), reactivates, union doors [1, 2] on dev1
+            #    - Grant g3 (by access_group_name) to new_emp_short -> auto-creates 0000xxxx, pushes to dev2 door [1]
+            #    - Revoke g2 (by access_group_id) for non-existent user -> safe noop_person_not_found
+            r1 = await client.post(
+                "/api/v1/integrations/apply-access-changes",
+                headers={"X-API-Key": raw_api_key},
+                json={
+                    "request_ref": "CR-2026-0042",
+                    "sync_to_devices": True,
+                    "auto_create_person": True,
+                    "changes": [
+                        {"employee_no": emp_num, "full_name": "Existing Worker", "stt": stt_a, "grant": True},
+                        {"employee_no": new_emp_short, "full_name": "New Esign User", "access_group_name": g3.name.lower(), "grant": True},
+                        {"employee_no": "99998888", "access_group_id": g2.id, "grant": False},
+                    ],
+                },
+            )
+            assert r1.status_code == 200
+            b1 = r1.json()
+            assert b1["ok"] is True
+            assert b1["request_ref"] == "CR-2026-0042"
+            assert b1["summary"]["total_changes"] == 3
+            assert b1["summary"]["persons_created"] == 1
+            assert b1["summary"]["memberships_added"] == 2
+            assert b1["summary"]["memberships_unchanged"] == 1
+            assert b1["summary"]["device_ops_succeeded"] == 2
+            assert b1["summary"]["device_ops_failed"] == 0
+
+            c0, c1, c2 = b1["changes"]
+            assert c0["employee_no"] == emp_padded and c0["action"] == "added" and c0["person_created"] is False
+            assert c1["employee_no"] == new_emp_padded and c1["action"] == "added" and c1["person_created"] is True
+            assert c2["action"] == "noop_person_not_found" and c2["membership_changed"] is False
+            created_new_pid = c1["person_id"]
+
+            # Reactivated inactive person
+            await db.refresh(p_existing)
+            assert p_existing.status == "active"
+
+            # Bystander was NEVER pushed!
+            assert not any(len(c) > 1 and c[1] == p_bystander.employee_no for c in ad1.calls)
+            # p_existing pushed with UNION doors [1, 2] on dev1
+            assert any(c[0] == "update_person" and c[1] == emp_padded and c[2] == [1, 2] for c in ad1.calls)
+            # new user pushed to dev2 door [1]
+            assert any(c[0] == "update_person" and c[1] == new_emp_padded and c[2] == [1] for c in ad2.calls)
+
+            # 5) Revoke 1 of 2 groups on dev1 for p_existing (remove g2, keep g1) -> upsert_rights with doors=[1]
+            ad1.calls.clear()
+            r2 = await client.post(
+                "/api/v1/integrations/apply-access-changes",
+                headers={"X-API-Key": raw_api_key},
+                json={
+                    "request_ref": "CR-2026-0043",
+                    "changes": [{"employee_no": emp_num, "stt": stt_b, "grant": False}],
+                },
+            )
+            assert r2.status_code == 200
+            b2 = r2.json()
+            assert b2["ok"] is True
+            assert b2["changes"][0]["action"] == "removed"
+            assert b2["device_results"][0]["operation"] == "upsert_rights"
+            assert b2["device_results"][0]["doors"] == [1]
+            assert any(c[0] == "update_person" and c[1] == emp_padded and c[2] == [1] for c in ad1.calls)
+
+            # 6) Revoke LAST group on dev1 for p_existing (remove g1) -> revoke_device (delete_person)
+            ad1.calls.clear()
+            r3 = await client.post(
+                "/api/v1/integrations/apply-access-changes",
+                headers={"X-API-Key": raw_api_key},
+                json={
+                    "request_ref": "CR-2026-0044",
+                    "changes": [{"employee_no": emp_padded, "stt": stt_a, "grant": False}],
+                },
+            )
+            assert r3.status_code == 200
+            b3 = r3.json()
+            assert b3["ok"] is True
+            assert b3["changes"][0]["action"] == "removed"
+            assert b3["device_results"][0]["operation"] == "revoke_device"
+            assert b3["device_results"][0]["doors"] == []
+            assert ("delete_person", emp_padded) in ad1.calls
+
+            # 7) Idempotent retry of the exact same revoke when already_absent STILL pushes/revokes on device
+            ad1.calls.clear()
+            r4 = await client.post(
+                "/api/v1/integrations/apply-access-changes",
+                headers={"X-API-Key": raw_api_key},
+                json={
+                    "request_ref": "CR-2026-0044",
+                    "changes": [{"employee_no": emp_padded, "stt": stt_a, "grant": False}],
+                },
+            )
+            assert r4.status_code == 200
+            b4 = r4.json()
+            assert b4["ok"] is True
+            assert b4["changes"][0]["action"] == "already_absent"
+            assert b4["changes"][0]["membership_changed"] is False
+            assert len(b4["device_results"]) == 1
+            assert ("delete_person", emp_padded) in ad1.calls
+
+            # Audit log recorded
+            audit = (await db.execute(
+                select(AuditLog)
+                .where(AuditLog.action == "INTEGRATION_APPLY_ACCESS_CHANGES", AuditLog.resource_id == "CR-2026-0042")
+                .order_by(AuditLog.id.desc())
+            )).scalars().first()
+            assert audit is not None
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        await db.execute(delete(AuditLog).where(AuditLog.actor.in_([admin.username, viewer.username, f"apikey:{key_obj.name}"])))
+        await db.execute(delete(PersonSyncLog).where(PersonSyncLog.device_id.in_([dev1.id, dev2.id])))
+        for gid in (g1.id, g2.id, g3.id):
+            await access_group_service.delete_group(db, gid)
+        for pid in [p_existing.id, p_bystander.id] + ([created_new_pid] if created_new_pid else []):
+            await person_service.delete_person(db, pid)
+        await db.execute(delete(ApiKey).where(ApiKey.id == key_obj.id))
+        await db.delete(dev1)
+        await db.delete(dev2)
+        await db.delete(admin)
+        await db.delete(viewer)
         await db.commit()
