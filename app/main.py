@@ -135,6 +135,7 @@ async def lifespan(app: FastAPI):
         await conn.run_sync(_bootstrap_system_settings)
         await conn.run_sync(_bootstrap_sync)
         await conn.run_sync(_migrate_plaintext_secrets)
+        await conn.run_sync(_repair_legacy_event_classifications)
     await _seed_initial_data()
     from app.services import alert_stream, backup_service, sql_server_service
     sql_server_service.warm_caches_in_background()
@@ -280,6 +281,95 @@ def _migrate_plaintext_secrets(sync_conn):
             "Encrypted secrets at rest: devices=%d, sql_server_configs=%d",
             migrated_devices, migrated_sql,
         )
+
+
+def _repair_legacy_event_classifications(sync_conn, *, force: bool = False) -> int:
+    """Repair historical access_events misclassified under legacy Hikvision minor codes.
+
+    Specifically fixes major=5, minor IN (3, 4, 5, 6, 7, 8, 27) where old code stored
+    ACCESS_GRANTED / wrong Vietnamese labels (e.g. minor 27 = 'Xác thực hợp lệ' instead of
+    'Mở cửa bất thường', minor 6 = 'Thẻ + khuôn mặt hợp lệ' instead of 'Không có quyền mở cửa').
+    Uses a one-time marker in system_settings so subsequent restarts take <1ms.
+    """
+    from datetime import datetime, timezone
+    import json
+    from sqlalchemy import text
+    from app.services.event_service import event_kind, label_for
+
+    marker_key = "minor_classification_repair_v1"
+    existing_mig_row = None
+    existing_mig_data: dict = {}
+    if not force:
+        try:
+            existing_mig_row = sync_conn.execute(
+                text("SELECT id, settings FROM system_settings WHERE category = 'migrations'")
+            ).fetchone()
+            if existing_mig_row and existing_mig_row[1]:
+                parsed = json.loads(existing_mig_row[1])
+                if isinstance(parsed, dict):
+                    existing_mig_data = parsed
+                    if existing_mig_data.get(marker_key):
+                        return 0
+        except Exception:
+            pass
+
+    target_minors = (3, 4, 5, 6, 7, 8, 27)
+    type_cases = " ".join(
+        f"WHEN {m} THEN :et_{m}" for m in target_minors
+    )
+    label_cases = " ".join(
+        f"WHEN {m} THEN :el_{m}" for m in target_minors
+    )
+    params: dict[str, str] = {}
+    for m in target_minors:
+        params[f"et_{m}"] = event_kind(5, m)
+        params[f"el_{m}"] = label_for(5, m)
+
+    repaired = 0
+    try:
+        res = sync_conn.execute(
+            text(
+                f"UPDATE access_events "
+                f"SET event_type = CASE minor {type_cases} ELSE event_type END, "
+                f"    event_label = CASE minor {label_cases} ELSE event_label END "
+                f"WHERE major = 5 AND minor IN (3, 4, 5, 6, 7, 8, 27) "
+                f"  AND (event_type IS NULL OR event_type != CASE minor {type_cases} ELSE event_type END "
+                f"       OR event_label IS NULL OR event_label != CASE minor {label_cases} ELSE event_label END)"
+            ),
+            params,
+        )
+        repaired = int(res.rowcount or 0)
+    except Exception as e:
+        logger.warning("Legacy event classification repair skipped: %s", e)
+        return 0
+
+    try:
+        now = datetime.now(timezone.utc)
+        existing_mig_data[marker_key] = True
+        payload_json = json.dumps(existing_mig_data)
+        if existing_mig_row is None:
+            existing_mig_row = sync_conn.execute(
+                text("SELECT id FROM system_settings WHERE category = 'migrations'")
+            ).fetchone()
+        if existing_mig_row is not None:
+            sync_conn.execute(
+                text("UPDATE system_settings SET settings = :cfg, updated_at = :u WHERE id = :id"),
+                {"cfg": payload_json, "u": now, "id": existing_mig_row[0]},
+            )
+        else:
+            sync_conn.execute(
+                text(
+                    "INSERT INTO system_settings (category, settings, created_at, updated_at) "
+                    "VALUES ('migrations', :cfg, :c, :u)"
+                ),
+                {"cfg": payload_json, "c": now, "u": now},
+            )
+    except Exception as e:
+        logger.debug("Could not persist migration marker %s: %s", marker_key, e)
+
+    if repaired:
+        logger.info("Repaired %d legacy access_events rows for major=5 minor in (3,4,5,6,7,8,27)", repaired)
+    return repaired
 
 
 def _migrate_columns(sync_conn):

@@ -96,6 +96,7 @@ async def list_events(
         for did, raw_lbls in rows:
             labels_by_dev[int(did)] = parse_door_labels(raw_lbls)
 
+    enriched_persons = await event_service.enrich_events_with_persons(db, data["items"])
     items_out = []
     for e in data["items"]:
         dlbl = None
@@ -103,7 +104,15 @@ async def list_events(
             entry = (labels_by_dev.get(int(e.device_id)) or {}).get(str(e.door_no))
             if entry:
                 dlbl = format_door_label(entry, int(e.door_no))
-        items_out.append(event_service.event_to_dict(e, door_label=dlbl))
+        emp_override, name_override = enriched_persons.get(e.id, (None, None))
+        items_out.append(
+            event_service.event_to_dict(
+                e,
+                door_label=dlbl,
+                employee_no=emp_override,
+                person_name=name_override,
+            )
+        )
 
     return {
         "items": items_out,

@@ -16,10 +16,13 @@ import pytest
 from sqlalchemy import delete, select
 
 from app.adapters.hikvision_adapter import HikvisionAdapter
-from app.main import _ensure_safe_tempdir
+from app.core.database import get_db
+from app.core.security import create_access_token, hash_password
+from app.main import _ensure_safe_tempdir, _repair_legacy_event_classifications, app
 from app.models.access_event import AccessEvent
 from app.models.device import Device
-from app.services import event_service, sql_server_service
+from app.models.user import User
+from app.services import alert_stream, event_service, person_service, sql_server_service
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -328,3 +331,265 @@ def test_ensure_safe_tempdir_avoids_systemprofile(monkeypatch):
     assert "systemprofile" not in chosen.lower()
     assert chosen.lower().endswith(os.path.join("logs", "tmp").lower())
     assert os.path.isdir(chosen)
+
+
+# -------------------- 4. Legacy minor 27/6 repair & zfill(8)/card person enrichment --------------------
+
+
+@pytest.mark.asyncio
+async def test_legacy_minor_27_and_6_recomputed_and_repaired_on_startup(db):
+    """Verify event_to_dict always recomputes canonical label/type from (major, minor) and
+    _repair_legacy_event_classifications updates old DB rows for minor IN (3,4,5,6,7,8,27).
+    """
+    from datetime import datetime, timezone
+
+    uid = uuid.uuid4().hex[:8]
+    dev = Device(
+        name=f"RepDev-{uid}",
+        host=f"192.0.2.{uuid.uuid4().int % 200 + 10}",
+        port=80,
+        username="admin",
+        password="pw",
+        use_https=False,
+        door_count=4,
+        serial=f"SNRP{uid}",
+    )
+    db.add(dev)
+    await db.flush()
+    now = datetime.now(timezone.utc)
+
+    ev27 = AccessEvent(
+        event_id=f"dev{dev.id}:rep27:{uid}",
+        employee_id=0,
+        event_type="ACCESS_GRANTED",
+        event_label="Xác thực hợp lệ",
+        timestamp=now,
+        device_id=dev.id,
+        device_name=dev.name,
+        major=5,
+        minor=27,
+        door_no=3,
+        sql_synced=False,
+    )
+    ev6 = AccessEvent(
+        event_id=f"dev{dev.id}:rep6:{uid}",
+        employee_id=0,
+        event_type="ACCESS_GRANTED",
+        event_label="Thẻ + khuôn mặt hợp lệ",
+        timestamp=now,
+        device_id=dev.id,
+        device_name=dev.name,
+        employee_no="00000031",
+        major=5,
+        minor=6,
+        door_no=3,
+        sql_synced=False,
+    )
+    ev38 = AccessEvent(
+        event_id=f"dev{dev.id}:rep38:{uid}",
+        employee_id=0,
+        event_type="ACCESS_GRANTED",
+        event_label="Xác thực thành công / Mở cửa",
+        timestamp=now,
+        device_id=dev.id,
+        device_name=dev.name,
+        employee_no="00000409",
+        major=5,
+        minor=38,
+        door_no=3,
+        sql_synced=False,
+    )
+    db.add_all([ev27, ev6, ev38])
+    await db.flush()
+
+    try:
+        # 1. Even BEFORE DB repair runs, event_to_dict returns canonical label & type
+        d27 = event_service.event_to_dict(ev27)
+        assert d27["event_type"] == "EVENT"
+        assert d27["event_label"] == "Mở cửa bất thường"
+        d6 = event_service.event_to_dict(ev6)
+        assert d6["event_type"] == "ACCESS_DENIED"
+        assert "không có quyền" in d6["event_label"].lower()
+
+        # 2. Startup DB repair updates stored event_type & event_label
+        conn = await db.connection()
+        repaired = await conn.run_sync(lambda sc: _repair_legacy_event_classifications(sc, force=True))
+        assert repaired >= 2
+        await db.refresh(ev27)
+        await db.refresh(ev6)
+        await db.refresh(ev38)
+
+        assert ev27.event_type == "EVENT"
+        assert ev27.event_label == "Mở cửa bất thường"
+        assert ev6.event_type == "ACCESS_DENIED"
+        assert ev6.event_label == "Không có quyền mở cửa (thiếu quyền cửa)"
+        assert ev38.event_type == "ACCESS_GRANTED"
+
+        # 3. result='granted' filter now returns ONLY genuine ACCESS_GRANTED (minor 38)
+        granted_res = await event_service.list_events(db, device_id=dev.id, result="granted")
+        assert [e.minor for e in granted_res["items"]] == [38]
+    finally:
+        await db.execute(delete(AccessEvent).where(AccessEvent.device_id == dev.id))
+        await db.delete(dev)
+        await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_alert_stream_and_events_api_resolve_zfill8_employee_and_card_names(db):
+    """Verify XML/JSON AlertStream parsing + ingestion + /api/v1/events display enrichment
+    resolve short employee numbers ('463' -> '00000463') and card-only events to full person_name.
+    """
+    from datetime import datetime, timezone
+
+    uid = uuid.uuid4().hex[:8]
+    short_num = str(90000 + (uuid.uuid4().int % 8999))
+    padded_emp = short_num.zfill(8)
+    card_no = f"CARD{uid}"
+
+    person = await person_service.create_person(
+        db,
+        {"employee_no": padded_emp, "full_name": f"Tran Van Test {uid}"},
+        card_numbers=[card_no],
+    )
+    dev = Device(
+        name=f"LookupDev-{uid}",
+        host=f"192.0.2.{uuid.uuid4().int % 200 + 10}",
+        port=80,
+        username="admin",
+        password="pw",
+        use_https=False,
+        door_count=4,
+        serial=f"SNLK{uid}",
+    )
+    admin = User(
+        username=f"evt_adm_{uid}",
+        password_hash=hash_password("Pass!1234"),
+        role="ADMIN",
+        is_active=True,
+    )
+    db.add_all([dev, admin])
+    await db.flush()
+
+    async def override_get_db():
+        yield db
+
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        # 1. XML AlertStream with short <employeeNo> (no <name>) and zero employeeNo on minor 27
+        xml_payload = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<EventNotificationAlert version="2.0" xmlns="http://www.isapi.org/ver20/XMLSchema">'
+            f"<dateTime>2026-12-21T14:00:01+07:00</dateTime>"
+            "<eventType>AccessControllerEvent</eventType>"
+            "<AccessControllerEvent>"
+            "<majorEventType>5</majorEventType>"
+            "<subEventType>38</subEventType>"
+            f"<employeeNo>{short_num}</employeeNo>"
+            "<doorNo>3</doorNo>"
+            "<serialNo>881001</serialNo>"
+            "</AccessControllerEvent>"
+            "</EventNotificationAlert>"
+        ).encode("utf-8")
+        parsed_xml = alert_stream.parse_hikvision_alert_payload(xml_payload, "application/xml")
+        assert len(parsed_xml) == 1
+        assert parsed_xml[0]["employeeNoString"] == short_num
+
+        ev_ingested = await event_service.ingest_raw_event_record(db, dev, parsed_xml[0])
+        assert ev_ingested is not None
+        assert ev_ingested.employee_no == padded_emp
+        assert ev_ingested.person_name == person.full_name
+
+        # Zero employeeNo in XML (e.g. minor 27 abnormal open) -> employeeNoString must be None
+        xml_zero = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<EventNotificationAlert version="2.0">'
+            "<dateTime>2026-12-21T14:00:02+07:00</dateTime>"
+            "<eventType>AccessControllerEvent</eventType>"
+            "<AccessControllerEvent>"
+            "<majorEventType>5</majorEventType>"
+            "<subEventType>27</subEventType>"
+            "<employeeNo>0</employeeNo>"
+            "<doorNo>3</doorNo>"
+            "<serialNo>881002</serialNo>"
+            "</AccessControllerEvent>"
+            "</EventNotificationAlert>"
+        ).encode("utf-8")
+        parsed_zero = alert_stream.parse_hikvision_alert_payload(xml_zero, "application/xml")
+        assert len(parsed_zero) == 1
+        assert parsed_zero[0]["employeeNoString"] is None
+
+        # 2. Pre-existing DB rows missing person_name (short emp_no OR card-only) + legacy minor 27
+        now = datetime.now(timezone.utc)
+        ev_short_old = AccessEvent(
+            event_id=f"dev{dev.id}:oldshort:{uid}",
+            employee_id=0,
+            event_type="ACCESS_GRANTED",
+            event_label="Xác thực thành công / Mở cửa",
+            timestamp=now,
+            device_id=dev.id,
+            device_name=dev.name,
+            employee_no=short_num,
+            person_name=None,
+            major=5,
+            minor=38,
+            door_no=3,
+        )
+        ev_card_old = AccessEvent(
+            event_id=f"dev{dev.id}:oldcard:{uid}",
+            employee_id=0,
+            event_type="ACCESS_GRANTED",
+            event_label="Thẻ hợp lệ / Mở cửa",
+            timestamp=now,
+            device_id=dev.id,
+            device_name=dev.name,
+            employee_no=None,
+            person_name=None,
+            card_no=card_no,
+            major=5,
+            minor=1,
+            door_no=3,
+        )
+        ev_legacy_27 = AccessEvent(
+            event_id=f"dev{dev.id}:old27:{uid}",
+            employee_id=0,
+            event_type="ACCESS_GRANTED",
+            event_label="Xác thực hợp lệ",
+            timestamp=now,
+            device_id=dev.id,
+            device_name=dev.name,
+            employee_no=None,
+            person_name=None,
+            major=5,
+            minor=27,
+            door_no=3,
+        )
+        db.add_all([ev_short_old, ev_card_old, ev_legacy_27])
+        await db.flush()
+
+        # Query /api/v1/events and verify live enrichment & label recomputation
+        token = create_access_token({"sub": admin.username})
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            client.cookies.set("access_token", token)
+            r = await client.get(f"/api/v1/events?device_id={dev.id}&per_page=50")
+            assert r.status_code == 200
+            by_eid = {it["event_id"]: it for it in r.json()["items"]}
+
+            s_item = by_eid[ev_short_old.event_id]
+            assert s_item["employee_no"] == padded_emp
+            assert s_item["person_name"] == person.full_name
+
+            c_item = by_eid[ev_card_old.event_id]
+            assert c_item["employee_no"] == padded_emp
+            assert c_item["person_name"] == person.full_name
+
+            m27_item = by_eid[ev_legacy_27.event_id]
+            assert m27_item["event_type"] == "EVENT"
+            assert m27_item["event_label"] == "Mở cửa bất thường"
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        await db.execute(delete(AccessEvent).where(AccessEvent.device_id == dev.id))
+        await person_service.delete_person(db, person.id)
+        await db.delete(dev)
+        await db.delete(admin)
+        await db.commit()

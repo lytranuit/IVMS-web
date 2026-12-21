@@ -112,6 +112,149 @@ def parse_event_time(value: str | datetime | None) -> datetime:
     return ensure_aware_utc(dt)
 
 
+def _candidate_employee_nos(emp_no: str | None) -> list[str]:
+    """Return candidate employee_no keys covering both unpadded ('463') and 8-digit ('00000463') forms."""
+    raw = str(emp_no or "").strip()
+    if not raw:
+        return []
+    candidates: list[str] = [raw]
+    if raw.isdigit():
+        padded = raw.zfill(8)
+        if padded not in candidates:
+            candidates.append(padded)
+        stripped = raw.lstrip("0") or "0"
+        if stripped not in candidates:
+            candidates.append(stripped)
+    return candidates
+
+
+def _candidate_card_nos(card_no: str | None) -> list[str]:
+    raw = str(card_no or "").strip()
+    if not raw:
+        return []
+    candidates: list[str] = [raw]
+    if raw.isdigit():
+        stripped = raw.lstrip("0")
+        if stripped and stripped not in candidates:
+            candidates.append(stripped)
+    return candidates
+
+
+async def _find_person_for_event(
+    db: AsyncSession,
+    employee_no: str | None,
+    card_no: str | None,
+    person_cache: dict[str, Person | None] | None = None,
+) -> Person | None:
+    """Resolve a Person record by employee_no (raw/zfill(8)/stripped) or card_no."""
+    emp_candidates = _candidate_employee_nos(employee_no)
+    if emp_candidates:
+        if person_cache is not None:
+            for cand in emp_candidates:
+                if cand in person_cache and person_cache[cand] is not None:
+                    return person_cache[cand]
+            if all(cand in person_cache for cand in emp_candidates):
+                person = None
+            else:
+                matches = list((await db.execute(
+                    select(Person).where(Person.employee_no.in_(emp_candidates))
+                )).scalars().all())
+                by_no = {p.employee_no: p for p in matches}
+                person = next((by_no[c] for c in emp_candidates if c in by_no), None)
+                for cand in emp_candidates:
+                    person_cache[cand] = person
+                if person is not None:
+                    person_cache[person.employee_no] = person
+                if person is not None:
+                    return person
+        else:
+            matches = list((await db.execute(
+                select(Person).where(Person.employee_no.in_(emp_candidates))
+            )).scalars().all())
+            by_no = {p.employee_no: p for p in matches}
+            person = next((by_no[c] for c in emp_candidates if c in by_no), None)
+            if person is not None:
+                return person
+
+    card_candidates = _candidate_card_nos(card_no)
+    if card_candidates:
+        card_row = (await db.execute(
+            select(PersonCard).where(PersonCard.card_no.in_(card_candidates))
+        )).scalars().first()
+        if card_row is not None:
+            person = await db.get(Person, card_row.person_id)
+            if person is not None:
+                if person_cache is not None:
+                    for cand in _candidate_employee_nos(person.employee_no):
+                        person_cache[cand] = person
+                return person
+    return None
+
+
+async def enrich_events_with_persons(
+    db: AsyncSession,
+    events: list[AccessEvent],
+) -> dict[int, tuple[str | None, str | None]]:
+    """Batch-resolve missing person_name / canonical employee_no for events at read time."""
+    if not events:
+        return {}
+    need_events = [
+        ev for ev in events
+        if (not (ev.person_name or "").strip())
+        or (not (ev.employee_no or "").strip() and bool((ev.card_no or "").strip()))
+    ]
+    if not need_events:
+        return {}
+
+    emp_keys: set[str] = set()
+    card_keys: set[str] = set()
+    for ev in need_events:
+        for cand in _candidate_employee_nos(ev.employee_no):
+            emp_keys.add(cand)
+        for cand in _candidate_card_nos(ev.card_no):
+            card_keys.add(cand)
+
+    person_by_emp: dict[str, tuple[str, str]] = {}
+    if emp_keys:
+        rows = (await db.execute(
+            select(Person.employee_no, Person.full_name).where(Person.employee_no.in_(list(emp_keys)))
+        )).all()
+        for emp_no_db, full_name in rows:
+            for cand in _candidate_employee_nos(emp_no_db):
+                person_by_emp.setdefault(cand, (emp_no_db, full_name))
+
+    person_by_card: dict[str, tuple[str, str]] = {}
+    if card_keys:
+        rows = (await db.execute(
+            select(PersonCard.card_no, Person.employee_no, Person.full_name)
+            .join(Person, Person.id == PersonCard.person_id)
+            .where(PersonCard.card_no.in_(list(card_keys)))
+        )).all()
+        for cno_db, emp_no_db, full_name in rows:
+            for cand in _candidate_card_nos(cno_db):
+                person_by_card.setdefault(cand, (emp_no_db, full_name))
+
+    resolved: dict[int, tuple[str | None, str | None]] = {}
+    for ev in need_events:
+        match: tuple[str, str] | None = None
+        for cand in _candidate_employee_nos(ev.employee_no):
+            if cand in person_by_emp:
+                match = person_by_emp[cand]
+                break
+        if match is None:
+            for cand in _candidate_card_nos(ev.card_no):
+                if cand in person_by_card:
+                    match = person_by_card[cand]
+                    break
+        if match is not None:
+            resolved_emp, resolved_name = match
+            resolved[ev.id] = (
+                resolved_emp or ev.employee_no,
+                (ev.person_name or "").strip() or resolved_name,
+            )
+    return resolved
+
+
 async def ingest_raw_event_record(
     db: AsyncSession,
     device: Device | None,
@@ -127,8 +270,10 @@ async def ingest_raw_event_record(
         return None
     serial_no = item.get("serialNo")
     time_val = item.get("time") or item.get("eventTime") or item.get("dateTime")
-    employee_no = item.get("employeeNoString") or item.get("employeeNo") or ""
-    employee_no = str(employee_no).strip() or None
+    raw_emp = item.get("employeeNoString") or item.get("employeeNo") or ""
+    employee_no = str(raw_emp).strip() or None
+    if employee_no == "0":
+        employee_no = None
     major = item.get("major") if item.get("major") is not None else item.get("majorEventType")
     minor = item.get("minor") if item.get("minor") is not None else item.get("subEventType")
     card_no = str(item.get("cardNo")).strip() or None if item.get("cardNo") is not None else None
@@ -157,30 +302,10 @@ async def ingest_raw_event_record(
     if existing.scalar_one_or_none() is not None:
         return None
 
-    person: Person | None = None
+    person = await _find_person_for_event(db, employee_no, card_no, person_cache=person_cache)
     person_name = None
-    if employee_no:
-        if person_cache is not None and employee_no in person_cache:
-            person = person_cache[employee_no]
-        else:
-            person = (await db.execute(
-                select(Person).where(Person.employee_no == employee_no)
-            )).scalar_one_or_none()
-            if person_cache is not None:
-                person_cache[employee_no] = person
-    elif card_no:
-        # Enrich employee_no and person_name from local PersonCard when card-only event arrives
-        card_row = (await db.execute(
-            select(PersonCard).where(PersonCard.card_no == card_no)
-        )).scalar_one_or_none()
-        if card_row is not None:
-            person = await db.get(Person, card_row.person_id)
-            if person is not None:
-                employee_no = person.employee_no
-                if person_cache is not None:
-                    person_cache[employee_no] = person
-
     if person is not None:
+        employee_no = person.employee_no
         person_name = person.full_name
         if not card_no and person.cards:
             card_no = person.cards[0].card_no
@@ -379,15 +504,24 @@ async def get_recent_events(db: AsyncSession, limit: int = 10) -> list[AccessEve
     return list(result.scalars().all())
 
 
-def event_to_dict(ev: AccessEvent, door_label: str | None = None) -> dict:
+def event_to_dict(
+    ev: AccessEvent,
+    door_label: str | None = None,
+    *,
+    employee_no: str | None = None,
+    person_name: str | None = None,
+) -> dict:
     ts = ev.timestamp
+    has_codes = ev.major is not None and ev.minor is not None
+    effective_type = event_kind(ev.major, ev.minor) if has_codes else ev.event_type
+    effective_label = label_for(ev.major, ev.minor) if has_codes else ev.event_label
     return {
         "id": ev.id,
         "event_id": ev.event_id,
         "device_id": ev.device_id,
         "device_name": ev.device_name,
-        "employee_no": ev.employee_no,
-        "person_name": ev.person_name,
+        "employee_no": employee_no if employee_no is not None else ev.employee_no,
+        "person_name": person_name if person_name is not None else ev.person_name,
         "event_time": to_local(ts, settings.timezone).strftime("%Y-%m-%d %H:%M:%S") if ts else "",
         "event_time_iso": ts.isoformat() if ts else "",
         "major": ev.major,
@@ -396,8 +530,8 @@ def event_to_dict(ev: AccessEvent, door_label: str | None = None) -> dict:
         "door_label": door_label or (f"Cửa {ev.door_no}" if ev.door_no is not None else ""),
         "card_no": ev.card_no,
         "verify_mode": ev.verify_mode,
-        "event_type": ev.event_type,
-        "event_label": ev.event_label,
+        "event_type": effective_type,
+        "event_label": effective_label,
         "sql_synced": bool(ev.sql_synced),
         "sql_synced_at": ev.sql_synced_at.isoformat() if ev.sql_synced_at else None,
         "sql_sync_error": ev.sql_sync_error,
@@ -409,12 +543,14 @@ async def export_events_csv(db: AsyncSession, **filters) -> str:
         "device_id", "employee_no", "q", "start", "end", "result")})
     query = query.order_by(AccessEvent.timestamp.desc(), AccessEvent.id.desc()).limit(10000)
     rows = list((await db.execute(query)).scalars().all())
+    enriched = await enrich_events_with_persons(db, rows)
     out = io.StringIO()
     writer = csv.writer(out)
     writer.writerow(["Thời gian", "Thiết bị", "Mã NV", "Họ tên", "Thẻ", "Cửa",
                      "Major", "Minor", "Kết quả", "Mô tả", "Xác thực"])
     for ev in rows:
-        d = event_to_dict(ev)
+        emp_override, name_override = enriched.get(ev.id, (None, None))
+        d = event_to_dict(ev, employee_no=emp_override, person_name=name_override)
         writer.writerow([d["event_time"], d["device_name"] or "", d["employee_no"] or "",
                          d["person_name"] or "", d["card_no"] or "",
                          d["door_no"] if d["door_no"] is not None else "",

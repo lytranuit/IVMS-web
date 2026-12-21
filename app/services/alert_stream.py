@@ -89,11 +89,25 @@ def _normalize_alert_dict(payload: dict[str, Any]) -> dict[str, Any] | None:
         or datetime.now(timezone.utc).isoformat()
     )
 
-    emp_no = src.get("employeeNoString") or src.get("employeeNo") or payload.get("employeeNoString") or ""
-    emp_no = str(emp_no).strip()
+    raw_emp = (
+        src.get("employeeNoString")
+        or src.get("employeeNo")
+        or payload.get("employeeNoString")
+        or payload.get("employeeNo")
+        or ""
+    )
+    emp_no = str(raw_emp).strip()
+    if emp_no == "0":
+        emp_no = ""
     card_no = src.get("cardNo") or payload.get("cardNo") or ""
     card_no = str(card_no).strip()
-    name = src.get("name") or src.get("personName") or payload.get("name") or ""
+    name = (
+        src.get("name")
+        or src.get("personName")
+        or payload.get("name")
+        or payload.get("personName")
+        or ""
+    )
     name = str(name).strip()
 
     door_no = _to_int(

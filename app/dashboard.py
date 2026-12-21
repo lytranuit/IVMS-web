@@ -107,7 +107,16 @@ async def dashboard_page(
     person_total = (await db.execute(select(func.count(Person.id)))).scalar() or 0
     group_total = (await db.execute(select(func.count(AccessGroup.id)))).scalar() or 0
     events_today = await event_service.get_today_event_count(db)
-    recent_events = [event_service.event_to_dict(e) for e in await event_service.get_recent_events(db, limit=8)]
+    recent_rows = await event_service.get_recent_events(db, limit=8)
+    enriched_recent = await event_service.enrich_events_with_persons(db, recent_rows)
+    recent_events = [
+        event_service.event_to_dict(
+            e,
+            employee_no=enriched_recent.get(e.id, (None, None))[0],
+            person_name=enriched_recent.get(e.id, (None, None))[1],
+        )
+        for e in recent_rows
+    ]
     return templates.TemplateResponse(request, "dashboard/index.html", {
         "user_role": current_user.role,
         "stats": {
