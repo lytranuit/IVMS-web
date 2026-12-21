@@ -1,8 +1,9 @@
 import hmac
-from datetime import datetime
+import logging
+from datetime import datetime, timedelta, timezone
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
 from pydantic import BaseModel
 from sqlalchemy import select
@@ -11,12 +12,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.csrf import require_csrf
 from app.core.database import get_db
+from app.core.datetime_utils import ensure_aware_utc
 from app.core.deps import require_role
 from app.core.security import verify_webhook_signature
 from app.models.device import Device
 from app.models.user import User
 from app.services import alert_stream, audit_service, event_service, person_service
 
+logger = logging.getLogger("hik-access")
 router = APIRouter(prefix="/api/v1/events", tags=["Access Events"])
 
 ANY_ROLE = ("ADMIN", "HR", "VIEWER")
@@ -26,6 +29,8 @@ class EventSyncIn(BaseModel):
     hours: float = 24
     device_id: int | None = None
     device_ids: list[int] | None = None
+    start: str | None = None
+    end: str | None = None
 
 
 def _ip(request: Request) -> str | None:
@@ -123,30 +128,61 @@ async def list_events(
 
 @router.post("/sync", dependencies=[Depends(require_csrf)])
 async def sync_events(
-    body: EventSyncIn, request: Request,
+    request: Request,
+    body: EventSyncIn | None = Body(default=None),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_role("ADMIN")),
 ):
-    hours = max(0.1, min(float(body.hours or 24), 168.0))
-    device_ids = list(body.device_ids or [])
-    if body.device_id:
-        device_ids = [body.device_id]
-    results = await event_service.sync_all_events(db, hours=hours, device_ids=device_ids or None)
-    totals = {
-        "fetched": sum(int(r.get("fetched") or 0) for r in results),
-        "synced": sum(int(r.get("synced") or 0) for r in results),
-        "skipped": sum(int(r.get("skipped") or 0) for r in results),
-        "failed_devices": sum(1 for r in results if r.get("error")),
-    }
-    await audit_service.log(
-        db, current_user.username, "EVENTS_SYNC", "event", None,
-        f"devices={len(results)} synced={totals['synced']} skipped={totals['skipped']}",
-        _ip(request),
+    payload = body or EventSyncIn()
+    hours = max(0.1, min(float(payload.hours or 24), 168.0))
+    device_ids = list(payload.device_ids or [])
+    if payload.device_id:
+        device_ids = [payload.device_id]
+
+    start_dt = person_service.parse_datetime_input(payload.start) if payload.start else None
+    end_dt = person_service.parse_datetime_input(payload.end) if payload.end else None
+    effective_end = ensure_aware_utc(end_dt) if end_dt is not None else (datetime.now(timezone.utc) + timedelta(minutes=5))
+    effective_start = ensure_aware_utc(start_dt) if start_dt is not None else (effective_end - timedelta(hours=hours))
+    if effective_start >= effective_end:
+        effective_start = effective_end - timedelta(hours=hours)
+
+    # Phase 1 (read-only): load target devices without acquiring a DB write lock
+    devices = await event_service.load_sync_devices(db, device_ids=device_ids or None, active_only=True)
+    # Phase 2 (zero DB I/O): fetch concurrently across devices
+    fetched_items = await event_service.fetch_devices_events_concurrent(
+        devices,
+        start_time=effective_start,
+        end_time=effective_end,
     )
-    await db.commit()
+    # Phase 3 (short serialized write transaction): chunked person-only insert + audit + commit
+    async with event_service.get_event_write_lock():
+        results = await event_service.persist_fetched_device_events(db, fetched_items, log_when_empty=True)
+        totals = {
+            "fetched": sum(int(r.get("fetched") or 0) for r in results),
+            "synced": sum(int(r.get("synced") or 0) for r in results),
+            "skipped": sum(int(r.get("skipped") or 0) for r in results),
+            "skipped_no_person": sum(int(r.get("skipped_no_person") or 0) for r in results),
+            "skipped_duplicates": sum(int(r.get("skipped_duplicates") or 0) for r in results),
+            "failed_devices": sum(1 for r in results if r.get("error")),
+        }
+        await audit_service.log(
+            db, current_user.username, "EVENTS_SYNC", "event", None,
+            (
+                f"devices={len(results)} synced={totals['synced']} "
+                f"skipped={totals['skipped']} no_person={totals['skipped_no_person']} "
+                f"failed={totals['failed_devices']}"
+            ),
+            _ip(request),
+        )
+        await db.commit()
+
     if totals["synced"] > 0:
-        from app.services import sql_server_service
-        sql_server_service.notify_new_events()
+        try:
+            from app.services import sql_server_service
+            sql_server_service.notify_new_events()
+        except Exception as e:
+            logger.warning("SQL Server notify after events sync failed: %s", e)
+
     return {"status": "ok", "devices": results, "totals": totals}
 
 
@@ -175,22 +211,27 @@ async def hikvision_push_webhook(
     skipped = 0
     matched_device_name = None
 
-    for item in parsed_events:
-        device = await alert_stream.resolve_device_for_push(db, item, client_ip=client_ip)
-        if device is not None:
-            matched_device_name = device.name
-        ev = await event_service.ingest_raw_event_record(
-            db, device, item, source_ip=client_ip,
-        )
-        if ev is not None:
-            accepted += 1
-        else:
-            skipped += 1
+    async with event_service.get_event_write_lock():
+        person_index = await event_service.load_person_lookup_index(db)
+        for item in parsed_events:
+            device = await alert_stream.resolve_device_for_push(db, item, client_ip=client_ip)
+            if device is not None:
+                matched_device_name = device.name
+            ev = await event_service.ingest_raw_event_record(
+                db, device, item, source_ip=client_ip, person_index=person_index,
+            )
+            if ev is not None:
+                accepted += 1
+            else:
+                skipped += 1
+        await db.commit()
 
-    await db.commit()
     if accepted > 0:
-        from app.services import sql_server_service
-        sql_server_service.notify_new_events()
+        try:
+            from app.services import sql_server_service
+            sql_server_service.notify_new_events()
+        except Exception as e:
+            logger.warning("SQL Server notify after webhook failed: %s", e)
 
     return {
         "status": "ok",

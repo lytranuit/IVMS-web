@@ -109,6 +109,7 @@ async def run_fast_poll_once(device_ids: list[int] | None = None) -> dict:
                 )
                 .order_by(Device.name)
             )).scalars().all())
+            eligible: list[Device] = []
             for device in devices:
                 if access_group_service.is_device_busy_applying(device):
                     logger.debug("Fast-Poll yielding %s: bulk Apply in progress", device.name)
@@ -116,33 +117,95 @@ async def run_fast_poll_once(device_ids: list[int] | None = None) -> dict:
                 if device.id in _in_flight_device_ids:
                     logger.debug("Fast-Poll yielding %s: regular poll in progress", device.name)
                     continue
-                polled_ids.append(device.id)
+                eligible.append(device)
+
+            if not eligible:
+                return {"polled": 0, "synced": 0, "device_ids": []}
+
+            sem = asyncio.Semaphore(POLL_CONCURRENCY)
+            host_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+
+            async def _fetch_fast(device: Device) -> dict:
+                start, end, next_watermark, _ = _compute_poll_window(
+                    device.id, lookback_minutes=POLL_LOOKBACK_MINUTES,
+                )
                 _in_flight_device_ids.add(device.id)
                 try:
-                    res = await _sync_events_incremental(
-                        db,
-                        device,
-                        lookback_minutes=POLL_LOOKBACK_MINUTES,
-                        log_when_empty=False,
-                    )
-                    synced = int(res.get("synced") or 0)
-                    err = res.get("error")
-                    if synced > 0 or err:
-                        await db.commit()
-                    total_synced += synced
-                    alert_stream.alert_stream_manager.record_fast_poll_result(
-                        device.id, synced=synced, error=err
-                    )
-                    if synced > 0:
-                        sql_server_service.notify_new_events()
+                    async with host_locks[device.host]:
+                        async with sem:
+                            if access_group_service.is_device_busy_applying(device):
+                                return {"device": device, "skipped": True}
+                            adapter = device_service.adapter_for_device(device)
+                            raw_events = await asyncio.wait_for(
+                                adapter.fetch_events_raw(start_time=start, end_time=end),
+                                timeout=20.0,
+                            )
+                            return {
+                                "device": device,
+                                "skipped": False,
+                                "start": start,
+                                "end": end,
+                                "next_watermark": next_watermark,
+                                "raw_events": raw_events,
+                                "auth_failed": bool(getattr(adapter, "auth_failed", False)),
+                                "error": getattr(adapter, "last_error", None),
+                            }
                 except Exception as e:
-                    await db.rollback()
-                    alert_stream.alert_stream_manager.record_fast_poll_result(
-                        device.id, synced=0, error=str(e)
-                    )
-                    logger.debug("Fast-Poll %s exception: %s", device.name, e)
+                    return {
+                        "device": device,
+                        "skipped": False,
+                        "start": start,
+                        "end": end,
+                        "next_watermark": next_watermark,
+                        "raw_events": [],
+                        "auth_failed": False,
+                        "error": str(e),
+                    }
                 finally:
                     _in_flight_device_ids.discard(device.id)
+
+            fetched_batch = await asyncio.gather(*(_fetch_fast(d) for d in eligible))
+
+            async with event_service.get_event_write_lock():
+                person_index = await event_service.load_person_lookup_index(db)
+                for item in fetched_batch:
+                    if item.get("skipped"):
+                        continue
+                    device = item["device"]
+                    polled_ids.append(device.id)
+                    try:
+                        res = await event_service.sync_device_events(
+                            db,
+                            device,
+                            start_time=item["start"],
+                            end_time=item["end"],
+                            log_when_empty=False,
+                            prefetched_raw_events=item["raw_events"],
+                            prefetched_error=item["error"],
+                            prefetched_auth_failed=item["auth_failed"],
+                            person_index=person_index,
+                        )
+                        synced = int(res.get("synced") or 0)
+                        err = res.get("error")
+                        if not err:
+                            _last_polled_at_by_device[device.id] = item["next_watermark"]
+                        if synced > 0 or err or item.get("auth_failed"):
+                            await db.commit()
+                        total_synced += synced
+                        alert_stream.alert_stream_manager.record_fast_poll_result(
+                            device.id, synced=synced, error=err
+                        )
+                    except Exception as e:
+                        await db.rollback()
+                        alert_stream.alert_stream_manager.record_fast_poll_result(
+                            device.id, synced=0, error=str(e)
+                        )
+                        logger.debug("Fast-Poll %s exception: %s", device.name, e)
+            if total_synced > 0:
+                try:
+                    sql_server_service.notify_new_events()
+                except Exception as e:
+                    logger.debug("Fast-Poll SQL notify failed: %s", e)
         except Exception as e:
             await db.rollback()
             logger.debug("Fast-Poll cycle failed: %s", e)
@@ -247,30 +310,33 @@ async def run_poll_once():
             )
 
             total_synced = 0
-            for item in fetched_batch:
-                if item.get("skipped"):
-                    continue
-                device = item["device"]
-                try:
-                    res = await event_service.sync_device_events(
-                        db,
-                        device,
-                        start_time=item["start"],
-                        end_time=item["end"],
-                        log_when_empty=bool(item.get("is_backfill")),
-                        prefetched_raw_events=item["raw_events"],
-                        prefetched_error=item["error"],
-                        prefetched_auth_failed=item["auth_failed"],
-                    )
-                    if not res.get("error"):
-                        _last_polled_at_by_device[device.id] = item["next_watermark"]
-                    await db.commit()
-                    total_synced += res.get("synced", 0)
-                    if res.get("error"):
-                        logger.warning("Event sync %s: %s", device.name, res["error"])
-                except Exception as e:
-                    await db.rollback()
-                    logger.warning("Event sync %s exception: %s", device.name, e)
+            async with event_service.get_event_write_lock():
+                person_index = await event_service.load_person_lookup_index(db)
+                for item in fetched_batch:
+                    if item.get("skipped"):
+                        continue
+                    device = item["device"]
+                    try:
+                        res = await event_service.sync_device_events(
+                            db,
+                            device,
+                            start_time=item["start"],
+                            end_time=item["end"],
+                            log_when_empty=bool(item.get("is_backfill")),
+                            prefetched_raw_events=item["raw_events"],
+                            prefetched_error=item["error"],
+                            prefetched_auth_failed=item["auth_failed"],
+                            person_index=person_index,
+                        )
+                        if not res.get("error"):
+                            _last_polled_at_by_device[device.id] = item["next_watermark"]
+                        await db.commit()
+                        total_synced += res.get("synced", 0)
+                        if res.get("error"):
+                            logger.warning("Event sync %s: %s", device.name, res["error"])
+                    except Exception as e:
+                        await db.rollback()
+                        logger.warning("Event sync %s exception: %s", device.name, e)
             if total_synced:
                 logger.info("Event polling synced %d new events", total_synced)
             try:

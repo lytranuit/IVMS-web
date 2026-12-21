@@ -441,7 +441,7 @@ class AlertStreamManager:
         if backup_service.is_restore_in_progress():
             return False
 
-        async with self._db_write_lock:
+        async with event_service.get_event_write_lock():
             async with async_session_factory() as db:
                 try:
                     device = await db.get(Device, device_id)
@@ -451,7 +451,10 @@ class AlertStreamManager:
                     if ev is None:
                         return False
                     await db.commit()
-                    sql_server_service.notify_new_events()
+                    try:
+                        sql_server_service.notify_new_events()
+                    except Exception as notify_err:
+                        logger.debug("AlertStream SQL notify failed: %s", notify_err)
                     return True
                 except Exception as e:
                     await db.rollback()
@@ -459,9 +462,10 @@ class AlertStreamManager:
                     return False
 
     async def _trip_auth_error(self, device_id: int) -> None:
+        from app.services import event_service
         from app.services.device_service import mark_device_auth_error
 
-        async with self._db_write_lock:
+        async with event_service.get_event_write_lock():
             async with async_session_factory() as db:
                 try:
                     device = await db.get(Device, device_id)

@@ -269,12 +269,23 @@ async def test_poller_startup_24h_backfill_not_masked_by_recent_alertstream_even
     poller.reset_poll_watermarks(dev_id)
 
     now_utc = datetime.now(timezone.utc)
-    # 1. AlertStream inserts a fresh minor 27 door-sensor event at time T = now
+    # 1. AlertStream non-person minor 27 event is dropped; a fresh person event at T = now is inserted
+    non_person_item = {
+        "serialNo": 99000,
+        "time": now_utc.isoformat(timespec="seconds"),
+        "major": 5,
+        "minor": 27,
+        "doorNo": 1,
+    }
+    assert await event_service.ingest_raw_event(db, dev, non_person_item) is False
+
     alert_item = {
         "serialNo": 99001,
         "time": now_utc.isoformat(timespec="seconds"),
         "major": 5,
-        "minor": 27,
+        "minor": 1,
+        "employeeNoString": "00000999",
+        "name": "Test Recent Alert User",
         "doorNo": 1,
     }
     inserted = await event_service.ingest_raw_event(db, dev, alert_item)
@@ -382,7 +393,7 @@ async def test_poller_startup_24h_backfill_not_masked_by_recent_alertstream_even
         )
         minors = sorted(r.minor for r in rows)
         emp_nos = sorted(r.employee_no for r in rows if r.minor == 38)
-        assert minors == [27, 38, 38]
+        assert minors == [1, 38, 38]
         assert emp_nos == ["00000017", "00000368"]
 
         # Attempt 3 uses incremental RAM watermark (~3 min lookback + 5 min ahead = ~8 min), NOT 24h!

@@ -94,8 +94,12 @@ function showAlert(msg,type){
   window.scrollTo({top:0,behavior:'smooth'});
 }
 async function api(url,opts={}){
-  const r=await fetch(url,opts); let data=null; try{data=await r.json();}catch(e){}
-  if(!r.ok) throw new Error((data&&data.detail)||('HTTP '+r.status)); return data;
+  const r=await fetch(url,opts);
+  const rawText=await r.text();
+  let data=null;
+  if(rawText){try{data=JSON.parse(rawText);}catch(e){}}
+  if(!r.ok) throw new Error((data&&data.detail)||(rawText&&rawText.slice(0,200))||('HTTP '+r.status));
+  return data;
 }
 function toIso(v){
   if(!v) return '';
@@ -155,13 +159,29 @@ async function loadEvents(page){
 }
 async function syncEvents(){
   const btn=document.getElementById('btnSync');
-  const hours=prompt('Đồng bộ sự kiện trong bao nhiêu giờ gần nhất? (tối đa 168)', '24');
+  const devId=document.getElementById('fDevice').value;
+  const scopeLabel=devId ? 'thiết bị đang chọn' : 'tất cả thiết bị';
+  const hours=prompt('Đồng bộ sự kiện nhân sự ('+scopeLabel+') trong bao nhiêu giờ gần nhất? (tối đa 168)', '24');
   if(hours===null) return;
+  const payload={hours:parseFloat(hours)||24};
+  if(devId) payload.device_id=parseInt(devId,10);
+  const startIso=toIso(document.getElementById('fStart').value);
+  const endIso=toIso(document.getElementById('fEnd').value);
+  if(startIso) payload.start=startIso;
+  if(endIso) payload.end=endIso;
   btn.disabled=true; btn.innerHTML='<span class="spinner-border spinner-border-sm"></span> Đang đồng bộ...';
   try{
-    const res=await api('/api/v1/events/sync',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({hours:parseFloat(hours)||24})});
+    const res=await api('/api/v1/events/sync',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
     const t=res.totals||{};
-    showAlert('Đồng bộ xong: '+t.synced+' sự kiện mới, '+t.skipped+' bỏ qua, '+t.failed_devices+' thiết bị lỗi', t.failed_devices?'warning':'success');
+    const noPerson=t.skipped_no_person||0;
+    const dups=t.skipped_duplicates!=null ? t.skipped_duplicates : Math.max(0,(t.skipped||0)-noPerson);
+    let msg='Đã đồng bộ '+(t.synced||0)+' sự kiện nhân sự';
+    const skipParts=[];
+    if(noPerson>0) skipParts.push(noPerson+' sự kiện không có người');
+    if(dups>0) skipParts.push(dups+' trùng lặp');
+    if(skipParts.length) msg+=' (bỏ qua '+skipParts.join(', ')+')';
+    if(t.failed_devices>0) msg+=', '+t.failed_devices+' thiết bị lỗi';
+    showAlert(msg, t.failed_devices?'warning':'success');
     loadEvents(1);
   }catch(e){showAlert('Lỗi: '+e.message,'danger');}
   btn.disabled=false; btn.innerHTML='<i class="bi bi-cloud-arrow-down"></i> Đồng bộ từ thiết bị';
