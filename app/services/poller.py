@@ -1,45 +1,79 @@
 import asyncio
 import logging
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 
 from app.core.database import async_session_factory
-from app.models.access_event import AccessEvent
 from app.models.device import Device
-from app.services import event_service
+from app.services import device_service, event_service
 from app.services.device_service import check_all_devices
 
 logger = logging.getLogger("hik-access")
 
-POLL_INTERVAL_SECONDS = 60
+POLL_INTERVAL_SECONDS = 20
 FAST_POLL_INTERVAL_SECONDS = 5
+STARTUP_BACKFILL_HOURS = 24
+POLL_LOOKBACK_MINUTES = 3
+POLL_CONCURRENCY = 6
+
+# Per-device Poller watermark in RAM, completely decoupled from AlertStream's MAX(timestamp).
+# First poll after startup for any device not yet in this dict automatically backfills 24h.
+_last_polled_at_by_device: dict[int, datetime] = {}
+_in_flight_device_ids: set[int] = set()
+
+
+def reset_poll_watermarks(device_id: int | None = None) -> None:
+    """Clear in-memory poller watermark(s) so the next poll runs a 24h backfill."""
+    if device_id is None:
+        _last_polled_at_by_device.clear()
+    else:
+        _last_polled_at_by_device.pop(device_id, None)
+
+
+def _compute_poll_window(
+    device_id: int,
+    lookback_minutes: int = POLL_LOOKBACK_MINUTES,
+    backfill_hours: int = STARTUP_BACKFILL_HOURS,
+    now: datetime | None = None,
+) -> tuple[datetime, datetime, datetime, bool]:
+    """Return (start, end, next_watermark, is_startup_backfill) for a device poll."""
+    now_utc = now or datetime.now(timezone.utc)
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
+    end = now_utc + timedelta(minutes=5)
+    next_watermark = end - timedelta(minutes=5)
+    last_polled = _last_polled_at_by_device.get(device_id)
+    if last_polled is None:
+        start = now_utc - timedelta(hours=backfill_hours)
+        return start, end, next_watermark, True
+    if last_polled.tzinfo is None:
+        last_polled = last_polled.replace(tzinfo=timezone.utc)
+    start = last_polled - timedelta(minutes=lookback_minutes)
+    return start, end, next_watermark, False
 
 
 async def _sync_events_incremental(
     db,
     device: Device,
-    lookback_minutes: int = 5,
+    lookback_minutes: int = POLL_LOOKBACK_MINUTES,
     log_when_empty: bool = True,
 ) -> dict:
-    last = (await db.execute(
-        select(func.max(AccessEvent.timestamp)).where(AccessEvent.device_id == device.id)
-    )).scalar()
-    now = datetime.now(timezone.utc)
-    if last is not None:
-        if last.tzinfo is None:
-            last = last.replace(tzinfo=timezone.utc)
-        start = last - timedelta(minutes=lookback_minutes)
-    else:
-        start = now - timedelta(hours=1)
-    end = now + timedelta(minutes=5)
-    return await event_service.sync_device_events(
+    start, end, next_watermark, _ = _compute_poll_window(
+        device.id,
+        lookback_minutes=lookback_minutes,
+    )
+    res = await event_service.sync_device_events(
         db,
         device,
         start_time=start,
         end_time=end,
         log_when_empty=log_when_empty,
     )
+    if not res.get("error"):
+        _last_polled_at_by_device[device.id] = next_watermark
+    return res
 
 
 async def run_fast_poll_once(device_ids: list[int] | None = None) -> dict:
@@ -79,12 +113,16 @@ async def run_fast_poll_once(device_ids: list[int] | None = None) -> dict:
                 if access_group_service.is_device_busy_applying(device):
                     logger.debug("Fast-Poll yielding %s: bulk Apply in progress", device.name)
                     continue
+                if device.id in _in_flight_device_ids:
+                    logger.debug("Fast-Poll yielding %s: regular poll in progress", device.name)
+                    continue
                 polled_ids.append(device.id)
+                _in_flight_device_ids.add(device.id)
                 try:
                     res = await _sync_events_incremental(
                         db,
                         device,
-                        lookback_minutes=3,
+                        lookback_minutes=POLL_LOOKBACK_MINUTES,
                         log_when_empty=False,
                     )
                     synced = int(res.get("synced") or 0)
@@ -103,6 +141,8 @@ async def run_fast_poll_once(device_ids: list[int] | None = None) -> dict:
                         device.id, synced=0, error=str(e)
                     )
                     logger.debug("Fast-Poll %s exception: %s", device.name, e)
+                finally:
+                    _in_flight_device_ids.discard(device.id)
         except Exception as e:
             await db.rollback()
             logger.debug("Fast-Poll cycle failed: %s", e)
@@ -150,13 +190,80 @@ async def run_poll_once():
                 )
                 .order_by(Device.name)
             )).scalars().all())
-            total_synced = 0
+            eligible_devices: list[Device] = []
             for device in devices:
                 if access_group_service.is_device_busy_applying(device):
                     logger.debug("Event poll yielding %s: bulk Apply in progress", device.name)
                     continue
+                if device.id in _in_flight_device_ids:
+                    logger.debug("Event poll yielding %s: fast-poll in progress", device.name)
+                    continue
+                eligible_devices.append(device)
+
+            sem = asyncio.Semaphore(POLL_CONCURRENCY)
+            host_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+
+            async def _fetch_device_events(device: Device) -> dict:
+                start, end, next_watermark, is_backfill = _compute_poll_window(device.id)
+                _in_flight_device_ids.add(device.id)
                 try:
-                    res = await _sync_events_incremental(db, device)
+                    async with host_locks[device.host]:
+                        async with sem:
+                            if access_group_service.is_device_busy_applying(device):
+                                return {"device": device, "skipped": True}
+                            adapter = device_service.adapter_for_device(device)
+                            raw_events = await adapter.fetch_events_raw(
+                                start_time=start,
+                                end_time=end,
+                            )
+                            return {
+                                "device": device,
+                                "skipped": False,
+                                "start": start,
+                                "end": end,
+                                "next_watermark": next_watermark,
+                                "is_backfill": is_backfill,
+                                "raw_events": raw_events,
+                                "auth_failed": bool(getattr(adapter, "auth_failed", False)),
+                                "error": getattr(adapter, "last_error", None),
+                            }
+                except Exception as e:
+                    return {
+                        "device": device,
+                        "skipped": False,
+                        "start": start,
+                        "end": end,
+                        "next_watermark": next_watermark,
+                        "is_backfill": is_backfill,
+                        "raw_events": [],
+                        "auth_failed": False,
+                        "error": str(e),
+                    }
+                finally:
+                    _in_flight_device_ids.discard(device.id)
+
+            fetched_batch = await asyncio.gather(
+                *(_fetch_device_events(d) for d in eligible_devices)
+            )
+
+            total_synced = 0
+            for item in fetched_batch:
+                if item.get("skipped"):
+                    continue
+                device = item["device"]
+                try:
+                    res = await event_service.sync_device_events(
+                        db,
+                        device,
+                        start_time=item["start"],
+                        end_time=item["end"],
+                        log_when_empty=bool(item.get("is_backfill")),
+                        prefetched_raw_events=item["raw_events"],
+                        prefetched_error=item["error"],
+                        prefetched_auth_failed=item["auth_failed"],
+                    )
+                    if not res.get("error"):
+                        _last_polled_at_by_device[device.id] = item["next_watermark"]
                     await db.commit()
                     total_synced += res.get("synced", 0)
                     if res.get("error"):

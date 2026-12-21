@@ -356,7 +356,10 @@ async def ingest_raw_event(db: AsyncSession, device: Device, item: dict,
 async def sync_device_events(db: AsyncSession, device: Device, hours: float = 24,
                              start_time: datetime | None = None,
                              end_time: datetime | None = None,
-                             log_when_empty: bool = True) -> dict:
+                             log_when_empty: bool = True,
+                             prefetched_raw_events: list[dict] | None = None,
+                             prefetched_error: str | None = None,
+                             prefetched_auth_failed: bool = False) -> dict:
     from app.services.device_service import adapter_for_device, mark_device_auth_error
     from app.services.factory_catalog import AUTH_ERROR_MESSAGE
 
@@ -371,7 +374,6 @@ async def sync_device_events(db: AsyncSession, device: Device, hours: float = 24
             "error": device.last_error or AUTH_ERROR_MESSAGE,
         }
 
-    adapter = adapter_for_device(device)
     if end_time is None:
         end_time = datetime.now(timezone.utc) + timedelta(minutes=5)
     if start_time is None:
@@ -380,9 +382,19 @@ async def sync_device_events(db: AsyncSession, device: Device, hours: float = 24
     skipped = 0
     error: str | None = None
     total_raw = 0
+    adapter = None
     try:
-        raw_events = await adapter.fetch_events_raw(start_time=start_time, end_time=end_time)
-        if getattr(adapter, "auth_failed", False):
+        if prefetched_raw_events is not None or prefetched_error is not None or prefetched_auth_failed:
+            raw_events = list(prefetched_raw_events or [])
+            auth_failed = bool(prefetched_auth_failed)
+            fetch_error = prefetched_error
+        else:
+            adapter = adapter_for_device(device)
+            raw_events = await adapter.fetch_events_raw(start_time=start_time, end_time=end_time)
+            auth_failed = bool(getattr(adapter, "auth_failed", False))
+            fetch_error = getattr(adapter, "last_error", None)
+
+        if auth_failed:
             mark_device_auth_error(device)
             error = device.last_error
         else:
@@ -394,8 +406,10 @@ async def sync_device_events(db: AsyncSession, device: Device, hours: float = 24
                     synced += 1
                 else:
                     skipped += 1
+            if fetch_error:
+                error = str(fetch_error)
     except Exception as e:
-        if getattr(adapter, "auth_failed", False):
+        if adapter is not None and getattr(adapter, "auth_failed", False):
             mark_device_auth_error(device)
             error = device.last_error
         else:

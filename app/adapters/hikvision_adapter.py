@@ -7,6 +7,7 @@ import uuid
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -74,6 +75,31 @@ def _is_ok_response(status: int, text: str) -> bool:
     if "notSupport" in text:
         return False
     return True
+
+
+def _should_stop_pagination(
+    page: list,
+    state: Any,
+    total: int,
+    position: int,
+    page_size: int,
+) -> bool:
+    """Return True only when ISAPI search pagination is genuinely exhausted.
+
+    Embedded DS-K2604T (uIP/0.9) firmware caps AcsEvent responses at 5 items per page
+    even when capabilities report maxResults=30 and responseStatusStrg="MORE".
+    Never break early on len(page) < page_size while state == "MORE" or position < total.
+    """
+    if not page:
+        return True
+    state_up = str(state or "").strip().upper()
+    if state_up in ("OK", "NO MATCH", "NOMATCH"):
+        return True
+    if total > 0 and position >= total:
+        return True
+    if not state_up and total == 0 and len(page) < page_size:
+        return True
+    return False
 
 
 _LOCK_STATUS_MAP: dict[int, tuple[str, str]] = {
@@ -1999,7 +2025,7 @@ class HikvisionAdapter(DeviceAdapter):
                 total = int(search.get("totalMatches") or 0)
                 state = search.get("responseStatusStrg", "")
                 position += len(page)
-                if not page or state == "OK" or (total and position >= total) or len(page) < page_size:
+                if _should_stop_pagination(page, state, total, position, page_size):
                     break
             logger.info("Fetched %d users from %s", len(users), self.host)
         except Exception as e:
@@ -2058,7 +2084,7 @@ class HikvisionAdapter(DeviceAdapter):
                 total = int(search.get("totalMatches") or 0)
                 state = search.get("responseStatusStrg", "")
                 position += len(page)
-                if not page or state == "OK" or (total and position >= total) or len(page) < page_size:
+                if _should_stop_pagination(page, state, total, position, page_size):
                     break
         except Exception as e:
             logger.warning("Fetch cards %s error: %s", self.host, e)
@@ -2400,9 +2426,10 @@ class HikvisionAdapter(DeviceAdapter):
                                end_time: datetime | None = None,
                                max_events: int = 5000) -> list[dict]:
         events: list[dict] = []
+        self.last_error = None
         try:
             caps = await self.get_event_capabilities()
-            if not caps["supported"]:
+            if self.auth_failed or not caps["supported"]:
                 return []
             page_size = max(1, min(int(caps["max_results"] or 5), 30))
             if end_time is None:
@@ -2413,7 +2440,10 @@ class HikvisionAdapter(DeviceAdapter):
             end_s = self._format_event_time(end_time)
             search_id = "evt_" + uuid.uuid4().hex[:12]
             position = 0
-            for _ in range(max_events):
+            page_timeout = max(self.timeout, 10.0)
+            limit = max(1, int(max_events or 5000))
+            max_pages = max(1000, limit)
+            for _ in range(max_pages):
                 body = {
                     "AcsEventCond": {
                         "searchID": search_id,
@@ -2425,11 +2455,33 @@ class HikvisionAdapter(DeviceAdapter):
                         "endTime": end_s,
                     }
                 }
-                status, text = await self._request(
-                    "POST", "/ISAPI/AccessControl/AcsEvent?format=json",
-                    content=body, headers={"Content-Type": "application/json"},
-                )
+                status, text = 0, ""
+                last_exc: Exception | None = None
+                for attempt in range(3):
+                    if self.auth_failed:
+                        break
+                    try:
+                        status, text = await self._request(
+                            "POST", "/ISAPI/AccessControl/AcsEvent?format=json",
+                            content=body, headers={"Content-Type": "application/json"},
+                            timeout=page_timeout,
+                        )
+                        last_exc = None
+                        if status == 200 or status == 401 or (400 <= status < 500):
+                            break
+                    except Exception as e:
+                        last_exc = e
+                    if attempt < 2 and not self.auth_failed:
+                        await asyncio.sleep(0.2 * (attempt + 1))
+                if last_exc is not None:
+                    self.last_error = f"{type(last_exc).__name__}: {last_exc}" if str(last_exc) else type(last_exc).__name__
+                    logger.warning("Fetch events %s page %d error: %s", self.host, position, self.last_error)
+                    break
+                if self.auth_failed or status == 401:
+                    self.last_error = f"HTTP {status or 401}"
+                    break
                 if status != 200:
+                    self.last_error = f"HTTP {status}: {text[:120]}"
                     logger.warning("Fetch events %s: HTTP %s - %s", self.host, status, text[:200])
                     break
                 data = self._safe_json(text) or {}
@@ -2441,16 +2493,28 @@ class HikvisionAdapter(DeviceAdapter):
                 total = int(search.get("totalMatches") or 0)
                 state = search.get("responseStatusStrg", "")
                 position += len(page)
-                if not page or state == "OK" or (total and position >= total) or len(page) < page_size:
+                if len(events) >= limit:
+                    events = events[:limit]
+                    break
+                if _should_stop_pagination(page, state, total, position, page_size):
                     break
         except Exception as e:
-            logger.warning("Fetch events %s error: %s", self.host, e)
+            self.last_error = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+            logger.warning("Fetch events %s error: %s", self.host, self.last_error)
         return events
 
     @staticmethod
     def _format_event_time(dt: datetime) -> str:
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
+        tz_name = (getattr(settings, "timezone", None) or "").strip()
+        if tz_name:
+            try:
+                dt = dt.astimezone(ZoneInfo(tz_name))
+            except Exception:
+                dt = dt.astimezone(timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
         return dt.isoformat(timespec="seconds")
 
     async def fetch_events(self, last_event_id: str | None = None) -> list[DeviceEvent]:
@@ -2459,6 +2523,8 @@ class HikvisionAdapter(DeviceAdapter):
         try:
             search_id = "poll_" + uuid.uuid4().hex[:8]
             caps = await self.get_event_capabilities()
+            if self.auth_failed or not caps["supported"]:
+                return events
             page_size = max(1, min(int(caps["max_results"] or 5), 30))
             end = datetime.now(timezone.utc) + timedelta(minutes=5)
             start = end - timedelta(days=7)
@@ -2489,7 +2555,10 @@ class HikvisionAdapter(DeviceAdapter):
                 if status != 200:
                     break
                 page_data = self._safe_json(text) or {}
-                info_list = page_data.get("AcsEvent", {}).get("InfoList", []) or []
+                search = page_data.get("AcsEvent", page_data)
+                info_list = search.get("InfoList", []) or []
+                if isinstance(info_list, dict):
+                    info_list = [info_list]
                 if not info_list:
                     break
                 for item in info_list:
@@ -2507,6 +2576,9 @@ class HikvisionAdapter(DeviceAdapter):
                         event_id=f"{self.serial}:{item.get('serialNo', 0)}",
                     ))
                 position += len(info_list)
+                state = search.get("responseStatusStrg", "")
+                if _should_stop_pagination(info_list, state, total, position, page_size):
+                    break
         except Exception as e:
             logger.warning("Legacy fetch_events %s error: %s", self.host, e)
         return events
