@@ -1285,6 +1285,9 @@ async def sync_pending_events(
     force: bool = False,
 ) -> dict[str, Any]:
     """Push unsynced AccessEvent records to configured SQL Server."""
+    from app.services import backup_service
+    if backup_service.is_restore_in_progress():
+        return {"status": "skipped", "synced": 0, "skipped_no_id": 0, "failed": 0, "pending": 0}
     async with _sync_lock:
         cfg = await get_or_create_config(db)
         if not cfg.enabled and not force:
@@ -1525,6 +1528,9 @@ async def get_sync_stats(db: AsyncSession) -> dict[str, Any]:
 async def _debounced_background_sync():
     try:
         await asyncio.sleep(0.25)
+        from app.services import backup_service
+        if backup_service.is_restore_in_progress():
+            return
         async with async_session_factory() as db:
             res = await sync_pending_events(db, limit=1000)
             await db.commit()

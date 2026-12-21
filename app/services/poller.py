@@ -48,7 +48,10 @@ async def run_fast_poll_once(device_ids: list[int] | None = None) -> dict:
     POST /ISAPI/AccessControl/AcsEvent?format=json is stateless and never hits deployExceedMax,
     so these shared DS-K2604T controllers continue delivering realtime events alongside iVMS-4200.
     """
-    from app.services import access_group_service, alert_stream, sql_server_service
+    from app.services import access_group_service, alert_stream, backup_service, sql_server_service
+
+    if backup_service.is_restore_in_progress():
+        return {"polled": 0, "synced": 0, "device_ids": []}
 
     target_ids = (
         list(device_ids)
@@ -127,7 +130,11 @@ async def fast_poll_loop(stop_event: asyncio.Event):
 
 
 async def run_poll_once():
-    from app.services import access_group_service
+    from app.services import access_group_service, backup_service
+
+    if backup_service.is_restore_in_progress():
+        logger.info("Poll cycle skipped: database restore in progress")
+        return []
 
     async with async_session_factory() as db:
         try:

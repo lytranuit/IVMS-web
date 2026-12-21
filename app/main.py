@@ -90,8 +90,9 @@ async def lifespan(app: FastAPI):
         await conn.run_sync(_bootstrap_sync)
         await conn.run_sync(_migrate_plaintext_secrets)
     await _seed_initial_data()
-    from app.services import alert_stream, sql_server_service
+    from app.services import alert_stream, backup_service, sql_server_service
     sql_server_service.warm_caches_in_background()
+    backup_service.warm_caches_in_background()
     _poll_stop_event = asyncio.Event()
     poll_task = asyncio.create_task(_run_polling(_poll_stop_event))
     fast_poll_task = asyncio.create_task(_run_fast_polling(_poll_stop_event))

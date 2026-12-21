@@ -422,7 +422,10 @@ class AlertStreamManager:
         }
 
     async def _ingest_stream_event(self, device_id: int, item: dict[str, Any]) -> bool:
-        from app.services import event_service, sql_server_service
+        from app.services import backup_service, event_service, sql_server_service
+
+        if backup_service.is_restore_in_progress():
+            return False
 
         async with self._db_write_lock:
             async with async_session_factory() as db:
@@ -603,6 +606,10 @@ class AlertStreamManager:
         st["state"] = "stopped"
 
     async def _sync_device_tasks(self, stop_event: asyncio.Event):
+        from app.services import backup_service
+
+        if backup_service.is_restore_in_progress():
+            return
         async with async_session_factory() as db:
             all_active = list((await db.execute(
                 select(Device).where(Device.is_active.is_(True)).order_by(Device.name)
