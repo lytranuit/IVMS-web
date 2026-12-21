@@ -64,22 +64,16 @@ Module **`/sql-server`** thay thế hoàn toàn chức năng *Apply to Database*
 
 ---
 
-### 1.4. Cài đặt Cầu nối Đầu đọc Vân tay USB `DS-K1F820-F` trên máy trạm
+### 1.4. Sử dụng Đầu đọc Vân tay USB `DS-K1F820-F` (Tích hợp sẵn & Tự động bật mặc định)
 
-Do trình duyệt web không thể gọi trực tiếp thiết bị USB qua SDK C/C++ của Hikvision, dự án cung cấp công cụ cầu nối cục bộ [`tools/dsk1f820_local_bridge.py`](../tools/dsk1f820_local_bridge.py) chạy ngay trên máy trạm Windows nơi cắm đầu đọc USB `DS-K1F820-F`:
+Dự án đã **đóng gói sẵn bộ SDK chính hãng Hikvision `FPModule_SDK` V2.2.1** (cả 64-bit `FPModule_SDK_x64.dll` và 32-bit `FPModule_SDK_x86.dll`) tại `drivers\dsk1f820f\` và **tự động khởi chạy Local USB Bridge (`http://127.0.0.1:18820`)** ngay khi server Windows khởi động (`USB_FP_BRIDGE_AUTO_START=true`):
 
-1. Sao chép thư viện SDK **`FPModule_SDK.dll`** của Hikvision (phải **khớp kiến trúc 64-bit hoặc 32-bit** với bản Python trên máy trạm) vào thư mục:
-   ```text
-   drivers\dsk1f820f\FPModule_SDK.dll
-   ```
-   *(Hoặc khai báo biến môi trường `HIK_FP_SDK_DLL` trỏ tới đường dẫn đầy đủ của file DLL.)*
-2. Cắm đầu đọc USB `DS-K1F820-F` và chạy cầu nối trên máy trạm:
-   ```powershell
-   .\venv\Scripts\python.exe tools\dsk1f820_local_bridge.py
-   ```
-   Bridge sẽ lắng nghe nội bộ tại `http://127.0.0.1:18820` (bật sẵn CORS cho trình duyệt).
-3. Trên giao diện Web iVMS-Web: mở **Persons → Add / Edit → Credential → Fingerprint (+)** → chọn chế độ **`Local (DS_K1F820_F)`** → nhấn **Start** và đặt ngón tay lên cảm biến.
-4. *(Thay thế không cần đầu đọc USB)*: Bạn luôn có thể chọn chế độ **Card Reader / Network Device** để quét vân tay trực tiếp qua các thiết bị Hikvision có cảm biến vân tay trong LAN (`CaptureFingerPrint`), hoặc kéo toàn bộ 10 slot vân tay có sẵn từ thiết bị về bằng nút **Pull from Device**.
+1. **Trên máy chủ (hoặc máy vừa chạy server vừa cắm đầu đọc USB `DS-K1F820-F`)**:
+   - Không cần sao chép DLL hay chạy thêm lệnh thủ công — hệ thống tự đọc PE header để chọn đúng bản `x64`/`x86` khớp với Python (có cầu nối `csc.exe /platform:x86` dự phòng nếu chỉ có DLL 32-bit).
+   - Mở **Persons → Add / Edit → Credential → Fingerprint (+)** — giao diện đã **chọn mặc định sẵn `Mode: Local (USB)` / `DS_K1F820_F`**, hiển thị trạng thái sẵn sàng, ảnh vân tay 256×360 và hướng dẫn nhấn 3 lần (`Lần 1/3 → Nhấc tay → Lần 2/3 → Lần 3/3`) theo thời gian thực.
+2. **Trên máy trạm nhân sự khác trong mạng LAN (chỉ cắm đầu đọc USB, không chạy web server)**:
+   - Nhấp đúp **`start-usb-bridge.bat`** ở thư mục dự án (hoặc chạy `.\venv\Scripts\python.exe tools\dsk1f820_local_bridge.py`). Bridge mở tại `http://127.0.0.1:18820` (bật sẵn CORS) để trình duyệt kết nối ngay vào đầu đọc USB cắm trên máy trạm đó.
+3. *(Thay thế không cần đầu đọc USB)*: Bất cứ lúc nào cũng có thể tích chuyển sang chế độ **`Card Reader`** trong popup `Add Fingerprint` để quét trực tiếp qua máy chấm công / thiết bị có cảm biến vân tay trong LAN (`CaptureFingerPrint`), hoặc kéo toàn bộ 10 slot vân tay từ thiết bị bằng nút **Lấy vân tay từ thiết bị**.
 
 ---
 

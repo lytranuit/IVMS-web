@@ -76,9 +76,9 @@ flowchart LR
 - **Thẻ từ & Đa vân tay (`slots 1..10`)**:
   - Hỗ trợ gắn nhiều thẻ từ và gợi ý số thẻ từ các lần quẹt gần nhất (`recent-card-swipes`).
   - Hỗ trợ tối đa **10 mẫu vân tay / nhân sự (`finger_no = 1..10`)** với 3 phương thức thu thập:
-    1. Quét trực tiếp từ đầu đọc mạng qua ISAPI `CaptureFingerPrint` (`/api/v1/persons/fingerprints/capture`).
-    2. Đồng bộ/kéo hàng loạt đa vân tay từ thiết bị phần cứng qua `FingerPrintUpload` (`pull-from-device` & `import`).
-    3. Quét tại máy trạm qua đầu đọc USB **`DS-K1F820-F`** sử dụng bridge cục bộ [`tools/dsk1f820_local_bridge.py`](tools/dsk1f820_local_bridge.py).
+    1. **Mặc định — Quét tại chỗ qua đầu đọc USB `DS-K1F820-F` (`Mode: Local`)**: Đóng gói sẵn Hikvision `FPModule_SDK` V2.2.1 (cả 64-bit `FPModule_SDK_x64.dll` và 32-bit `FPModule_SDK_x86.dll` trong `drivers/dsk1f820f/`), tự động khởi chạy dịch vụ cầu nối `127.0.0.1:18820` cùng máy chủ Web (hiển thị ảnh vân tay 256×360 và hướng dẫn nhấn 3 lần theo thời gian thực).
+    2. Quét trực tiếp từ đầu đọc mạng qua ISAPI `CaptureFingerPrint` (`/api/v1/persons/fingerprints/capture`).
+    3. Đồng bộ/kéo hàng loạt đa vân tay từ thiết bị phần cứng qua `FingerPrintUpload` (`pull-from-device` & `import`).
 
 ### 3. Nhóm quyền Cửa (`/access-groups`)
 - **Thanh công cụ chuẩn iVMS-4200**: `Add`, `Delete` (hỗ trợ xóa nhiều nhóm), `Apply All to Device`, `Apply Changes to Device`, và theo dõi nhật ký tiến độ `Applying Status`.
@@ -146,13 +146,16 @@ IVMS-web/
 │   ├── README.md                   # Chỉ mục tài liệu
 │   ├── API_INTEGRATION.md          # Đặc tả REST API tích hợp ERP/HRM (C#, Python, curl)
 │   └── OPERATIONS_AND_SECURITY.md  # Vận hành thực tế, USB bridge, troubleshooting & kiến trúc bảo mật
+├── drivers/
+│   └── dsk1f820f/                  # Hikvision FPModule_SDK V2.2.1 (x64 & x86 DLL + header) tích hợp sẵn
 ├── tests/                   # Bộ kiểm thử pytest & OWASP security regression suite
 ├── tools/
-│   └── dsk1f820_local_bridge.py    # Local HTTP bridge (127.0.0.1:18820) cho đầu đọc vân tay USB DS-K1F820-F
+│   └── dsk1f820_local_bridge.py    # Local HTTP bridge (127.0.0.1:18820) tự động chạy cùng server cho đầu đọc USB DS-K1F820-F
 ├── .env.example             # Mẫu biến môi trường
 ├── requirements.txt         # Thư viện Python
 ├── start-native.bat         # Nhấp đúp để khởi động nhanh trên Windows (bỏ qua ExecutionPolicy)
 ├── start-native.ps1         # Script PowerShell khởi chạy server chạy nền (detached WMI) & kiểm tra health
+├── start-usb-bridge.bat     # Tiện ích 1-click chạy riêng USB Bridge 127.0.0.1:18820 trên máy trạm nhân sự khác trong LAN
 ├── stop-native.bat          # Nhấp đúp để dừng server an toàn trên Windows (bỏ qua ExecutionPolicy)
 ├── stop-native.ps1          # Script PowerShell dừng server mềm (gửi TCP FIN giải phóng AlertStream)
 └── enable-lan-firewall.bat  # Mở cổng TCP 8000 trên Windows Defender Firewall cho mạng LAN
@@ -245,6 +248,8 @@ Các biến dưới đây khớp trực tiếp với [`.env.example`](.env.examp
 | | `DEVICE_SECRET` | *(rỗng)* | Khóa bí mật tùy chọn để xác thực chữ ký HMAC-SHA256 trong header `X-Event-Signature` |
 | **Sao lưu** | `BACKUP_DIR` | `backups` | Thư mục lưu trữ file backup `.zip` (staging tạm trong `backups/.tmp`) |
 | | `BACKUP_RETENTION_COUNT` | `14` | Số bản sao lưu tự động tối đa được giữ lại |
+| **Đầu đọc USB Vân tay** | `USB_FP_BRIDGE_AUTO_START` | `true` | Tự động khởi chạy Local USB Bridge (`DS-K1F820-F`) cùng server trên Windows |
+| | `USB_FP_BRIDGE_PORT` | `18820` | Cổng HTTP cục bộ (`127.0.0.1`) của USB Bridge |
 
 ---
 

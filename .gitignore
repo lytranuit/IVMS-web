@@ -45,7 +45,12 @@ htmlcov/
 # Operations, Runtime & Native Drivers
 backups/
 logs/
-drivers/
+drivers/*
+!drivers/dsk1f820f/
+drivers/dsk1f820f/*
+!drivers/dsk1f820f/FPModule_SDK_x64.dll
+!drivers/dsk1f820f/FPModule_SDK_x86.dll
+!drivers/dsk1f820f/FPModule_SDK.h
 *.log
 *.pid
 

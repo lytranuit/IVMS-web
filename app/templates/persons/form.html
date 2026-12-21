@@ -128,8 +128,8 @@
     background: rgba(var(--bs-primary-rgb), .08);
   }
   .fp-scanner-stage {
-    width: 116px;
-    height: 116px;
+    width: 132px;
+    height: 132px;
     margin: .5rem auto;
     border-radius: 50%;
     border: 2px solid var(--bs-border-color);
@@ -139,7 +139,42 @@
     font-size: 3.4rem;
     color: #64748b;
     background: rgba(100, 116, 139, .08);
+    overflow: hidden;
+    position: relative;
     transition: all .25s ease;
+  }
+  .fp-scanner-stage img.fp-preview-img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    background: #fff;
+  }
+  .fp-step-pills {
+    display: flex;
+    justify-content: center;
+    gap: .4rem;
+    margin-top: .4rem;
+  }
+  .fp-step-pill {
+    font-size: .72rem;
+    padding: .14rem .5rem;
+    border-radius: 999px;
+    border: 1px solid var(--bs-border-color);
+    color: var(--bs-secondary-color);
+    background: transparent;
+    transition: all .2s ease;
+  }
+  .fp-step-pill.active {
+    border-color: #3b82f6;
+    color: #3b82f6;
+    background: rgba(59, 130, 246, .14);
+    font-weight: 600;
+  }
+  .fp-step-pill.done {
+    border-color: #22c55e;
+    color: #16a34a;
+    background: rgba(34, 197, 94, .16);
+    font-weight: 600;
   }
   .fp-scanner-stage.scanning {
     border-color: #3b82f6;
@@ -493,17 +528,17 @@
           <label class="col-sm-4 col-form-label col-form-label-sm fw-semibold">Mode</label>
           <div class="col-sm-8 d-flex gap-4">
             <div class="form-check">
-              <input class="form-check-input" type="radio" name="fpCaptureMode" id="fpModeLocal" value="local" onchange="onFpModeChange()">
-              <label class="form-check-label small" for="fpModeLocal">Local</label>
+              <input class="form-check-input" type="radio" name="fpCaptureMode" id="fpModeLocal" value="local" checked onchange="onFpModeChange()">
+              <label class="form-check-label small fw-semibold" for="fpModeLocal">Local (USB)</label>
             </div>
             <div class="form-check">
-              <input class="form-check-input" type="radio" name="fpCaptureMode" id="fpModeReader" value="card_reader" checked onchange="onFpModeChange()">
+              <input class="form-check-input" type="radio" name="fpCaptureMode" id="fpModeReader" value="card_reader" onchange="onFpModeChange()">
               <label class="form-check-label small" for="fpModeReader">Card Reader</label>
             </div>
           </div>
         </div>
 
-        <div id="fpLocalPane" class="d-none">
+        <div id="fpLocalPane">
           <div class="row align-items-center mb-2">
             <label class="col-sm-4 col-form-label col-form-label-sm fw-semibold" for="fpLocalRecorder">Fingerprint Recorder</label>
             <div class="col-sm-8">
@@ -512,12 +547,13 @@
               </select>
             </div>
           </div>
-          <div class="alert alert-secondary py-2 small mb-3">
-            Kết nối đầu đọc USB <code>DS-K1F820-F</code> qua local bridge <code>http://127.0.0.1:18820/capture</code> (hoặc <code>FPModule_SDK.dll</code> trên máy chủ). Nếu chưa cắm USB, chọn <strong>Card Reader</strong> để quét ngay trên máy chấm công <strong>A.CC.HC</strong>.
+          <div id="fpUsbHealthBox" class="alert alert-secondary py-2 px-3 small mb-3 d-flex align-items-center gap-2">
+            <span class="spinner-border spinner-border-sm flex-shrink-0" role="status"></span>
+            <span>Đang kiểm tra dịch vụ đầu đọc USB DS-K1F820-F...</span>
           </div>
         </div>
 
-        <div id="fpReaderPane">
+        <div id="fpReaderPane" class="d-none">
           <div class="row align-items-center mb-2">
             <label class="col-sm-4 col-form-label col-form-label-sm fw-semibold" for="fpDeviceSelect">Thiết bị thu vân tay</label>
             <div class="col-sm-8">
@@ -551,9 +587,17 @@
         </div>
 
         <div class="text-center border rounded p-3 mb-2">
-          <div class="fp-scanner-stage" id="fpScannerStage"><i class="bi bi-fingerprint"></i></div>
+          <div class="fp-scanner-stage" id="fpScannerStage">
+            <i class="bi bi-fingerprint" id="fpScannerIcon"></i>
+            <img id="fpScannerPreview" class="fp-preview-img d-none" alt="Fingerprint Preview">
+          </div>
+          <div id="fpStepPills" class="fp-step-pills">
+            <span class="fp-step-pill" id="fpStep1">Lần 1/3</span>
+            <span class="fp-step-pill" id="fpStep2">Lần 2/3</span>
+            <span class="fp-step-pill" id="fpStep3">Lần 3/3</span>
+          </div>
           <div id="fpCaptureStatus" class="small text-muted mt-2">
-            Nhấn <strong>Start</strong> để kích hoạt mắt đọc và đặt ngón tay lên cảm biến.
+            Nhấn <strong>Start</strong> rồi đặt ngón tay lên cảm biến USB 3 lần.
           </div>
           <div class="mt-2">
             <button type="button" class="btn btn-outline-primary btn-sm px-4" id="btnFpStart" onclick="startFingerprintCapture()">
@@ -590,6 +634,9 @@ let pendingFingerprints = [];
 let pendingFaceBase64 = null;
 let capturedFp = null;
 let webcamStream = null;
+let fpUsbPollTimer = null;
+let fpUseLocalBridge = false;
+const FP_LOCAL_BRIDGE_BASE = 'http://127.0.0.1:18820';
 
 function esc(s) { if (s == null) return ''; return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
 function getCsrfToken() {
@@ -903,9 +950,92 @@ function initFpDeviceOptions() {
 }
 
 function onFpModeChange() {
-  const mode = document.querySelector('input[name="fpCaptureMode"]:checked')?.value || 'card_reader';
-  document.getElementById('fpLocalPane').classList.toggle('d-none', mode !== 'local');
-  document.getElementById('fpReaderPane').classList.toggle('d-none', mode !== 'card_reader');
+  const mode = document.querySelector('input[name="fpCaptureMode"]:checked')?.value || 'local';
+  const isLocal = mode === 'local';
+  document.getElementById('fpLocalPane').classList.toggle('d-none', !isLocal);
+  document.getElementById('fpReaderPane').classList.toggle('d-none', isLocal);
+  document.getElementById('fpStepPills')?.classList.toggle('d-none', !isLocal);
+  if (isLocal) {
+    checkUsbReaderHealth();
+  }
+}
+
+function setScannerPreviewImage(dataUrl) {
+  const img = document.getElementById('fpScannerPreview');
+  const icon = document.getElementById('fpScannerIcon');
+  if (!img || !icon) return;
+  if (dataUrl) {
+    img.src = dataUrl;
+    img.classList.remove('d-none');
+    icon.classList.add('d-none');
+  } else {
+    img.src = '';
+    img.classList.add('d-none');
+    icon.classList.remove('d-none');
+  }
+}
+
+function updateFpStepPills(currentStep, allDone) {
+  for (let i = 1; i <= 3; i++) {
+    const el = document.getElementById('fpStep' + i);
+    if (!el) continue;
+    el.classList.remove('active', 'done');
+    if (allDone || i < currentStep) {
+      el.classList.add('done');
+    } else if (i === currentStep && currentStep > 0) {
+      el.classList.add('active');
+    }
+  }
+}
+
+function stopFpUsbPolling() {
+  if (fpUsbPollTimer) {
+    clearInterval(fpUsbPollTimer);
+    fpUsbPollTimer = null;
+  }
+}
+
+async function checkUsbReaderHealth() {
+  const box = document.getElementById('fpUsbHealthBox');
+  if (!box) return;
+  box.className = 'alert alert-secondary py-2 px-3 small mb-3 d-flex align-items-center gap-2';
+  box.innerHTML = '<span class="spinner-border spinner-border-sm flex-shrink-0"></span><span>Đang kiểm tra đầu đọc USB DS-K1F820-F...</span>';
+
+  let info = null;
+  fpUseLocalBridge = false;
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 1500);
+    const r = await fetch(FP_LOCAL_BRIDGE_BASE + '/health', {signal: ctrl.signal});
+    clearTimeout(timer);
+    if (r.ok) {
+      info = await r.json();
+      fpUseLocalBridge = true;
+    }
+  } catch (e) {
+    fpUseLocalBridge = false;
+  }
+
+  if (!info) {
+    try {
+      info = await api('/api/v1/persons/fingerprints/usb-status');
+    } catch (e) {
+      info = null;
+    }
+  }
+
+  if (info && info.sdk_available) {
+    const archTag = [info.sdk_arch, info.sdk_version ? info.sdk_version.replace(/^FPModuleSDK_Win_/i, '') : ''].filter(Boolean).join(' · ');
+    box.className = 'alert alert-success py-2 px-3 small mb-3 d-flex align-items-center justify-content-between gap-2';
+    box.innerHTML =
+      '<span><i class="bi bi-usb-symbol me-1"></i><strong>Sẵn sàng đầu đọc USB DS-K1F820-F</strong> · Nhấn <strong>Start</strong> rồi đặt ngón tay 3 lần</span>' +
+      (archTag ? '<span class="badge bg-success-subtle text-success-emphasis border border-success-subtle font-monospace">' + esc(archTag) + '</span>' : '');
+  } else {
+    box.className = 'alert alert-warning py-2 px-3 small mb-3';
+    box.innerHTML =
+      '<i class="bi bi-exclamation-triangle me-1"></i>Chưa phát hiện SDK/Bridge đầu đọc USB trên máy này. ' +
+      'Hãy chạy <code>start-usb-bridge.bat</code> tại máy cắm USB, hoặc chuyển sang <strong>Card Reader</strong> để quét qua thiết bị mạng.';
+  }
 }
 
 function onFpDeviceChange() {
@@ -949,6 +1079,7 @@ function setScannerState(state, message) {
 }
 
 function openAddFingerprintModal() {
+  stopFpUsbPolling();
   capturedFp = null;
   document.getElementById('btnFpAdd').disabled = true;
   document.getElementById('fpManualTemplate').value = '';
@@ -956,9 +1087,15 @@ function openAddFingerprintModal() {
   const nextFree = [1,2,3,4,5,6,7,8,9,10].find(n => !used.has(n)) || 1;
   document.getElementById('fpFingerNo').value = String(nextFree);
   document.getElementById('fpFingerType').value = 'normalFP';
-  setScannerState('', 'Nhấn <strong>Start</strong> để kích hoạt mắt đọc và đặt ngón tay lên cảm biến.');
+  const localRadio = document.getElementById('fpModeLocal');
+  if (localRadio) localRadio.checked = true;
+  setScannerPreviewImage(null);
+  updateFpStepPills(0, false);
+  setScannerState('', 'Nhấn <strong>Start</strong> rồi đặt ngón tay lên cảm biến USB 3 lần.');
   onFpModeChange();
-  bootstrap.Modal.getOrCreateInstance(document.getElementById('addFingerprintModal')).show();
+  const modalEl = document.getElementById('addFingerprintModal');
+  modalEl.addEventListener('hidden.bs.modal', stopFpUsbPolling, {once: true});
+  bootstrap.Modal.getOrCreateInstance(modalEl).show();
 }
 
 function onManualTemplateInput() {
@@ -974,11 +1111,14 @@ function onManualTemplateInput() {
 }
 
 async function startFingerprintCapture() {
-  const mode = document.querySelector('input[name="fpCaptureMode"]:checked')?.value || 'card_reader';
+  const mode = document.querySelector('input[name="fpCaptureMode"]:checked')?.value || 'local';
   const fingerNo = parseInt(document.getElementById('fpFingerNo').value || '1', 10);
   const btnStart = document.getElementById('btnFpStart');
+  stopFpUsbPolling();
   capturedFp = null;
   document.getElementById('btnFpAdd').disabled = true;
+  setScannerPreviewImage(null);
+  updateFpStepPills(0, false);
   btnStart.disabled = true;
   btnStart.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Scanning...';
 
@@ -992,11 +1132,12 @@ async function startFingerprintCapture() {
       try {
         const res = await api('/api/v1/persons/fingerprints/capture', {
           method: 'POST', headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({device_id: devId, reader_no: readerNo, finger_no: fingerNo, timeout: 20}),
+          body: JSON.stringify({mode: 'card_reader', device_id: devId, reader_no: readerNo, finger_no: fingerNo, timeout: 20}),
         });
         if (res.ok && res.template_data) {
           capturedFp = {template_data: res.template_data, quality: res.quality ?? null, source_device: res.source_device || 'Card Reader'};
-          setScannerState('success', '<span class="text-success fw-semibold">Thu vân tay thành công! Nhấn <strong>Add</strong>.</span>');
+          const qTxt = res.quality != null ? (' · Quality: ' + res.quality + '/100') : '';
+          setScannerState('success', '<span class="text-success fw-semibold">Thu vân tay thành công' + qTxt + '! Nhấn <strong>Add</strong>.</span>');
           document.getElementById('btnFpAdd').disabled = false;
         } else {
           setScannerState('error', '<span class="text-danger">' + esc(res.message || 'Thu vân tay không thành công') + '</span>');
@@ -1004,30 +1145,80 @@ async function startFingerprintCapture() {
       } catch (e) { setScannerState('error', '<span class="text-danger">Lỗi: ' + esc(e.message) + '</span>'); }
     }
   } else {
-    setScannerState('scanning', '<span class="text-primary fw-semibold">Đang kết nối DS_K1F820_F (USB)...</span>');
+    setScannerState('scanning', '<span class="text-primary fw-semibold">Đặt ngón tay lên cảm biến USB DS-K1F820-F (Lần 1/3)...</span>');
+    updateFpStepPills(1, false);
+
+    // Quick check if local bridge on workstation (127.0.0.1:18820) is reachable
+    let useBridge = fpUseLocalBridge;
+    if (!useBridge) {
+      try {
+        const hc = new AbortController();
+        const ht = setTimeout(() => hc.abort(), 1200);
+        const hr = await fetch(FP_LOCAL_BRIDGE_BASE + '/health', {signal: hc.signal});
+        clearTimeout(ht);
+        if (hr.ok) {
+          useBridge = true;
+          fpUseLocalBridge = true;
+        }
+      } catch (e) {
+        useBridge = false;
+      }
+    }
+
+    const pollStatusOnce = async () => {
+      try {
+        let st = null;
+        if (useBridge) {
+          const sr = await fetch(FP_LOCAL_BRIDGE_BASE + '/status');
+          if (sr.ok) st = await sr.json();
+        } else {
+          st = await api('/api/v1/persons/fingerprints/usb-status');
+        }
+        if (!st) return;
+        if (st.image_data_url) setScannerPreviewImage(st.image_data_url);
+        if (st.enroll_step > 0) updateFpStepPills(st.enroll_step, false);
+        if (st.capturing && st.step_text) {
+          setScannerState('scanning', '<span class="text-primary fw-semibold">' + esc(st.step_text) + '</span>');
+        }
+      } catch (e) { /* ignore transient poll errors */ }
+    };
+
+    fpUsbPollTimer = setInterval(pollStatusOnce, 350);
     let res = null;
     try {
-      const ctrl = new AbortController();
-      const t = setTimeout(() => ctrl.abort(), 20000);
-      const r = await fetch('http://127.0.0.1:18820/capture', {
-        method: 'POST', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({finger_no: fingerNo, timeout: 15}), signal: ctrl.signal,
-      });
-      clearTimeout(t);
-      res = await r.json();
-    } catch (e) {
-      try {
-        res = await api('/api/v1/persons/fingerprints/capture-local', {
-          method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({timeout: 15}),
+      if (useBridge) {
+        const ctrl = new AbortController();
+        const t = setTimeout(() => ctrl.abort(), 65000);
+        const r = await fetch(FP_LOCAL_BRIDGE_BASE + '/capture', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({finger_no: fingerNo, timeout: 20, collect_times: 3}),
+          signal: ctrl.signal,
         });
-      } catch (e2) { res = {ok: false, message: e2.message}; }
+        clearTimeout(t);
+        res = await r.json();
+      } else {
+        res = await api('/api/v1/persons/fingerprints/capture', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({mode: 'local', finger_no: fingerNo, timeout: 20, collect_times: 3}),
+        });
+      }
+    } catch (e) {
+      res = {ok: false, message: e.message || 'Không kết nối được đầu đọc USB DS-K1F820-F'};
+    } finally {
+      stopFpUsbPolling();
+    }
+
+    if (res && res.image_data_url) {
+      setScannerPreviewImage(res.image_data_url);
     }
     if (res && res.ok && res.template_data) {
-      capturedFp = {template_data: res.template_data, quality: res.quality ?? 90, source_device: res.source_device || 'DS_K1F820_F (USB)'};
-      setScannerState('success', '<span class="text-success fw-semibold">Thu vân tay USB thành công! Nhấn <strong>Add</strong>.</span>');
+      const q = res.quality != null ? res.quality : 90;
+      capturedFp = {template_data: res.template_data, quality: q, source_device: res.source_device || 'DS_K1F820_F (USB)'};
+      updateFpStepPills(3, true);
+      setScannerState('success', '<span class="text-success fw-semibold">Thu vân tay USB thành công! Quality: ' + esc(q) + '/100 — Nhấn <strong>Add</strong> để lưu.</span>');
       document.getElementById('btnFpAdd').disabled = false;
     } else {
-      setScannerState('error', '<div class="text-danger mb-1">' + esc((res && res.message) || 'Không kết nối được DS_K1F820_F') + '</div><div class="text-muted small">Hãy chuyển sang Card Reader hoặc chạy <code>python tools\\dsk1f820_local_bridge.py</code>.</div>');
+      setScannerState('error', '<div class="text-danger mb-1">' + esc((res && res.message) || 'Không kết nối được DS_K1F820_F') + '</div><div class="text-muted small">Kiểm tra cáp USB hoặc chuyển sang <strong>Card Reader</strong> để quét qua máy chấm công mạng LAN.</div>');
     }
   }
   btnStart.disabled = false;

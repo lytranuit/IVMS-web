@@ -1,5 +1,6 @@
 import asyncio
 import os
+import sys
 import tempfile
 from contextlib import asynccontextmanager
 
@@ -142,7 +143,30 @@ async def lifespan(app: FastAPI):
     poll_task = asyncio.create_task(_run_polling(_poll_stop_event))
     fast_poll_task = asyncio.create_task(_run_fast_polling(_poll_stop_event))
     stream_task = asyncio.create_task(_run_alert_streams(_poll_stop_event))
+    usb_bridge_handle = None
+    if (
+        sys.platform == "win32"
+        and settings.usb_fp_bridge_auto_start
+        and not os.environ.get("PYTEST_CURRENT_TEST")
+    ):
+        try:
+            from tools.dsk1f820_local_bridge import start_bridge_in_background
+
+            usb_bridge_handle = await asyncio.to_thread(
+                start_bridge_in_background,
+                "127.0.0.1",
+                settings.usb_fp_bridge_port,
+            )
+        except Exception as e:
+            logger.warning("USB fingerprint bridge auto-start skipped: %s", e)
     yield
+    if usb_bridge_handle is not None:
+        try:
+            from tools.dsk1f820_local_bridge import stop_bridge_server
+
+            await asyncio.to_thread(stop_bridge_server, usb_bridge_handle)
+        except Exception as e:
+            logger.warning("USB fingerprint bridge shutdown warning: %s", e)
     _poll_stop_event.set()
     await alert_stream.alert_stream_manager.stop()
     poll_task.cancel()

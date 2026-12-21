@@ -32,14 +32,17 @@ class FingerprintIn(BaseModel):
 
 
 class CaptureFingerprintIn(BaseModel):
-    device_id: int
+    mode: str = "card_reader"
+    device_id: int | None = None
     reader_no: int = 1
     finger_no: int = 1
     timeout: int = 20
+    collect_times: int = 3
 
 
 class CaptureLocalFingerprintIn(BaseModel):
-    timeout: int = 15
+    timeout: int = 20
+    collect_times: int = 3
 
 
 class PullFingerprintIn(BaseModel):
@@ -348,6 +351,21 @@ async def create_person(
     return _person_payload(person, folder_map, group_map)
 
 
+@router.get("/fingerprints/usb-status")
+async def get_usb_fingerprint_status(
+    current_user: User = Depends(require_role(*ANY_ROLE)),
+):
+    from app.core.config import settings
+    from tools.dsk1f820_local_bridge import get_usb_status
+
+    st = await asyncio.to_thread(get_usb_status)
+    return {
+        **st,
+        "bridge_port": settings.usb_fp_bridge_port,
+        "bridge_auto_start": settings.usb_fp_bridge_auto_start,
+    }
+
+
 @router.post("/fingerprints/capture", dependencies=[Depends(require_csrf)])
 async def capture_fingerprint(
     body: CaptureFingerprintIn,
@@ -355,6 +373,29 @@ async def capture_fingerprint(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_role(*WRITE_ROLES)),
 ):
+    if (body.mode or "").strip().lower() == "local":
+        from tools.dsk1f820_local_bridge import capture_local_usb_fingerprint
+
+        res = await asyncio.to_thread(
+            capture_local_usb_fingerprint,
+            None,
+            body.timeout,
+            body.collect_times,
+        )
+        await audit_service.log(
+            db,
+            current_user.username,
+            "PERSON_FINGERPRINT_CAPTURE_LOCAL",
+            "fingerprint",
+            "DS_K1F820_F",
+            f"finger={body.finger_no} ok={res.get('ok')} sdk={res.get('sdk_available')}",
+            _ip(request),
+        )
+        await db.commit()
+        return res
+
+    if not body.device_id:
+        raise HTTPException(status_code=400, detail="Thiếu device_id cho chế độ Card Reader")
     try:
         res = await person_service.capture_fingerprint_from_device(
             db,
@@ -388,7 +429,12 @@ async def capture_fingerprint_local(
     from tools.dsk1f820_local_bridge import capture_local_usb_fingerprint
 
     req = body or CaptureLocalFingerprintIn()
-    res = await asyncio.to_thread(capture_local_usb_fingerprint, None, req.timeout)
+    res = await asyncio.to_thread(
+        capture_local_usb_fingerprint,
+        None,
+        req.timeout,
+        req.collect_times,
+    )
     await audit_service.log(
         db,
         current_user.username,

@@ -55,6 +55,10 @@ class Settings(BaseSettings):
     backup_dir: str = "backups"
     backup_retention_count: int = 14
 
+    # ── Local USB Fingerprint Bridge (DS-K1F820-F) ─────────────────────────
+    usb_fp_bridge_auto_start: bool = True
+    usb_fp_bridge_port: int = 18820
+
     def effective_bootstrap_admin_password(self) -> str:
         return (self.default_admin_password or self.bootstrap_admin_password or "").strip()
 
