@@ -744,7 +744,7 @@ async def apply_access_changes(
             dev = devices_map[dev_id]
             out_rows: list[dict[str, Any]] = []
             async with sem:
-                async with access_group_service._get_device_lock(dev):
+                async with access_group_service.device_write_lock(dev):
                     if (getattr(dev, "status", None) or "").strip().lower() == "auth_error":
                         err_msg = dev.last_error or "HTTP 401 (auth_error)"
                         for wi in queue:

@@ -796,6 +796,7 @@ async def push_person_to_device(db: AsyncSession, person: Person, device: Device
                                 door_rights: list[int] | None = None,
                                 plan_template_no: str | None = None,
                                 action: str = "sync") -> dict:
+    from app.services import access_group_service
     from app.services.device_service import adapter_for_device
 
     adapter = adapter_for_device(device)
@@ -815,62 +816,12 @@ async def push_person_to_device(db: AsyncSession, person: Person, device: Device
     v_start = format_device_datetime(person.validity_start)
     v_end = format_device_datetime(person.validity_end)
     results: list[dict] = []
+    pending_logs: list[tuple[str, str, str]] = []
     failures = 0
     skipped = 0
 
-    # 1) UserInfo (Modify if exists, Record as fallback)
-    user_ok = False
-    try:
-        user_ok = await adapter.update_person(
-            person.employee_no, person.full_name,
-            validity_start=v_start, validity_end=v_end,
-            door_rights=door_rights, right_plan=plan_map, plan_template_no=default_plan,
-            pin=person.pin, gender=person.gender,
-        )
-        if not user_ok:
-            user_ok = await adapter.create_person(
-                person.employee_no, person.full_name,
-                validity_start=v_start, validity_end=v_end,
-                door_rights=door_rights, right_plan=plan_map, plan_template_no=default_plan,
-                pin=person.pin, gender=person.gender,
-            )
-            msg = f"user {'created' if user_ok else 'create failed'} (doors {','.join(map(str, door_rights))})"
-        else:
-            msg = f"user updated (doors {','.join(map(str, door_rights))})"
-    except Exception as e:
-        user_ok = False
-        msg = f"user error: {e}"
-    results.append({"action": "user", "ok": user_ok})
-    if user_ok:
-        await _sync_log(db, device, person, f"{action}_user", "success", msg)
-    else:
-        failures += 1
-        await _sync_log(db, device, person, f"{action}_user", "failed", msg)
-
-    # 2) Cards
-    if user_ok:
-        for card in list(person.cards):
-            try:
-                card_ok = await adapter.set_card(
-                    person.employee_no, card.card_no, card.card_type or "normalCard",
-                    full_name=person.full_name, validity_start=v_start, validity_end=v_end,
-                    door_rights=door_rights, right_plan=plan_map, plan_template_no=default_plan,
-                    pin=person.pin, gender=person.gender,
-                )
-                cmsg = f"card {card.card_no} {'synced' if card_ok else 'failed'}"
-            except Exception as e:
-                card_ok = False
-                cmsg = f"card {card.card_no} error: {e}"
-            results.append({"action": "card", "card_no": card.card_no, "ok": card_ok})
-            if card_ok:
-                await _sync_log(db, device, person, f"{action}_card", "success", cmsg)
-            else:
-                failures += 1
-                await _sync_log(db, device, person, f"{action}_card", "failed", cmsg)
-
-    # 3) Face image (fast-skip if device has no FDLib / supports_face=False)
+    face_bytes = b""
     if person.face_image_path and getattr(device, "supports_face", None) is not False:
-        face_bytes = b""
         try:
             rel = person.face_image_path.replace("\\", "/").lstrip("/")
             full_path = os.path.join("app", "static", rel)
@@ -879,56 +830,117 @@ async def push_person_to_device(db: AsyncSession, person: Person, device: Device
                     face_bytes = f.read()
         except Exception as e:
             logger.warning("Read face file %s error: %s", person.face_image_path, e)
-        if face_bytes:
-            try:
-                face_res = await adapter.upload_face_detailed(
-                    person.employee_no, image_bytes=face_bytes,
-                    filename=os.path.basename(person.face_image_path),
-                )
-            except Exception as e:
-                face_res = {"ok": False, "skipped": False, "message": str(e)}
-            status = "success" if face_res.get("ok") else ("skipped" if face_res.get("skipped") else "failed")
-            results.append({"action": "face", "ok": bool(face_res.get("ok")),
-                            "skipped": bool(face_res.get("skipped"))})
-            await _sync_log(db, device, person, f"{action}_face", status,
-                            face_res.get("message") or status)
-            if status == "skipped":
-                skipped += 1
-            elif status == "failed":
-                failures += 1
-        else:
-            skipped += 1
-            await _sync_log(db, device, person, f"{action}_face", "skipped", "Face file not found on server")
 
-    # 4) Fingerprints (skip gracefully if device does not support FingerPrintCfg)
-    if user_ok and (person.fingerprints or []) and hasattr(adapter, "push_user_fingerprint"):
-        reader_nos = sorted({r for d in door_rights for r in (2 * d - 1, 2 * d)}) if device.door_count > 1 else [1]
-        for fp in list(person.fingerprints):
-            try:
-                fp_res = await adapter.push_user_fingerprint(
-                    person.employee_no,
-                    fp.finger_no,
-                    fp.template_data,
-                    card_reader_nos=reader_nos,
-                    finger_type=fp.finger_type or "normalFP",
-                )
-            except Exception as e:
-                fp_res = {"ok": False, "skipped": False, "message": str(e)}
-            fp_status = "success" if fp_res.get("ok") else ("skipped" if fp_res.get("skipped") else "failed")
-            results.append({
-                "action": "fingerprint",
-                "finger_no": fp.finger_no,
-                "ok": bool(fp_res.get("ok")),
-                "skipped": bool(fp_res.get("skipped")),
-            })
-            await _sync_log(
-                db, device, person, f"{action}_fingerprint", fp_status,
-                fp_res.get("message") or fp_status,
+    async with access_group_service.device_write_lock(device):
+        # 1) UserInfo (Modify if exists, Record as fallback)
+        user_ok = False
+        try:
+            user_ok = await adapter.update_person(
+                person.employee_no, person.full_name,
+                validity_start=v_start, validity_end=v_end,
+                door_rights=door_rights, right_plan=plan_map, plan_template_no=default_plan,
+                pin=person.pin, gender=person.gender,
             )
-            if fp_status == "skipped":
+            if not user_ok and not getattr(adapter, "auth_failed", False):
+                user_ok = await adapter.create_person(
+                    person.employee_no, person.full_name,
+                    validity_start=v_start, validity_end=v_end,
+                    door_rights=door_rights, right_plan=plan_map, plan_template_no=default_plan,
+                    pin=person.pin, gender=person.gender,
+                )
+                msg = f"user {'created' if user_ok else 'create failed'} (doors {','.join(map(str, door_rights))})"
+            else:
+                msg = f"user {'updated' if user_ok else 'update failed'} (doors {','.join(map(str, door_rights))})"
+        except Exception as e:
+            user_ok = False
+            msg = f"user error: {e}"
+        if not user_ok:
+            ad_err = getattr(adapter, "last_error", None)
+            if ad_err and ad_err not in msg:
+                msg = f"{msg} — {ad_err}"
+        results.append({"action": "user", "ok": user_ok})
+        if user_ok:
+            pending_logs.append((f"{action}_user", "success", msg))
+        else:
+            failures += 1
+            pending_logs.append((f"{action}_user", "failed", msg))
+
+        # 2) Cards
+        if user_ok:
+            for card in list(person.cards):
+                try:
+                    card_ok = await adapter.set_card(
+                        person.employee_no, card.card_no, card.card_type or "normalCard",
+                        full_name=person.full_name, validity_start=v_start, validity_end=v_end,
+                        door_rights=door_rights, right_plan=plan_map, plan_template_no=default_plan,
+                        pin=person.pin, gender=person.gender,
+                    )
+                    cmsg = f"card {card.card_no} {'synced' if card_ok else 'failed'}"
+                    if not card_ok:
+                        ad_err = getattr(adapter, "last_error", None)
+                        if ad_err and ad_err not in cmsg:
+                            cmsg = f"{cmsg} — {ad_err}"
+                except Exception as e:
+                    card_ok = False
+                    cmsg = f"card {card.card_no} error: {e}"
+                results.append({"action": "card", "card_no": card.card_no, "ok": card_ok})
+                if card_ok:
+                    pending_logs.append((f"{action}_card", "success", cmsg))
+                else:
+                    failures += 1
+                    pending_logs.append((f"{action}_card", "failed", cmsg))
+
+        # 3) Face image (fast-skip if device has no FDLib / supports_face=False)
+        if person.face_image_path and getattr(device, "supports_face", None) is not False:
+            if face_bytes:
+                try:
+                    face_res = await adapter.upload_face_detailed(
+                        person.employee_no, image_bytes=face_bytes,
+                        filename=os.path.basename(person.face_image_path),
+                    )
+                except Exception as e:
+                    face_res = {"ok": False, "skipped": False, "message": str(e)}
+                status = "success" if face_res.get("ok") else ("skipped" if face_res.get("skipped") else "failed")
+                results.append({"action": "face", "ok": bool(face_res.get("ok")),
+                                "skipped": bool(face_res.get("skipped"))})
+                pending_logs.append((f"{action}_face", status, face_res.get("message") or status))
+                if status == "skipped":
+                    skipped += 1
+                elif status == "failed":
+                    failures += 1
+            else:
                 skipped += 1
-            elif fp_status == "failed":
-                failures += 1
+                pending_logs.append((f"{action}_face", "skipped", "Face file not found on server"))
+
+        # 4) Fingerprints (skip gracefully if device does not support FingerPrintCfg)
+        if user_ok and (person.fingerprints or []) and hasattr(adapter, "push_user_fingerprint"):
+            reader_nos = sorted({r for d in door_rights for r in (2 * d - 1, 2 * d)}) if device.door_count > 1 else [1]
+            for fp in list(person.fingerprints):
+                try:
+                    fp_res = await adapter.push_user_fingerprint(
+                        person.employee_no,
+                        fp.finger_no,
+                        fp.template_data,
+                        card_reader_nos=reader_nos,
+                        finger_type=fp.finger_type or "normalFP",
+                    )
+                except Exception as e:
+                    fp_res = {"ok": False, "skipped": False, "message": str(e)}
+                fp_status = "success" if fp_res.get("ok") else ("skipped" if fp_res.get("skipped") else "failed")
+                results.append({
+                    "action": "fingerprint",
+                    "finger_no": fp.finger_no,
+                    "ok": bool(fp_res.get("ok")),
+                    "skipped": bool(fp_res.get("skipped")),
+                })
+                pending_logs.append((f"{action}_fingerprint", fp_status, fp_res.get("message") or fp_status))
+                if fp_status == "skipped":
+                    skipped += 1
+                elif fp_status == "failed":
+                    failures += 1
+
+    for log_act, log_st, log_msg in pending_logs:
+        await _sync_log(db, device, person, log_act, log_st, log_msg)
 
     return {"device_id": device.id, "device_name": device.name, "ok": failures == 0,
             "failures": failures, "skipped": skipped, "results": results}
@@ -943,6 +955,7 @@ async def _push_person_snapshot_to_device(
     action: str = "sync",
 ) -> dict:
     """Execute ISAPI calls against a single device without touching AsyncSession (safe for asyncio.gather)."""
+    from app.services import access_group_service
     from app.services.device_service import adapter_for_device
 
     adapter = adapter_for_device(device)
@@ -963,97 +976,106 @@ async def _push_person_snapshot_to_device(
     failures = 0
     skipped = 0
 
-    user_ok = False
-    try:
-        user_ok = await adapter.update_person(
-            emp_no, full_name,
-            validity_start=v_start, validity_end=v_end,
-            door_rights=door_rights, right_plan=plan_map, plan_template_no=default_plan,
-            pin=pin, gender=gender,
-        )
-        if not user_ok:
-            user_ok = await adapter.create_person(
+    async with access_group_service.device_write_lock(device):
+        user_ok = False
+        try:
+            user_ok = await adapter.update_person(
                 emp_no, full_name,
                 validity_start=v_start, validity_end=v_end,
                 door_rights=door_rights, right_plan=plan_map, plan_template_no=default_plan,
                 pin=pin, gender=gender,
             )
-            msg = f"user {'created' if user_ok else 'create failed'} (doors {','.join(map(str, door_rights))})"
-        else:
-            msg = f"user updated (doors {','.join(map(str, door_rights))})"
-    except Exception as e:
-        user_ok = False
-        msg = f"user error: {e}"
-    results.append({"action": "user", "ok": user_ok})
-    if user_ok:
-        logs.append((f"{action}_user", "success", msg))
-    else:
-        failures += 1
-        logs.append((f"{action}_user", "failed", msg))
-
-    if user_ok:
-        for card_no, card_type in cards:
-            try:
-                card_ok = await adapter.set_card(
-                    emp_no, card_no, card_type or "normalCard",
-                    full_name=full_name, validity_start=v_start, validity_end=v_end,
+            if not user_ok and not getattr(adapter, "auth_failed", False):
+                user_ok = await adapter.create_person(
+                    emp_no, full_name,
+                    validity_start=v_start, validity_end=v_end,
                     door_rights=door_rights, right_plan=plan_map, plan_template_no=default_plan,
                     pin=pin, gender=gender,
                 )
-                cmsg = f"card {card_no} {'synced' if card_ok else 'failed'}"
-            except Exception as e:
-                card_ok = False
-                cmsg = f"card {card_no} error: {e}"
-            results.append({"action": "card", "card_no": card_no, "ok": card_ok})
-            if card_ok:
-                logs.append((f"{action}_card", "success", cmsg))
+                msg = f"user {'created' if user_ok else 'create failed'} (doors {','.join(map(str, door_rights))})"
             else:
-                failures += 1
-                logs.append((f"{action}_card", "failed", cmsg))
-
-    if has_face_path and getattr(device, "supports_face", None) is not False:
-        if face_bytes:
-            try:
-                face_res = await adapter.upload_face_detailed(
-                    emp_no, image_bytes=face_bytes, filename=face_filename,
-                )
-            except Exception as e:
-                face_res = {"ok": False, "skipped": False, "message": str(e)}
-            fstatus = "success" if face_res.get("ok") else ("skipped" if face_res.get("skipped") else "failed")
-            results.append({"action": "face", "ok": bool(face_res.get("ok")),
-                            "skipped": bool(face_res.get("skipped"))})
-            logs.append((f"{action}_face", fstatus, face_res.get("message") or fstatus))
-            if fstatus == "skipped":
-                skipped += 1
-            elif fstatus == "failed":
-                failures += 1
+                msg = f"user {'updated' if user_ok else 'update failed'} (doors {','.join(map(str, door_rights))})"
+        except Exception as e:
+            user_ok = False
+            msg = f"user error: {e}"
+        if not user_ok:
+            ad_err = getattr(adapter, "last_error", None)
+            if ad_err and ad_err not in msg:
+                msg = f"{msg} — {ad_err}"
+        results.append({"action": "user", "ok": user_ok})
+        if user_ok:
+            logs.append((f"{action}_user", "success", msg))
         else:
-            skipped += 1
-            logs.append((f"{action}_face", "skipped", "Face file not found on server"))
+            failures += 1
+            logs.append((f"{action}_user", "failed", msg))
 
-    if user_ok and fingerprints and hasattr(adapter, "push_user_fingerprint"):
-        reader_nos = sorted({r for d in door_rights for r in (2 * d - 1, 2 * d)}) if device.door_count > 1 else [1]
-        for fno, ftype, tdata in fingerprints:
-            try:
-                fp_res = await adapter.push_user_fingerprint(
-                    emp_no, fno, tdata,
-                    card_reader_nos=reader_nos,
-                    finger_type=ftype or "normalFP",
-                )
-            except Exception as e:
-                fp_res = {"ok": False, "skipped": False, "message": str(e)}
-            fp_status = "success" if fp_res.get("ok") else ("skipped" if fp_res.get("skipped") else "failed")
-            results.append({
-                "action": "fingerprint",
-                "finger_no": fno,
-                "ok": bool(fp_res.get("ok")),
-                "skipped": bool(fp_res.get("skipped")),
-            })
-            logs.append((f"{action}_fingerprint", fp_status, fp_res.get("message") or fp_status))
-            if fp_status == "skipped":
+        if user_ok:
+            for card_no, card_type in cards:
+                try:
+                    card_ok = await adapter.set_card(
+                        emp_no, card_no, card_type or "normalCard",
+                        full_name=full_name, validity_start=v_start, validity_end=v_end,
+                        door_rights=door_rights, right_plan=plan_map, plan_template_no=default_plan,
+                        pin=pin, gender=gender,
+                    )
+                    cmsg = f"card {card_no} {'synced' if card_ok else 'failed'}"
+                    if not card_ok:
+                        ad_err = getattr(adapter, "last_error", None)
+                        if ad_err and ad_err not in cmsg:
+                            cmsg = f"{cmsg} — {ad_err}"
+                except Exception as e:
+                    card_ok = False
+                    cmsg = f"card {card_no} error: {e}"
+                results.append({"action": "card", "card_no": card_no, "ok": card_ok})
+                if card_ok:
+                    logs.append((f"{action}_card", "success", cmsg))
+                else:
+                    failures += 1
+                    logs.append((f"{action}_card", "failed", cmsg))
+
+        if has_face_path and getattr(device, "supports_face", None) is not False:
+            if face_bytes:
+                try:
+                    face_res = await adapter.upload_face_detailed(
+                        emp_no, image_bytes=face_bytes, filename=face_filename,
+                    )
+                except Exception as e:
+                    face_res = {"ok": False, "skipped": False, "message": str(e)}
+                fstatus = "success" if face_res.get("ok") else ("skipped" if face_res.get("skipped") else "failed")
+                results.append({"action": "face", "ok": bool(face_res.get("ok")),
+                                "skipped": bool(face_res.get("skipped"))})
+                logs.append((f"{action}_face", fstatus, face_res.get("message") or fstatus))
+                if fstatus == "skipped":
+                    skipped += 1
+                elif fstatus == "failed":
+                    failures += 1
+            else:
                 skipped += 1
-            elif fp_status == "failed":
-                failures += 1
+                logs.append((f"{action}_face", "skipped", "Face file not found on server"))
+
+        if user_ok and fingerprints and hasattr(adapter, "push_user_fingerprint"):
+            reader_nos = sorted({r for d in door_rights for r in (2 * d - 1, 2 * d)}) if device.door_count > 1 else [1]
+            for fno, ftype, tdata in fingerprints:
+                try:
+                    fp_res = await adapter.push_user_fingerprint(
+                        emp_no, fno, tdata,
+                        card_reader_nos=reader_nos,
+                        finger_type=ftype or "normalFP",
+                    )
+                except Exception as e:
+                    fp_res = {"ok": False, "skipped": False, "message": str(e)}
+                fp_status = "success" if fp_res.get("ok") else ("skipped" if fp_res.get("skipped") else "failed")
+                results.append({
+                    "action": "fingerprint",
+                    "finger_no": fno,
+                    "ok": bool(fp_res.get("ok")),
+                    "skipped": bool(fp_res.get("skipped")),
+                })
+                logs.append((f"{action}_fingerprint", fp_status, fp_res.get("message") or fp_status))
+                if fp_status == "skipped":
+                    skipped += 1
+                elif fp_status == "failed":
+                    failures += 1
 
     return {
         "device": device,
@@ -1233,33 +1255,35 @@ async def _revoke_snapshot_on_devices(
     snap: dict,
     devices: list[Device],
 ) -> list[dict]:
+    from app.services import access_group_service
     from app.services.device_service import adapter_for_device
 
     async def _revoke_one(dev: Device) -> dict:
-        adapter = adapter_for_device(dev)
-        errors: list[str] = []
-        for card_no, _ in snap["cards"]:
+        async with access_group_service.device_write_lock(dev):
+            adapter = adapter_for_device(dev)
+            errors: list[str] = []
+            for card_no, _ in snap["cards"]:
+                try:
+                    await adapter.delete_card(snap["employee_no"], card_no)
+                except Exception as e:
+                    errors.append(f"card {card_no}: {e}")
             try:
-                await adapter.delete_card(snap["employee_no"], card_no)
+                await adapter.delete_face(snap["employee_no"])
             except Exception as e:
-                errors.append(f"card {card_no}: {e}")
-        try:
-            await adapter.delete_face(snap["employee_no"])
-        except Exception as e:
-            errors.append(f"face: {e}")
-        ok = False
-        try:
-            ok = bool(await adapter.delete_person(snap["employee_no"]))
-        except Exception as e:
-            errors.append(f"user: {e}")
-        msg = "Đã thu hồi khỏi thiết bị" if ok else ("; ".join(errors) or "Không xóa được trên thiết bị")
-        return {
-            "device": dev,
-            "device_id": dev.id,
-            "device_name": dev.name,
-            "ok": ok,
-            "message": msg,
-        }
+                errors.append(f"face: {e}")
+            ok = False
+            try:
+                ok = bool(await adapter.delete_person(snap["employee_no"]))
+            except Exception as e:
+                errors.append(f"user: {e}")
+            msg = "Đã thu hồi khỏi thiết bị" if ok else ("; ".join(errors) or "Không xóa được trên thiết bị")
+            return {
+                "device": dev,
+                "device_id": dev.id,
+                "device_name": dev.name,
+                "ok": ok,
+                "message": msg,
+            }
 
     raw = await asyncio.gather(*(_revoke_one(d) for d in devices)) if devices else []
     out = []

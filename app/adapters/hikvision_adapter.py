@@ -3,6 +3,7 @@ import hashlib
 import json
 import logging
 import re
+import time
 import uuid
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
@@ -75,6 +76,37 @@ def _is_ok_response(status: int, text: str) -> bool:
     if "notSupport" in text:
         return False
     return True
+
+
+def _is_device_busy_response(status: int, text: str) -> bool:
+    """Return True when Hikvision ISAPI indicates transient deviceBusy (statusCode=2)."""
+    raw = text or ""
+    low = raw.lower()
+    if "devicebusy" in low or "device busy" in low:
+        return True
+    if status == 503:
+        return True
+    if status in (200, 400):
+        if re.search(r'"statuscode"\s*:\s*["\']?2\b', low):
+            return True
+        if re.search(r"<statuscode>\s*2\s*</statuscode>", low):
+            return True
+    return False
+
+
+def _is_employee_already_exist_response(status: int, text: str) -> bool:
+    """Return True when UserInfo/Record fails because employeeNo already exists on device."""
+    if status not in (200, 400, 409):
+        return False
+    raw = text or ""
+    low = raw.lower()
+    if "employeenoalreadyexist" in low:
+        return True
+    if re.search(r'"errorcode"\s*:\s*["\']?1610637344\b', low):
+        return True
+    if re.search(r"<errorcode>\s*1610637344\s*</errorcode>", low):
+        return True
+    return False
 
 
 def _should_stop_pagination(
@@ -372,6 +404,12 @@ class HikvisionAdapter(DeviceAdapter):
         self._cached_challenge: dict[str, str] | None = None
         self._digest_nc: int = 0
         self._nonce_retry_delay: float = 0.2
+        self._busy_retry_delays: tuple[float, ...] = (0.4, 0.8, 1.5, 2.5)
+        self._fp_pacing_delay: float = 0.25
+        self._post_write_fp_delay: float = 0.15
+        self._last_write_monotonic: float = 0.0
+        self._last_fp_monotonic: float = 0.0
+        self._fp_setup_unsupported: bool = False
         self._prefer_single_write: bool = False
         self._fp_needs_card_reader: bool = False
         self._online_readers_cache: set[int] | None = None
@@ -746,6 +784,33 @@ class HikvisionAdapter(DeviceAdapter):
                 b_bytes, b_hdrs = _serialize_body()
                 return await self._request_single_write(method, path, b_bytes, b_hdrs, timeout)
             raise
+
+    @staticmethod
+    def _is_device_busy_response(status: int, text: str) -> bool:
+        return _is_device_busy_response(status, text)
+
+    @staticmethod
+    def _is_employee_already_exist_response(status: int, text: str) -> bool:
+        return _is_employee_already_exist_response(status, text)
+
+    async def _request_with_busy_retry(self, method: str, path: str, **kwargs) -> tuple[int, str]:
+        """Issue an ISAPI request and retry with progressive backoff on transient deviceBusy."""
+        status, text = await self._request(method, path, **kwargs)
+        if self.auth_failed or not _is_device_busy_response(status, text):
+            return status, text
+        delays = tuple(self._busy_retry_delays or ())
+        total_retries = len(delays)
+        for attempt, delay in enumerate(delays, start=1):
+            logger.info(
+                "Device %s returned deviceBusy on %s %s (retry %d/%d in %.2fs)",
+                self.host, method, path, attempt, total_retries, delay,
+            )
+            if delay > 0:
+                await asyncio.sleep(delay)
+            status, text = await self._request(method, path, **kwargs)
+            if self.auth_failed or not _is_device_busy_response(status, text):
+                return status, text
+        return status, text
 
     # Backwards-compatible helper used by older callers
     def _user_info_body(self, employee_number: str, full_name: str = "",
@@ -1881,17 +1946,33 @@ class HikvisionAdapter(DeviceAdapter):
             dno = (r + 1) // 2 if max_reader >= 2 else 1
             door_readers.setdefault(dno, []).append(r)
 
-        endpoints = [
-            "/ISAPI/AccessControl/FingerPrint/SetUp?format=json",
-            "/ISAPI/AccessControl/FingerPrintDownload?format=json",
-        ]
+        endpoints = (
+            ["/ISAPI/AccessControl/FingerPrintDownload?format=json"]
+            if self._fp_setup_unsupported
+            else [
+                "/ISAPI/AccessControl/FingerPrint/SetUp?format=json",
+                "/ISAPI/AccessControl/FingerPrintDownload?format=json",
+            ]
+        )
+
+        # Gentle pacing on DS-K2604T RS-485 bus between consecutive fingerprint pushes
+        # (and briefly after UserInfo/CardInfo writes) to prevent HTTP 400 deviceBusy bursts.
+        now_m = time.monotonic()
+        wait_needed = 0.0
+        if self._last_fp_monotonic > 0 and self._fp_pacing_delay > 0:
+            wait_needed = max(wait_needed, self._fp_pacing_delay - (now_m - self._last_fp_monotonic))
+        elif self._last_write_monotonic > 0 and self._post_write_fp_delay > 0:
+            wait_needed = max(wait_needed, self._post_write_fp_delay - (now_m - self._last_write_monotonic))
+        if wait_needed > 0:
+            await asyncio.sleep(wait_needed)
+
         last_msg = "Không đẩy được vân tay"
         status_fail_msg: str | None = None
         for ep in endpoints:
             if self.auth_failed:
                 return {"ok": False, "skipped": False, "message": "HTTP 401"}
             try:
-                st, text = await self._request(
+                st, text = await self._request_with_busy_retry(
                     "POST",
                     ep,
                     content=payload,
@@ -1901,8 +1982,14 @@ class HikvisionAdapter(DeviceAdapter):
             except Exception as e:
                 last_msg = str(e)
                 continue
+            finally:
+                ts_now = time.monotonic()
+                self._last_fp_monotonic = ts_now
+                self._last_write_monotonic = ts_now
 
             if st == 404 or "notSupport" in (text or ""):
+                if ep.startswith("/ISAPI/AccessControl/FingerPrint/SetUp"):
+                    self._fp_setup_unsupported = True
                 last_msg = f"HTTP {st}: notSupport"
                 continue
             if _is_ok_response(st, text):
@@ -1952,6 +2039,9 @@ class HikvisionAdapter(DeviceAdapter):
                     continue
                 return {"ok": True, "skipped": False, "message": f"Đã đẩy vân tay #{fno}"}
             last_msg = f"HTTP {st}: {(text or '')[:160]}"
+            if _is_device_busy_response(st, text):
+                # Already exhausted busy retries on this endpoint; avoid hammering a second endpoint.
+                break
 
         return {"ok": False, "skipped": False, "message": status_fail_msg or last_msg}
 
@@ -2093,14 +2183,54 @@ class HikvisionAdapter(DeviceAdapter):
     async def create_person(self, employee_number: str, full_name: str, **kwargs) -> bool:
         try:
             body = self._user_info_body(employee_number, full_name, **kwargs)
-            status, text = await self._request(
+            status, text = await self._request_with_busy_retry(
                 "POST", "/ISAPI/AccessControl/UserInfo/Record?format=json",
                 content=body, headers={"Content-Type": "application/json"},
             )
             if _is_ok_response(status, text):
                 self.last_error = None
+                self._last_write_monotonic = time.monotonic()
                 logger.info("Created person %s on %s", employee_number, self.host)
                 return True
+            if self.auth_failed:
+                self.last_error = f"HTTP {status}: {(text or '')[:200]}"
+                return False
+            if _is_employee_already_exist_response(status, text):
+                logger.info(
+                    "Person %s already exists on %s (UserInfo/Record -> employeeNoAlreadyExist); "
+                    "falling back to update with full doorRight=%s",
+                    employee_number, self.host, body.get("UserInfo", {}).get("doorRight"),
+                )
+                m_status, m_text = await self._request_with_busy_retry(
+                    "PUT", "/ISAPI/AccessControl/UserInfo/Modify?format=json",
+                    content=body, headers={"Content-Type": "application/json"},
+                )
+                if _is_ok_response(m_status, m_text):
+                    self.last_error = None
+                    self._last_write_monotonic = time.monotonic()
+                    logger.info("Updated existing person %s on %s via Modify fallback", employee_number, self.host)
+                    return True
+                if self.auth_failed:
+                    self.last_error = f"HTTP {m_status}: {(m_text or '')[:200]}"
+                    return False
+                s_status, s_text = await self._request_with_busy_retry(
+                    "PUT", "/ISAPI/AccessControl/UserInfo/SetUp?format=json",
+                    content=body, headers={"Content-Type": "application/json"},
+                )
+                if _is_ok_response(s_status, s_text):
+                    self.last_error = None
+                    self._last_write_monotonic = time.monotonic()
+                    logger.info("Updated existing person %s on %s via SetUp fallback", employee_number, self.host)
+                    return True
+                if self._is_endpoint_unsupported(s_status, s_text):
+                    self.last_error = f"HTTP {m_status}: {(m_text or '')[:200]}"
+                else:
+                    self.last_error = f"HTTP {s_status}: {(s_text or '')[:200]}"
+                logger.warning(
+                    "Create->Update fallback for %s on %s failed: Modify HTTP %s, SetUp HTTP %s",
+                    employee_number, self.host, m_status, s_status,
+                )
+                return False
             self.last_error = f"HTTP {status}: {(text or '')[:200]}"
             logger.warning("Create person %s on %s: HTTP %s - %s", employee_number, self.host, status, text[:300])
         except Exception as e:
@@ -2114,14 +2244,32 @@ class HikvisionAdapter(DeviceAdapter):
                             validity_end: str | None = None, **kwargs) -> bool:
         try:
             body = self._user_info_body(employee_number, full_name, card_number, validity_start, validity_end, **kwargs)
-            status, text = await self._request(
+            status, text = await self._request_with_busy_retry(
                 "PUT", "/ISAPI/AccessControl/UserInfo/Modify?format=json",
                 content=body, headers={"Content-Type": "application/json"},
             )
             if _is_ok_response(status, text):
                 self.last_error = None
+                self._last_write_monotonic = time.monotonic()
                 logger.info("Updated person %s on %s", employee_number, self.host)
                 return True
+            if self.auth_failed:
+                self.last_error = f"HTTP {status}: {(text or '')[:200]}"
+                return False
+            if self._is_endpoint_unsupported(status, text):
+                s_status, s_text = await self._request_with_busy_retry(
+                    "PUT", "/ISAPI/AccessControl/UserInfo/SetUp?format=json",
+                    content=body, headers={"Content-Type": "application/json"},
+                )
+                if _is_ok_response(s_status, s_text):
+                    self.last_error = None
+                    self._last_write_monotonic = time.monotonic()
+                    logger.info("Updated person %s on %s via SetUp", employee_number, self.host)
+                    return True
+                if not self._is_endpoint_unsupported(s_status, s_text):
+                    self.last_error = f"HTTP {s_status}: {(s_text or '')[:200]}"
+                    logger.warning("Update person (SetUp) %s on %s: HTTP %s - %s", employee_number, self.host, s_status, (s_text or "")[:300])
+                    return False
             self.last_error = f"HTTP {status}: {(text or '')[:200]}"
             logger.warning("Update person %s on %s: HTTP %s - %s", employee_number, self.host, status, text[:300])
         except Exception as e:
@@ -2132,12 +2280,13 @@ class HikvisionAdapter(DeviceAdapter):
     async def delete_person(self, employee_number: str) -> bool:
         try:
             body = {"UserInfoDelCond": {"EmployeeNoList": [{"employeeNo": employee_number}]}}
-            status, text = await self._request(
+            status, text = await self._request_with_busy_retry(
                 "PUT", "/ISAPI/AccessControl/UserInfo/Delete?format=json",
                 content=body, headers={"Content-Type": "application/json"},
             )
             if _is_ok_response(status, text):
                 self.last_error = None
+                self._last_write_monotonic = time.monotonic()
                 logger.info("Deleted person %s on %s", employee_number, self.host)
                 return True
             self.last_error = f"HTTP {status}: {(text or '')[:200]}"
@@ -2186,12 +2335,13 @@ class HikvisionAdapter(DeviceAdapter):
                 }}
 
                 # 1) Prefer CardInfo/SetUp (upsert): creates or updates card without ever touching UserInfo.doorRight
-                status, text = await self._request(
+                status, text = await self._request_with_busy_retry(
                     "PUT", "/ISAPI/AccessControl/CardInfo/SetUp?format=json",
                     content=body, headers={"Content-Type": "application/json"},
                 )
                 if _is_ok_response(status, text):
                     self.last_error = None
+                    self._last_write_monotonic = time.monotonic()
                     logger.info("Set card %s (SetUp) for %s on %s", card_no, emp_no, self.host)
                     return True
                 if self.auth_failed:
@@ -2200,12 +2350,13 @@ class HikvisionAdapter(DeviceAdapter):
 
                 if self._is_endpoint_unsupported(status, text):
                     # 2) Fallback to CardInfo/Record when firmware does not implement SetUp
-                    status, text = await self._request(
+                    status, text = await self._request_with_busy_retry(
                         "POST", "/ISAPI/AccessControl/CardInfo/Record?format=json",
                         content=body, headers={"Content-Type": "application/json"},
                     )
                     if _is_ok_response(status, text):
                         self.last_error = None
+                        self._last_write_monotonic = time.monotonic()
                         logger.info("Set card %s (Record) for %s on %s", card_no, emp_no, self.host)
                         return True
                     if self.auth_failed:
@@ -2219,12 +2370,13 @@ class HikvisionAdapter(DeviceAdapter):
                     )
                     if already_exists:
                         # 3) Card already exists -> update via CardInfo/Modify (never UserInfo/Modify!)
-                        m_status, m_text = await self._request(
+                        m_status, m_text = await self._request_with_busy_retry(
                             "PUT", "/ISAPI/AccessControl/CardInfo/Modify?format=json",
                             content=body, headers={"Content-Type": "application/json"},
                         )
                         if _is_ok_response(m_status, m_text):
                             self.last_error = None
+                            self._last_write_monotonic = time.monotonic()
                             logger.info("Set card %s (Modify) for %s on %s", card_no, emp_no, self.host)
                             return True
                         if self.auth_failed:
@@ -2289,12 +2441,13 @@ class HikvisionAdapter(DeviceAdapter):
                 pin=pin,
                 gender=gender,
             )
-            status, text = await self._request(
+            status, text = await self._request_with_busy_retry(
                 "PUT", "/ISAPI/AccessControl/UserInfo/Modify?format=json",
                 content=body, headers={"Content-Type": "application/json"},
             )
             if _is_ok_response(status, text):
                 self.last_error = None
+                self._last_write_monotonic = time.monotonic()
                 logger.info("Set card %s (UserInfo fallback) for %s on %s", card_number, employee_number, self.host)
                 return True
             self.last_error = f"HTTP {status}: {(text or '')[:200]}"
@@ -2312,11 +2465,12 @@ class HikvisionAdapter(DeviceAdapter):
                 cond["CardNoList"] = [{"cardNo": str(card_number)}]
             else:
                 cond["EmployeeNoList"] = [{"employeeNo": str(employee_number)}]
-            status, text = await self._request(
+            status, text = await self._request_with_busy_retry(
                 "PUT", "/ISAPI/AccessControl/CardInfo/Delete?format=json",
                 content={"CardInfoDelCond": cond}, headers={"Content-Type": "application/json"},
             )
             if _is_ok_response(status, text):
+                self._last_write_monotonic = time.monotonic()
                 logger.info("Deleted card %s for %s on %s", card_number, employee_number, self.host)
                 return True
             logger.warning("Delete card %s for %s on %s: HTTP %s - %s",
@@ -2346,11 +2500,12 @@ class HikvisionAdapter(DeviceAdapter):
             }
             if image_bytes:
                 files["img"] = (filename, image_bytes, content_type)
-            status, text = await self._request(
+            status, text = await self._request_with_busy_retry(
                 "POST", "/ISAPI/Intelligent/FDLib/FDSetUp?format=json",
                 files=files,
             )
             if _is_ok_response(status, text):
+                self._last_write_monotonic = time.monotonic()
                 logger.info("Uploaded face for %s on %s", employee_number, self.host)
                 return {"ok": True, "skipped": False, "message": "Face uploaded"}
             logger.warning("Upload face %s on %s: HTTP %s - %s", employee_number, self.host, status, text[:300])
@@ -2369,11 +2524,12 @@ class HikvisionAdapter(DeviceAdapter):
             if not caps["supported"]:
                 return False
             body = {"FaceDataDelCond": {"employeeNo": employee_number}}
-            status, text = await self._request(
+            status, text = await self._request_with_busy_retry(
                 "POST", "/ISAPI/Intelligent/FDLib/FaceDataRecord?format=json",
                 content=body, headers={"Content-Type": "application/json"},
             )
             if _is_ok_response(status, text):
+                self._last_write_monotonic = time.monotonic()
                 logger.info("Deleted face for %s on %s", employee_number, self.host)
                 return True
             logger.warning("Delete face %s on %s: HTTP %s - %s", employee_number, self.host, status, text[:300])
