@@ -13,6 +13,10 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from app.adapters.base import DeviceAdapter, DeviceEvent
+from app.adapters.device_connection_manager import (
+    PRIORITY_INTERACTIVE,
+    device_connection_manager,
+)
 from app.core.config import settings
 from app.core.security import decrypt_secret
 
@@ -370,8 +374,14 @@ class HikvisionAdapter(DeviceAdapter):
     are used so existing single-device code paths keep working.
     """
 
-    def __init__(self, device: Any = None, transport: httpx.AsyncBaseTransport | None = None,
-                 timeout: float = 5.0):
+    def __init__(
+        self,
+        device: Any = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+        timeout: float = 8.0,
+        priority: int = PRIORITY_INTERACTIVE,
+        use_shared_pool: bool | None = None,
+    ):
         if device is not None:
             host = _parse_device_attr(device, "host", "") or ""
             port = int(_parse_device_attr(device, "port", 80) or 80)
@@ -396,6 +406,12 @@ class HikvisionAdapter(DeviceAdapter):
         self.serial = serial or ""
         self.transport = transport
         self.timeout = timeout
+        self.priority = int(priority)
+        self._use_shared_runtime: bool = (
+            (transport is None and bool(host))
+            if use_shared_pool is None
+            else (bool(use_shared_pool) and bool(host))
+        )
         self._caps_cache: dict[str, Any] = {}
         self.last_status_code: int | None = None
         self.last_error: str | None = None
@@ -403,6 +419,7 @@ class HikvisionAdapter(DeviceAdapter):
         self._has_authenticated_ok: bool = False
         self._cached_challenge: dict[str, str] | None = None
         self._digest_nc: int = 0
+        self._local_digest_auth: httpx.DigestAuth | None = None
         self._nonce_retry_delay: float = 0.2
         self._busy_retry_delays: tuple[float, ...] = (0.4, 0.8, 1.5, 2.5)
         self._fp_pacing_delay: float = 0.25
@@ -414,6 +431,50 @@ class HikvisionAdapter(DeviceAdapter):
         self._fp_needs_card_reader: bool = False
         self._online_readers_cache: set[int] | None = None
         self._online_readers_checked: bool = False
+        if self._use_shared_runtime:
+            st = device_connection_manager.get_state(self.host, self.port, self.use_https)
+            st.ensure_credentials(self._device_username, self._device_password)
+            self._has_authenticated_ok = st.has_authenticated_ok
+            self._cached_challenge = dict(st.cached_challenge) if st.cached_challenge else None
+            self._digest_nc = st.digest_nc
+            self._prefer_single_write = st.prefer_single_write
+
+    def _get_shared_state(self):
+        if not self._use_shared_runtime:
+            return None
+        st = device_connection_manager.get_state(self.host, self.port, self.use_https)
+        st.ensure_credentials(self._device_username, self._device_password)
+        return st
+
+    def _sync_state_to_shared(self, *, auth_failed: bool = False) -> None:
+        st = self._get_shared_state()
+        if st is None:
+            return
+        if auth_failed:
+            st.clear_auth_cache()
+            st.has_authenticated_ok = False
+            return
+        st.has_authenticated_ok = self._has_authenticated_ok
+        st.cached_challenge = dict(self._cached_challenge) if self._cached_challenge else None
+        st.digest_nc = self._digest_nc
+        st.prefer_single_write = self._prefer_single_write
+
+    def _get_digest_auth(self, *, fresh: bool = False) -> httpx.DigestAuth:
+        st = self._get_shared_state()
+        if st is not None:
+            if fresh:
+                st.digest_auth = httpx.DigestAuth(self._device_username, self._device_password)
+                return st.digest_auth
+            return st.get_or_create_digest_auth(self._device_username, self._device_password)
+        if fresh or self._local_digest_auth is None:
+            self._local_digest_auth = httpx.DigestAuth(self._device_username, self._device_password)
+        return self._local_digest_auth
+
+    def _clear_digest_auth(self) -> None:
+        self._local_digest_auth = None
+        st = self._get_shared_state()
+        if st is not None:
+            st.clear_auth_cache()
 
     def __repr__(self) -> str:
         # Never expose credentials in repr/logs
@@ -593,6 +654,19 @@ class HikvisionAdapter(DeviceAdapter):
         headers: dict[str, str],
         timeout: float,
     ) -> tuple[int, str]:
+        async with device_connection_manager.acquire_device_slot(
+            self.host, self.port, priority=self.priority
+        ):
+            return await self._request_single_write_unlocked(method, path, body_bytes, headers, timeout)
+
+    async def _request_single_write_unlocked(
+        self,
+        method: str,
+        path: str,
+        body_bytes: bytes,
+        headers: dict[str, str],
+        timeout: float,
+    ) -> tuple[int, str]:
         """Digest-authenticated HTTP/1.1 request sending headers+body in a single TCP write.
 
         Reuses the cached Digest challenge (`nc += 1`) to cut TCP round-trips by 50% on uIP/0.9
@@ -618,6 +692,9 @@ class HikvisionAdapter(DeviceAdapter):
                 self._has_authenticated_ok = True
                 self.last_status_code = st_c
                 self.last_error = None
+                self._sync_state_to_shared()
+                if 100 <= st_c < 500:
+                    device_connection_manager.record_success(self.host, self.port, self.use_https)
                 return st_c, text_c
             # Cached nonce expired or was evicted from uIP/0.9 nonce table
             self._cached_challenge = None
@@ -646,6 +723,9 @@ class HikvisionAdapter(DeviceAdapter):
                     self._has_authenticated_ok = True
                     self.last_status_code = st1
                     self.last_error = None
+                    self._sync_state_to_shared()
+                    if 100 <= st1 < 500:
+                        device_connection_manager.record_success(self.host, self.port, self.use_https)
                     return st1, text1
                 challenge = self._parse_digest_challenge(hdrs1.get("www-authenticate", ""))
                 if not challenge:
@@ -655,6 +735,7 @@ class HikvisionAdapter(DeviceAdapter):
                     self.auth_failed = True
                     self.last_status_code = 401
                     self.last_error = f"HTTP 401: {text1[:200]}"
+                    self._sync_state_to_shared(auth_failed=True)
                     return 401, text1
 
             auth_headers = dict(headers or {})
@@ -667,6 +748,9 @@ class HikvisionAdapter(DeviceAdapter):
                 self._has_authenticated_ok = True
                 self.last_status_code = st2
                 self.last_error = None
+                self._sync_state_to_shared()
+                if 100 <= st2 < 500:
+                    device_connection_manager.record_success(self.host, self.port, self.use_https)
                 return st2, text2
 
             last_text = text2
@@ -677,6 +761,7 @@ class HikvisionAdapter(DeviceAdapter):
                 self.auth_failed = True
                 self.last_status_code = 401
                 self.last_error = f"HTTP 401: {text2[:200]}"
+                self._sync_state_to_shared(auth_failed=True)
                 return 401, text2
             if next_ch:
                 pending_challenge = next_ch
@@ -684,6 +769,7 @@ class HikvisionAdapter(DeviceAdapter):
         self.auth_failed = True
         self.last_status_code = 401
         self.last_error = f"HTTP 401: {last_text[:200]}"
+        self._sync_state_to_shared(auth_failed=True)
         return 401, last_text
 
     async def _request(self, method: str, path: str, **kwargs) -> tuple[int, str]:
@@ -722,68 +808,124 @@ class HikvisionAdapter(DeviceAdapter):
                 return bytes(body), h
             return b"", h
 
-        if can_single_write and self._prefer_single_write and (json_body is not None or body is not None):
-            b_bytes, b_hdrs = _serialize_body()
-            return await self._request_single_write(method, path, b_bytes, b_hdrs, timeout)
+        async with device_connection_manager.acquire_device_slot(
+            self.host, self.port, priority=self.priority
+        ):
+            if can_single_write and self._prefer_single_write and (json_body is not None or body is not None):
+                b_bytes, b_hdrs = _serialize_body()
+                return await self._request_single_write_unlocked(method, path, b_bytes, b_hdrs, timeout)
 
-        url = f"{self.base}{path}"
-        client_kwargs: dict = {"verify": False, "timeout": timeout}
-        if self.transport is not None:
-            client_kwargs["transport"] = self.transport
-        try:
-            async with httpx.AsyncClient(**client_kwargs) as client:
+            url = f"{self.base}{path}"
+            use_pooled_client = self._use_shared_runtime and self.transport is None
+
+            async def _execute_with_client(client: httpx.AsyncClient) -> httpx.Response:
+                req_timeout = httpx.Timeout(
+                    connect=min(5.0, max(2.0, float(timeout))),
+                    read=float(timeout),
+                    write=max(6.0, float(timeout)),
+                    pool=max(6.0, float(timeout)),
+                )
+
                 async def send(digest_auth: httpx.DigestAuth):
                     if files is not None:
-                        return await client.request(method, url, files=files, data=data, headers=headers, auth=digest_auth)
-                    if json_body is not None:
-                        return await client.request(method, url, json=json_body, headers=headers, auth=digest_auth)
-                    if isinstance(body, dict):
-                        return await client.request(method, url, json=body, headers=headers, auth=digest_auth)
-                    return await client.request(method, url, content=body, headers=headers, auth=digest_auth)
+                        return await client.request(
+                            method, url, files=files, data=data, headers=headers,
+                            auth=digest_auth, timeout=req_timeout,
+                        )
+                    if json_body is not None or isinstance(body, dict):
+                        raw_bytes, raw_hdrs = _serialize_body()
+                        return await client.request(
+                            method, url, content=raw_bytes, headers=raw_hdrs,
+                            auth=digest_auth, timeout=req_timeout,
+                        )
+                    return await client.request(
+                        method, url, content=body, headers=headers,
+                        auth=digest_auth, timeout=req_timeout,
+                    )
 
-                async def send_with_nonce_retry() -> httpx.Response:
-                    resp = await send(httpx.DigestAuth(self._device_username, self._device_password))
+                resp = await send(self._get_digest_auth(fresh=False))
+                if resp.status_code != 401:
+                    return resp
+                resp_ch = self._parse_digest_challenge(resp.headers.get("www-authenticate", ""))
+                if not self._has_authenticated_ok and not self._is_stale_challenge(resp_ch):
+                    self._clear_digest_auth()
+                    return resp
+                # Previously authenticated session (or stale=true): allow up to 2 fresh-nonce retries
+                for _ in range(2):
+                    if self._nonce_retry_delay > 0:
+                        await asyncio.sleep(self._nonce_retry_delay)
+                    resp = await send(self._get_digest_auth(fresh=True))
                     if resp.status_code != 401:
                         return resp
-                    resp_ch = self._parse_digest_challenge(resp.headers.get("www-authenticate", ""))
-                    if not self._has_authenticated_ok and not self._is_stale_challenge(resp_ch):
-                        return resp
-                    # Previously authenticated session (or stale=true): allow up to 2 fresh-nonce retries
-                    for _ in range(2):
-                        if self._nonce_retry_delay > 0:
-                            await asyncio.sleep(self._nonce_retry_delay)
-                        resp = await send(httpx.DigestAuth(self._device_username, self._device_password))
-                        if resp.status_code != 401:
-                            return resp
-                    return resp
+                self._clear_digest_auth()
+                return resp
 
-                r = await send_with_nonce_retry()
+            try:
+                if use_pooled_client:
+                    try:
+                        client = device_connection_manager.get_http_client(
+                            self.host, self.port, self.use_https, default_timeout=self.timeout
+                        )
+                        r = await _execute_with_client(client)
+                    except (httpx.ReadError, httpx.RemoteProtocolError):
+                        # Stale Keep-Alive socket closed by embedded server idle timer -> recycle once cleanly
+                        await device_connection_manager.close_endpoint_client(
+                            self.host, self.port, self.use_https
+                        )
+                        client = device_connection_manager.get_http_client(
+                            self.host, self.port, self.use_https, default_timeout=self.timeout
+                        )
+                        r = await _execute_with_client(client)
+                else:
+                    client_kwargs: dict[str, Any] = {"verify": False, "timeout": timeout}
+                    if self.transport is not None:
+                        client_kwargs["transport"] = self.transport
+                    async with httpx.AsyncClient(**client_kwargs) as client:
+                        r = await _execute_with_client(client)
+
                 if r.status_code == 401:
                     self.auth_failed = True
                     self.last_status_code = 401
                     self.last_error = f"HTTP 401: {r.text[:200]}"
+                    self._sync_state_to_shared(auth_failed=True)
                     return 401, r.text
                 self._has_authenticated_ok = True
+                self._sync_state_to_shared()
                 if r.status_code != 401 and "badJsonContent" in r.text and "no message body" in r.text:
                     if can_single_write and (json_body is not None or body is not None):
                         self._prefer_single_write = True
+                        self._sync_state_to_shared()
                         b_bytes, b_hdrs = _serialize_body()
-                        return await self._request_single_write(method, path, b_bytes, b_hdrs, timeout)
-                    r = await send_with_nonce_retry()
+                        return await self._request_single_write_unlocked(method, path, b_bytes, b_hdrs, timeout)
+                    if use_pooled_client:
+                        client = device_connection_manager.get_http_client(
+                            self.host, self.port, self.use_https, default_timeout=self.timeout
+                        )
+                        r = await _execute_with_client(client)
+                    else:
+                        client_kwargs = {"verify": False, "timeout": timeout}
+                        if self.transport is not None:
+                            client_kwargs["transport"] = self.transport
+                        async with httpx.AsyncClient(**client_kwargs) as client:
+                            r = await _execute_with_client(client)
                     if r.status_code == 401:
                         self.auth_failed = True
                         self.last_status_code = 401
                         self.last_error = f"HTTP 401: {r.text[:200]}"
+                        self._sync_state_to_shared(auth_failed=True)
                         return 401, r.text
                 self.last_status_code = r.status_code
+                if 100 <= r.status_code < 500:
+                    device_connection_manager.record_success(self.host, self.port, self.use_https)
                 return r.status_code, r.text
-        except (httpx.ReadError, httpx.RemoteProtocolError):
-            if can_single_write and (json_body is not None or body is not None):
-                logger.info("Falling back to single-write HTTP for %s %s %s", self.host, method, path)
-                self._prefer_single_write = True
-                b_bytes, b_hdrs = _serialize_body()
-                return await self._request_single_write(method, path, b_bytes, b_hdrs, timeout)
-            raise
+            except (httpx.ReadError, httpx.RemoteProtocolError):
+                if can_single_write and (json_body is not None or body is not None):
+                    logger.info("Falling back to single-write HTTP for %s %s %s", self.host, method, path)
+                    self._prefer_single_write = True
+                    self._sync_state_to_shared()
+                    b_bytes, b_hdrs = _serialize_body()
+                    return await self._request_single_write_unlocked(method, path, b_bytes, b_hdrs, timeout)
+                raise
 
     @staticmethod
     def _is_device_busy_response(status: int, text: str) -> bool:
@@ -1002,10 +1144,11 @@ class HikvisionAdapter(DeviceAdapter):
             return {"ok": True, "supported": True, "auth_error": False, "message": f"Đã cập nhật doorName='{clean_name}' lên thiết bị"}
         return {"ok": False, "supported": True, "auth_error": False, "message": f"Thiết bị từ chối cập nhật (HTTP {pst}): {(ptxt or '')[:160]}"}
 
-    async def get_door_statuses(self, door_count: int | None = None, timeout: float = 4.0) -> dict:
+    async def get_door_statuses(self, door_count: int | None = None, timeout: float = 5.0) -> dict:
         """Read-only GET of live door statuses via /ISAPI/AccessControl/AcsWorkStatus.
 
         Tries JSON (?format=json) first, with XML fallback for firmwares that return XML.
+        Remembers XML-only devices in shared runtime state to avoid wasted JSON probes.
         Respects the 401 circuit breaker and never writes to the device.
         """
         if self.auth_failed:
@@ -1017,39 +1160,45 @@ class HikvisionAdapter(DeviceAdapter):
                 "message": "HTTP 401",
                 "meta": {},
             }
-        try:
-            status, text = await self._request(
-                "GET", "/ISAPI/AccessControl/AcsWorkStatus?format=json", timeout=timeout
-            )
-        except Exception as e:
-            return {
-                "ok": False,
-                "supported": False,
-                "auth_error": bool(self.auth_failed),
-                "doors": [],
-                "message": str(e) or type(e).__name__,
-                "meta": {},
-            }
-
-        if status == 401 or self.auth_failed:
-            return {
-                "ok": False,
-                "supported": False,
-                "auth_error": True,
-                "doors": [],
-                "message": "HTTP 401",
-                "meta": {},
-            }
-
+        shared_st = self._get_shared_state()
+        prefer_xml = bool(shared_st is not None and shared_st.acs_work_status_xml_only)
+        status = 0
+        text = ""
         payload: dict | None = None
-        if status == 200 and text:
-            data = self._safe_json(text)
-            if isinstance(data, dict):
-                payload = data
-            else:
-                payload = _parse_acs_work_status_xml(text)
 
-        # XML fallback if ?format=json failed or returned unparseable non-JSON
+        if not prefer_xml:
+            try:
+                status, text = await self._request(
+                    "GET", "/ISAPI/AccessControl/AcsWorkStatus?format=json", timeout=timeout
+                )
+            except Exception as e:
+                return {
+                    "ok": False,
+                    "supported": False,
+                    "auth_error": bool(self.auth_failed),
+                    "doors": [],
+                    "message": str(e) or type(e).__name__,
+                    "meta": {},
+                }
+
+            if status == 401 or self.auth_failed:
+                return {
+                    "ok": False,
+                    "supported": False,
+                    "auth_error": True,
+                    "doors": [],
+                    "message": "HTTP 401",
+                    "meta": {},
+                }
+
+            if status == 200 and text:
+                data = self._safe_json(text)
+                if isinstance(data, dict):
+                    payload = data
+                else:
+                    payload = _parse_acs_work_status_xml(text)
+
+        # XML fallback if ?format=json failed or returned unparseable non-JSON (or XML-only cached)
         if payload is None and status != 401 and not self.auth_failed:
             try:
                 st_xml, txt_xml = await self._request(
@@ -1076,6 +1225,8 @@ class HikvisionAdapter(DeviceAdapter):
             if st_xml == 200 and txt_xml:
                 data = self._safe_json(txt_xml)
                 payload = data if isinstance(data, dict) else _parse_acs_work_status_xml(txt_xml)
+                if payload is not None and shared_st is not None:
+                    shared_st.acs_work_status_xml_only = True
             else:
                 unsupported = st_xml in (400, 404, 405, 501) or "notSupport" in (txt_xml or "") or "notSupport" in (text or "")
                 if unsupported and door_count == 0:
@@ -1092,7 +1243,7 @@ class HikvisionAdapter(DeviceAdapter):
                     "supported": False,
                     "auth_error": False,
                     "doors": [],
-                    "message": "Thiết bị không hỗ trợ AcsWorkStatus" if unsupported else f"HTTP {status}",
+                    "message": "Thiết bị không hỗ trợ AcsWorkStatus" if unsupported else f"HTTP {status or st_xml}",
                     "meta": {},
                 }
 
@@ -1120,6 +1271,12 @@ class HikvisionAdapter(DeviceAdapter):
     async def _get_capabilities(self, key: str, path: str) -> dict:
         if key in self._caps_cache:
             return self._caps_cache[key]
+        shared_st = self._get_shared_state()
+        if shared_st is not None:
+            cached = shared_st.get_cached_cap(key)
+            if cached is not None:
+                self._caps_cache[key] = cached
+                return cached
         result: dict = {"supported": False, "raw": None, "text": ""}
         for attempt in range(2):
             if self.auth_failed:
@@ -1131,6 +1288,8 @@ class HikvisionAdapter(DeviceAdapter):
                 if status == 200:
                     result = {"supported": True, "raw": self._safe_json(text), "text": text}
                     self._caps_cache[key] = result
+                    if shared_st is not None:
+                        shared_st.set_cached_cap(key, result)
                     return result
                 break
             except Exception as e:
@@ -2578,20 +2737,23 @@ class HikvisionAdapter(DeviceAdapter):
         return await self.remote_door_control(door_no, "open")
 
     # ---------- Events ----------
-    async def fetch_events_raw(self, start_time: datetime | None = None,
-                               end_time: datetime | None = None,
-                               max_events: int = 5000,
-                               major: int = 5) -> list[dict]:
+    async def fetch_events_raw(
+        self,
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+        max_events: int = 5000,
+        major: int = 5,
+        max_pages: int | None = None,
+        page_pacing_delay: float = 0.0,
+    ) -> list[dict]:
         events: list[dict] = []
         self.last_error = None
         try:
             caps = await self.get_event_capabilities()
             if self.auth_failed or not caps["supported"]:
                 return []
-            # Reuse cached Digest nonce (nc += 1) across multi-page AcsEvent POST pagination
-            # to cut TCP handshakes by 50% (3.6x faster on DS-K2604T uIP/0.9 5-row pages).
-            if self.transport is None and not self.use_https and bool(self.host):
-                self._prefer_single_write = True
+            # Keep-Alive persistent connection + shared DigestAuth is used by default;
+            # single-write fallback still activates automatically if an older firmware resets POSTs.
             page_size = max(1, min(int(caps["max_results"] or 5), 30))
             if end_time is None:
                 end_time = datetime.now(timezone.utc) + timedelta(minutes=5)
@@ -2601,11 +2763,22 @@ class HikvisionAdapter(DeviceAdapter):
             end_s = self._format_event_time(end_time)
             search_id = "evt_" + uuid.uuid4().hex[:12]
             position = 0
+            shared_st = self._get_shared_state()
             effective_major = int(major) if major is not None else 5
+            if (
+                shared_st is not None
+                and shared_st.preferred_event_major is not None
+                and effective_major == 5
+            ):
+                effective_major = int(shared_st.preferred_event_major)
             limit = max(1, int(max_events or 5000))
-            max_pages = max(1000, limit)
-            for _ in range(max_pages):
-                page_timeout = max(self.timeout, 20.0) if position == 0 else max(self.timeout, 10.0)
+            effective_max_pages = (
+                max(1, int(max_pages)) if max_pages is not None else max(1000, limit)
+            )
+            for page_idx in range(effective_max_pages):
+                if page_idx > 0 and page_pacing_delay > 0:
+                    await asyncio.sleep(page_pacing_delay)
+                page_timeout = max(self.timeout, 20.0) if position == 0 else max(self.timeout, 12.0)
                 body = {
                     "AcsEventCond": {
                         "searchID": search_id,
@@ -2652,6 +2825,8 @@ class HikvisionAdapter(DeviceAdapter):
                             content=body, headers={"Content-Type": "application/json"},
                             timeout=page_timeout,
                         )
+                        if status == 200 and shared_st is not None:
+                            shared_st.preferred_event_major = 0
                     except Exception as e:
                         last_exc = e
                 if last_exc is not None:

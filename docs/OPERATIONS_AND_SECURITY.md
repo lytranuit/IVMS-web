@@ -102,10 +102,23 @@ Trên máy chủ triển khai chính, có thể bật chế độ tự động k
   1. Kiểm tra lại mật khẩu đăng nhập web của thiết bị (nếu thiết bị đã bị khóa từ trước bởi phần mềm khác, chờ hết thời gian khóa hoặc khởi động lại nhẹ theo quy trình nội bộ).
   2. Vào **Devices → Edit** thiết bị đó → nhập mật khẩu chính xác → nhấn **Save**. Hệ thống sẽ tự động gỡ trạng thái `auth_error` và kết nối lại.
 
-#### B. Cảnh báo `deployExceedMax` khi chạy song song với iVMS-4200
-- **Nguyên nhân**: Nhiều bộ điều khiển Hikvision (như `DS-K2604T`) chỉ cho phép **1 phiên `AlertStream` duy nhất** tại một thời điểm. Nếu một máy khác đang mở iVMS-4200 desktop và giữ phiên stream này, thiết bị sẽ trả lỗi `deployExceedMax`.
-- **Cơ chế tự xử lý**: Hệ thống tự động nhận diện lỗi `deployExceedMax`, đánh dấu thiết bị ở chế độ `slot_busy` và kích hoạt **`Fast-Poll 5s`** (truy vấn `POST /ISAPI/AccessControl/AcsEvent?format=json` không chiếm slot stream), đồng thời thử mở lại `AlertStream` mỗi 90–120 giây. Toàn bộ sự kiện vẫn được thu nhận đầy đủ trong vòng 5 giây và đẩy sang SQL Server bình thường.
-- **Lưu ý khi dừng server**: Luôn dùng `.\stop-native.ps1` thay vì kill nóng từ Task Manager để tiến trình đóng socket `AlertStream` bằng gói TCP `FIN` sạch, tránh thiết bị giữ slot treo thêm nhiều phút.
+#### B. Cảnh báo `deployExceedMax` & Kiến trúc Tối ưu Kết nối ISAPI cho `DS-K2604T` (`uIP/0.9`)
+- **Đặc thù phần cứng nhúng `DS-K2604T` / `DS-K2600` (`uIP/0.9`)**:
+  - Web server nhúng chạy trên stack TCP tối giản `uIP/0.9` chỉ hỗ trợ **~4–8 phiên HTTP/TCP đồng thời** và **1 phiên `AlertStream` duy nhất** tại một thời điểm.
+  - Mỗi truy vấn quét lịch sử `POST /ISAPI/AccessControl/AcsEvent?format=json` đọc tuần tự bộ nhớ flash của bộ điều khiển và tiêu tốn khoảng **4–5 giây CPU MCU** (ngay cả khi không có sự kiện mới), trong khi `GET /ISAPI/System/deviceInfo` và `GET /ISAPI/AccessControl/AcsWorkStatus` chỉ mất **20–35 ms** trên kết nối Keep-Alive ấm.
+  - Nếu mở/đóng socket TCP mới liên tục (`Connection: close`) hoặc quét `AcsEvent` dồn dập (ví dụ mỗi 5 giây), bảng socket `TIME_WAIT` của `uIP/0.9` sẽ cạn kiệt và MCU quá tải 100%, gây mất kết nối liên tục trên cả iVMS-Web lẫn iVMS-4200.
+- **Các lớp tối ưu đã tích hợp trong iVMS-Web (`device_connection_manager`)**:
+  1. **Persistent HTTP/1.1 Keep-Alive Pool + Tái sử dụng Digest Nonce & Capability Cache**: Mỗi bộ điều khiển duy trì tối đa `1` kết nối Keep-Alive ấm (`max_connections=2`, `keepalive_expiry=45s`, đóng sạch TCP `FIN` khi tắt server), chia sẻ `DigestAuth` nonce và cache `capabilities` (TTL 30 phút) cùng cấu hình `major`/`AcsWorkStatus` giữa các tác vụ, giảm mỗi chu kỳ đọc từ 4 HTTP request / 3 TCP handshake xuống còn **1 HTTP request trên 0 kết nối TCP mới**.
+  2. **Per-Device Priority Concurrency Gate**: Tuần tự hóa toàn bộ request ISAPI (ngoài kênh `AlertStream` riêng) trên từng cặp `host:port`, ưu tiên thao tác người dùng/điều khiển cửa/Apply quyền (`PRIORITY_INTERACTIVE`) hơn tác vụ nền (`PRIORITY_BACKGROUND`), và tự nhường kết nối hoàn toàn khi đang chạy Apply hàng loạt.
+  3. **Kiến trúc Event-Driven phối hợp `AlertStream` ↔ `Poller` ↔ `Fast-Poll`**:
+     - Khi `AlertStream` đang kết nối ổn định (`connected`): **không** quét `AcsEvent` dồn dập; chỉ đối soát bù (reconciliation) mỗi **5 phút (300 giây)** và ngay sau khi khởi động / kết nối lại để cắt giảm >90% tải đọc flash.
+     - Khi thiết bị trả `deployExceedMax` (slot `AlertStream` đang bị `iVMS-4200` desktop giữ): tự chuyển sang chế độ `slot_busy` với **Fast-Poll 20 giây** (1 chủ sở hữu duy nhất, Poller 60s bỏ qua hoàn toàn để không quét chồng, giới hạn tối đa 6 trang/nhịp và cửa sổ khởi tạo 15 phút chống vòng lặp backfill quá hạn), đồng thời giãn backoff thử lại `AlertStream` theo cấp số nhân **`120s → 240s → 480s → 600s`**.
+  4. **Single-Flight Coalescing & Short-TTL Cache cho `/doors`**: Trạng thái cửa được cache ngắn hạn **12 giây** và gộp đồng thời (single-flight) theo khu vực/thiết bị với `AUTO_REFRESH_MS = 15s`, giúp mở nhiều tab `/doors` cùng lúc không làm tăng tải ISAPI xuống mạch (nhấn nút **Làm mới trạng thái** hoặc sau lệnh mở/đóng cửa vẫn dùng `force=1` để đọc trực tiếp).
+  5. **Chống nhảy Offline giả (Online/Offline Hysteresis)**: Kiểm tra sức khỏe nền (`60s`) bỏ qua `GET deviceInfo` thừa nếu thiết bị vừa có hoạt động sống (`AlertStream` hoặc phản hồi ISAPI thành công trong `55s` gần nhất), sử dụng timeout an toàn `10s`, và yêu cầu **3 lần lỗi liên tiếp** (khi không có tín hiệu sống trong `90s`) mới chuyển sang `Offline` — còn lỗi xác thực `HTTP 401` vẫn ngắt mạch ngay lập tức.
+- **Khuyến nghị vận hành khi chạy song song với `iVMS-4200`**:
+  - Để đạt độ trễ sự kiện `<1 giây` và tải MCU thấp nhất (~0.2 truy vấn `AcsEvent`/phút), nên **tắt chức năng giữ kết nối/giám sát trực tiếp trên iVMS-4200 desktop** (hoặc chỉ bật iVMS-4200 khi cần cấu hình phần cứng đặc thù) để iVMS-Web nắm kênh `AlertStream` độc quyền.
+  - Nếu bắt buộc mở song song `iVMS-4200` thường trực, hệ thống vẫn vận hành ổn định ở chế độ `Fast-Poll 20s` trên kết nối Keep-Alive duy nhất mà không làm nghẽn mạch `DS-K2604T`.
+  - **Lưu ý khi dừng server**: Luôn dùng `.\stop-native.ps1` thay vì kill nóng từ Task Manager để tiến trình đóng sạch toàn bộ socket `AlertStream` và Keep-Alive pool bằng gói TCP `FIN`, tránh thiết bị giữ slot treo thêm nhiều phút.
 
 #### C. Máy khác trong mạng LAN không truy cập được cổng `8000`
 1. Kiểm tra trong `.env` đã đặt `HOST=0.0.0.0` và `PORT=8000`.

@@ -1500,7 +1500,7 @@ async def test_sql_server_partial_indexes_driver_cache_and_fast_status(db, monke
             assert body["stats"]["error_count"] >= 1
             assert body["stats"]["synced_count"] >= 1
             assert "active_streams" in body["realtime"]
-            assert body["realtime"]["fast_poll_interval_seconds"] == 5
+            assert body["realtime"]["fast_poll_interval_seconds"] == 20
     finally:
         app.dependency_overrides.pop(get_db, None)
         sql_server_service.invalidate_stats_cache()
@@ -1569,8 +1569,8 @@ async def test_slot_busy_fast_poll_5s_active_total_and_graceful_stop(db, monkeyp
     st_busy = mgr._status[25]
     assert st_busy["sub_status_code"] == "deployExceedMax"
     assert st_busy["mode"] == "fast_poll"
-    assert st_busy["fast_poll_interval"] == 5
-    assert 90 <= int(st_busy["next_retry_seconds"]) <= 120
+    assert st_busy["fast_poll_interval"] == 20
+    assert 120 <= int(st_busy["next_retry_seconds"]) <= 600
     assert "iVMS-4200" in (st_busy["last_error"] or "")
 
     # Simulate 24 AlertStream + 2 Fast-Poll 5s -> active_streams = 26 / 26

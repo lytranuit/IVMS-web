@@ -93,11 +93,12 @@ async def test_all_devices(
 @router.get("/doors/status")
 async def get_all_doors_status(
     area_name: str | None = None,
+    force: bool = False,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_role(*ANY_ROLE)),
 ):
     """Read-only concurrent fetch of live door statuses across all active devices."""
-    result = await device_service.get_all_doors_status(db, area_name=area_name)
+    result = await device_service.get_all_doors_status(db, area_name=area_name, force=force)
     if result.pop("tripped_auth_error", False):
         await db.commit()
     return result
@@ -263,6 +264,7 @@ async def device_service_person_import(db, device, actor):
 @router.get("/{device_id}/doors/status")
 async def get_device_doors_status(
     device_id: int,
+    force: bool = False,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_role(*ANY_ROLE)),
 ):
@@ -270,7 +272,7 @@ async def get_device_doors_status(
     device = await device_service.get_device(db, device_id)
     if device is None:
         raise HTTPException(status_code=404, detail="Device not found")
-    result = await device_service.get_device_door_statuses(device, db=db)
+    result = await device_service.get_device_door_statuses(device, db=db, force=force)
     if result.pop("tripped_auth_error", False):
         await db.commit()
     return result
@@ -325,6 +327,8 @@ async def control_door(
         raise HTTPException(status_code=404, detail="Device not found")
     adapter = device_service.adapter_for_device(device)
     result = await adapter.remote_door_control(door_no, body.cmd)
+    if result.get("ok"):
+        device_service.invalidate_door_status_cache(device_id)
     await audit_service.log(
         db, current_user.username, "DOOR_CONTROL", "device", str(device_id),
         f"{device.name} door={door_no} cmd={body.cmd} ok={result.get('ok')} {result.get('message', '')}",

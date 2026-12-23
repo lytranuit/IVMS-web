@@ -1,10 +1,15 @@
 import asyncio
 import logging
-from collections import defaultdict
+import time
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
 
+from app.adapters.device_connection_manager import (
+    PRIORITY_BACKGROUND,
+    device_connection_manager,
+)
+from app.adapters.hikvision_adapter import HikvisionAdapter
 from app.core.database import async_session_factory
 from app.models.device import Device
 from app.services import device_service, event_service
@@ -12,15 +17,27 @@ from app.services.device_service import check_all_devices
 
 logger = logging.getLogger("hik-access")
 
-POLL_INTERVAL_SECONDS = 20
-FAST_POLL_INTERVAL_SECONDS = 5
+# Event-driven polling intervals tuned for Hikvision DS-K2604T (uIP/0.9) where each AcsEvent
+# flash scan takes ~4.5s of embedded MCU CPU time:
+# - Regular loop tick (health + non-stream fallback + reconciliation check): 60s
+# - AlertStream-connected devices: AcsEvent reconciliation only every 300s (5 min) + on startup/reconnect
+# - slot_busy (deployExceedMax) devices shared with iVMS-4200: Fast-Poll every 20s (single owner, no overlap)
+POLL_INTERVAL_SECONDS = 60
+FAST_POLL_INTERVAL_SECONDS = 20
+RECONCILE_POLL_INTERVAL_SECONDS = 300
 STARTUP_BACKFILL_HOURS = 24
+FAST_POLL_INITIAL_LOOKBACK_MINUTES = 15
 POLL_LOOKBACK_MINUTES = 3
-POLL_CONCURRENCY = 6
+POLL_CONCURRENCY = 4
+FAST_POLL_MAX_PAGES = 6
+REGULAR_POLL_MAX_PAGES = 40
+POLL_PAGE_PACING_SECONDS = 0.05
 
 # Per-device Poller watermark in RAM, completely decoupled from AlertStream's MAX(timestamp).
 # First poll after startup for any device not yet in this dict automatically backfills 24h.
 _last_polled_at_by_device: dict[int, datetime] = {}
+_last_poll_mono_by_device: dict[int, float] = {}
+_backfill_failures_by_device: dict[int, int] = {}
 _in_flight_device_ids: set[int] = set()
 
 
@@ -28,14 +45,18 @@ def reset_poll_watermarks(device_id: int | None = None) -> None:
     """Clear in-memory poller watermark(s) so the next poll runs a 24h backfill."""
     if device_id is None:
         _last_polled_at_by_device.clear()
+        _last_poll_mono_by_device.clear()
+        _backfill_failures_by_device.clear()
     else:
         _last_polled_at_by_device.pop(device_id, None)
+        _last_poll_mono_by_device.pop(device_id, None)
+        _backfill_failures_by_device.pop(device_id, None)
 
 
 def _compute_poll_window(
     device_id: int,
     lookback_minutes: int = POLL_LOOKBACK_MINUTES,
-    backfill_hours: int = STARTUP_BACKFILL_HOURS,
+    backfill_hours: float = STARTUP_BACKFILL_HOURS,
     now: datetime | None = None,
 ) -> tuple[datetime, datetime, datetime, bool]:
     """Return (start, end, next_watermark, is_startup_backfill) for a device poll."""
@@ -46,12 +67,46 @@ def _compute_poll_window(
     next_watermark = end - timedelta(minutes=5)
     last_polled = _last_polled_at_by_device.get(device_id)
     if last_polled is None:
-        start = now_utc - timedelta(hours=backfill_hours)
+        # Guard against an infinite 24h backfill death spiral on busy DS-K2604T controllers:
+        # - Failures 0..1: full 24h backfill
+        # - Failure 2: narrow to 2h
+        # - Failure 3+: narrow to 15m so watermark advances and MCU recovers
+        bf_fails = _backfill_failures_by_device.get(device_id, 0)
+        eff_hours = float(backfill_hours)
+        if eff_hours > 2.0 and bf_fails == 2:
+            eff_hours = 2.0
+        elif eff_hours > 0.25 and bf_fails >= 3:
+            eff_hours = 0.25
+        start = now_utc - timedelta(hours=eff_hours)
         return start, end, next_watermark, True
     if last_polled.tzinfo is None:
         last_polled = last_polled.replace(tzinfo=timezone.utc)
     start = last_polled - timedelta(minutes=lookback_minutes)
     return start, end, next_watermark, False
+
+
+async def _fetch_events_safe(
+    adapter,
+    *,
+    start_time: datetime,
+    end_time: datetime,
+    max_events: int | None = None,
+    max_pages: int | None = None,
+    page_pacing_delay: float = POLL_PAGE_PACING_SECONDS,
+) -> list[dict]:
+    """Invoke adapter.fetch_events_raw with safe page caps on HikvisionAdapter without breaking test fakes."""
+    if isinstance(adapter, HikvisionAdapter):
+        adapter.priority = PRIORITY_BACKGROUND
+        kwargs: dict = {
+            "start_time": start_time,
+            "end_time": end_time,
+            "max_pages": max_pages,
+            "page_pacing_delay": page_pacing_delay,
+        }
+        if max_events is not None:
+            kwargs["max_events"] = max_events
+        return await adapter.fetch_events_raw(**kwargs)
+    return await adapter.fetch_events_raw(start_time=start_time, end_time=end_time)
 
 
 async def _sync_events_incremental(
@@ -123,33 +178,48 @@ async def run_fast_poll_once(device_ids: list[int] | None = None) -> dict:
                 return {"polled": 0, "synced": 0, "device_ids": []}
 
             sem = asyncio.Semaphore(POLL_CONCURRENCY)
-            host_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 
             async def _fetch_fast(device: Device) -> dict:
+                # Fast-Poll uses a bounded initial window (15m) so it never gets trapped
+                # in a 24h backfill timeout loop on busy DS-K2604T controllers.
                 start, end, next_watermark, _ = _compute_poll_window(
-                    device.id, lookback_minutes=POLL_LOOKBACK_MINUTES,
+                    device.id,
+                    lookback_minutes=POLL_LOOKBACK_MINUTES,
+                    backfill_hours=FAST_POLL_INITIAL_LOOKBACK_MINUTES / 60.0,
                 )
                 _in_flight_device_ids.add(device.id)
                 try:
-                    async with host_locks[device.host]:
-                        async with sem:
-                            if access_group_service.is_device_busy_applying(device):
-                                return {"device": device, "skipped": True}
-                            adapter = device_service.adapter_for_device(device)
-                            raw_events = await asyncio.wait_for(
-                                adapter.fetch_events_raw(start_time=start, end_time=end),
-                                timeout=20.0,
+                    async with sem:
+                        if access_group_service.is_device_busy_applying(device):
+                            return {"device": device, "skipped": True}
+                        adapter = device_service.adapter_for_device(device)
+                        raw_events = await asyncio.wait_for(
+                            _fetch_events_safe(
+                                adapter,
+                                start_time=start,
+                                end_time=end,
+                                max_events=60,
+                                max_pages=FAST_POLL_MAX_PAGES,
+                                page_pacing_delay=POLL_PAGE_PACING_SECONDS,
+                            ),
+                            timeout=25.0,
+                        )
+                        err = getattr(adapter, "last_error", None)
+                        auth_failed = bool(getattr(adapter, "auth_failed", False))
+                        if not err and not auth_failed:
+                            device_connection_manager.record_success(
+                                device.host, device.port, bool(getattr(device, "use_https", False))
                             )
-                            return {
-                                "device": device,
-                                "skipped": False,
-                                "start": start,
-                                "end": end,
-                                "next_watermark": next_watermark,
-                                "raw_events": raw_events,
-                                "auth_failed": bool(getattr(adapter, "auth_failed", False)),
-                                "error": getattr(adapter, "last_error", None),
-                            }
+                        return {
+                            "device": device,
+                            "skipped": False,
+                            "start": start,
+                            "end": end,
+                            "next_watermark": next_watermark,
+                            "raw_events": raw_events,
+                            "auth_failed": auth_failed,
+                            "error": err,
+                        }
                 except Exception as e:
                     return {
                         "device": device,
@@ -159,7 +229,7 @@ async def run_fast_poll_once(device_ids: list[int] | None = None) -> dict:
                         "next_watermark": next_watermark,
                         "raw_events": [],
                         "auth_failed": False,
-                        "error": str(e),
+                        "error": f"{type(e).__name__}: {e}" if str(e) else type(e).__name__,
                     }
                 finally:
                     _in_flight_device_ids.discard(device.id)
@@ -189,6 +259,8 @@ async def run_fast_poll_once(device_ids: list[int] | None = None) -> dict:
                         err = res.get("error")
                         if not err:
                             _last_polled_at_by_device[device.id] = item["next_watermark"]
+                            _last_poll_mono_by_device[device.id] = time.monotonic()
+                            _backfill_failures_by_device.pop(device.id, None)
                         if synced > 0 or err or item.get("auth_failed"):
                             await db.commit()
                         total_synced += synced
@@ -210,12 +282,17 @@ async def run_fast_poll_once(device_ids: list[int] | None = None) -> dict:
             await db.rollback()
             logger.debug("Fast-Poll cycle failed: %s", e)
     if total_synced:
-        logger.info("Fast-Poll (5s) synced %d new event(s) from %d slot_busy device(s)", total_synced, len(polled_ids))
+        logger.info(
+            "Fast-Poll (%ds) synced %d new event(s) from %d slot_busy device(s)",
+            FAST_POLL_INTERVAL_SECONDS,
+            total_synced,
+            len(polled_ids),
+        )
     return {"polled": len(polled_ids), "synced": total_synced, "device_ids": polled_ids}
 
 
 async def fast_poll_loop(stop_event: asyncio.Event):
-    """Background 5s fast-poll loop for slot_busy (deployExceedMax) devices."""
+    """Background fast-poll loop for slot_busy (deployExceedMax) devices."""
     try:
         await asyncio.wait_for(stop_event.wait(), timeout=FAST_POLL_INTERVAL_SECONDS)
         return
@@ -233,7 +310,7 @@ async def fast_poll_loop(stop_event: asyncio.Event):
 
 
 async def run_poll_once():
-    from app.services import access_group_service, backup_service
+    from app.services import access_group_service, alert_stream, backup_service
 
     if backup_service.is_restore_in_progress():
         logger.info("Poll cycle skipped: database restore in progress")
@@ -253,6 +330,11 @@ async def run_poll_once():
                 )
                 .order_by(Device.name)
             )).scalars().all())
+
+            slot_busy_ids = set(alert_stream.alert_stream_manager.get_slot_busy_device_ids())
+            connected_stream_ids = alert_stream.alert_stream_manager.get_connected_device_ids()
+            now_mono = time.monotonic()
+
             eligible_devices: list[Device] = []
             for device in devices:
                 if access_group_service.is_device_busy_applying(device):
@@ -261,35 +343,64 @@ async def run_poll_once():
                 if device.id in _in_flight_device_ids:
                     logger.debug("Event poll yielding %s: fast-poll in progress", device.name)
                     continue
+                # Avoid double-polling slot_busy devices already owned by Fast-Poll
+                if device.id in slot_busy_ids and device.id in _last_polled_at_by_device:
+                    logger.debug("Event poll skipping %s: owned by Fast-Poll (%ds)", device.name, FAST_POLL_INTERVAL_SECONDS)
+                    continue
+                # Event-driven reconciliation: when AlertStream is connected and healthy, skip
+                # redundant AcsEvent flash scans until RECONCILE_POLL_INTERVAL_SECONDS (5 min)
+                # has elapsed (still polls immediately on startup backfill or after stream reconnect).
+                if device.id in connected_stream_ids:
+                    has_watermark = device.id in _last_polled_at_by_device
+                    needs_reconcile = alert_stream.alert_stream_manager.consume_reconcile_request(device.id)
+                    if has_watermark and not needs_reconcile:
+                        last_mono = _last_poll_mono_by_device.get(device.id, 0.0)
+                        if (now_mono - last_mono) < RECONCILE_POLL_INTERVAL_SECONDS:
+                            logger.debug(
+                                "Event poll skipping %s: AlertStream connected (next reconcile in %.0fs)",
+                                device.name,
+                                RECONCILE_POLL_INTERVAL_SECONDS - (now_mono - last_mono),
+                            )
+                            continue
                 eligible_devices.append(device)
 
             sem = asyncio.Semaphore(POLL_CONCURRENCY)
-            host_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 
             async def _fetch_device_events(device: Device) -> dict:
                 start, end, next_watermark, is_backfill = _compute_poll_window(device.id)
                 _in_flight_device_ids.add(device.id)
                 try:
-                    async with host_locks[device.host]:
-                        async with sem:
-                            if access_group_service.is_device_busy_applying(device):
-                                return {"device": device, "skipped": True}
-                            adapter = device_service.adapter_for_device(device)
-                            raw_events = await adapter.fetch_events_raw(
+                    async with sem:
+                        if access_group_service.is_device_busy_applying(device):
+                            return {"device": device, "skipped": True}
+                        adapter = device_service.adapter_for_device(device)
+                        raw_events = await asyncio.wait_for(
+                            _fetch_events_safe(
+                                adapter,
                                 start_time=start,
                                 end_time=end,
+                                max_pages=REGULAR_POLL_MAX_PAGES,
+                                page_pacing_delay=POLL_PAGE_PACING_SECONDS,
+                            ),
+                            timeout=60.0 if is_backfill else 30.0,
+                        )
+                        err = getattr(adapter, "last_error", None)
+                        auth_failed = bool(getattr(adapter, "auth_failed", False))
+                        if not err and not auth_failed:
+                            device_connection_manager.record_success(
+                                device.host, device.port, bool(getattr(device, "use_https", False))
                             )
-                            return {
-                                "device": device,
-                                "skipped": False,
-                                "start": start,
-                                "end": end,
-                                "next_watermark": next_watermark,
-                                "is_backfill": is_backfill,
-                                "raw_events": raw_events,
-                                "auth_failed": bool(getattr(adapter, "auth_failed", False)),
-                                "error": getattr(adapter, "last_error", None),
-                            }
+                        return {
+                            "device": device,
+                            "skipped": False,
+                            "start": start,
+                            "end": end,
+                            "next_watermark": next_watermark,
+                            "is_backfill": is_backfill,
+                            "raw_events": raw_events,
+                            "auth_failed": auth_failed,
+                            "error": err,
+                        }
                 except Exception as e:
                     return {
                         "device": device,
@@ -300,7 +411,7 @@ async def run_poll_once():
                         "is_backfill": is_backfill,
                         "raw_events": [],
                         "auth_failed": False,
-                        "error": str(e),
+                        "error": f"{type(e).__name__}: {e}" if str(e) else type(e).__name__,
                     }
                 finally:
                     _in_flight_device_ids.discard(device.id)
@@ -330,6 +441,12 @@ async def run_poll_once():
                         )
                         if not res.get("error"):
                             _last_polled_at_by_device[device.id] = item["next_watermark"]
+                            _last_poll_mono_by_device[device.id] = time.monotonic()
+                            _backfill_failures_by_device.pop(device.id, None)
+                        elif item.get("is_backfill"):
+                            _backfill_failures_by_device[device.id] = (
+                                _backfill_failures_by_device.get(device.id, 0) + 1
+                            )
                         await db.commit()
                         total_synced += res.get("synced", 0)
                         if res.get("error"):

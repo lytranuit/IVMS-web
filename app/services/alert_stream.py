@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from typing import Any
@@ -10,6 +11,7 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.adapters.device_connection_manager import device_connection_manager
 from app.core.database import async_session_factory
 from app.core.security import decrypt_secret
 from app.models.device import Device
@@ -18,12 +20,13 @@ logger = logging.getLogger("hik-access")
 
 HEARTBEAT_EVENT_TYPES = {"heartbeat", "videoloss", "keepalive"}
 MAX_STREAM_BUFFER_BYTES = 4 * 1024 * 1024
-FAST_POLL_INTERVAL_SECONDS = 5
-SLOT_BUSY_RETRY_MIN_SECONDS = 90.0
-SLOT_BUSY_RETRY_MAX_SECONDS = 120.0
+FAST_POLL_INTERVAL_SECONDS = 20
+SLOT_BUSY_RETRY_MIN_SECONDS = 120.0
+SLOT_BUSY_RETRY_MAX_SECONDS = 600.0
 SLOT_BUSY_FRIENDLY_MESSAGE = (
     "Kênh AlertStream đơn của thiết bị đang được giữ bởi iVMS-4200 khác trong LAN "
-    "(deployExceedMax) — hệ thống đã tự chuyển sang quét nhanh 5s/lần, vẫn nhận đủ 100% sự kiện sang SQL Server"
+    f"(deployExceedMax) — hệ thống đã tự chuyển sang quét tối ưu {FAST_POLL_INTERVAL_SECONDS}s/lần "
+    "(Keep-Alive), vẫn nhận đủ 100% sự kiện sang SQL Server"
 )
 
 
@@ -384,17 +387,47 @@ class AlertStreamManager:
         self._tasks: dict[int, asyncio.Task] = {}
         self._active_clients: dict[int, Any] = {}
         self._status: dict[int, dict[str, Any]] = {}
+        self._last_activity_mono: dict[int, float] = {}
+        self._needs_reconcile_device_ids: set[int] = set()
         self._running = False
         self._stop_event: asyncio.Event | None = None
         self._db_write_lock = asyncio.Lock()
 
     def get_slot_busy_device_ids(self) -> list[int]:
-        """Return device IDs currently in deployExceedMax (slot_busy) state for 5s Fast-Poll."""
+        """Return device IDs currently in deployExceedMax (slot_busy) state for Fast-Poll."""
         return [
             int(st["device_id"])
             for st in self._status.values()
             if st.get("state") == "slot_busy" and st.get("device_id") is not None
         ]
+
+    def get_connected_device_ids(self) -> set[int]:
+        """Return device IDs with a healthy live AlertStream connection."""
+        return {
+            int(st["device_id"])
+            for st in self._status.values()
+            if st.get("state") == "connected" and st.get("device_id") is not None
+        }
+
+    def is_device_stream_healthy(self, device_id: int) -> bool:
+        st = self._status.get(device_id)
+        return bool(st is not None and st.get("state") == "connected")
+
+    def get_last_activity_age(self, device_id: int) -> float | None:
+        ts = self._last_activity_mono.get(device_id)
+        if ts is None:
+            return None
+        return max(0.0, time.monotonic() - ts)
+
+    def mark_needs_reconcile(self, device_id: int) -> None:
+        self._needs_reconcile_device_ids.add(int(device_id))
+
+    def consume_reconcile_request(self, device_id: int) -> bool:
+        did = int(device_id)
+        if did in self._needs_reconcile_device_ids:
+            self._needs_reconcile_device_ids.discard(did)
+            return True
+        return False
 
     def record_fast_poll_result(
         self,
@@ -542,7 +575,12 @@ class AlertStreamManager:
                                     st["reconnects"] = int(st.get("reconnects") or 0) + 1
                                     wait_seconds = slot_busy_backoff
                                     st["next_retry_seconds"] = int(wait_seconds)
-                                    slot_busy_backoff = min(slot_busy_backoff + 15.0, SLOT_BUSY_RETRY_MAX_SECONDS)
+                                    # Exponential backoff (120s -> 240s -> 480s -> 600s) avoids hammering occupied slots
+                                    slot_busy_backoff = min(slot_busy_backoff * 2.0, SLOT_BUSY_RETRY_MAX_SECONDS)
+                                    self._last_activity_mono[device_id] = time.monotonic()
+                                    device_connection_manager.record_success(
+                                        device_info["host"], device_info["port"], device_info["use_https"]
+                                    )
                                     logger.info(
                                         "AlertStream %s (%s) deployExceedMax (slot busy) — Fast-Poll %ds active; retry alertStream in %.0fs",
                                         device_name,
@@ -557,6 +595,10 @@ class AlertStreamManager:
                                     st["last_error"] = (
                                         f"HTTP {resp.status_code} ({sub_code or 'notSupport'}): "
                                         "Thiết bị không hỗ trợ alertStream — dùng Poller 60s"
+                                    )
+                                    self._last_activity_mono[device_id] = time.monotonic()
+                                    device_connection_manager.record_success(
+                                        device_info["host"], device_info["port"], device_info["use_https"]
                                     )
                                     logger.info(
                                         "AlertStream %s (%s) unsupported (%s); relying on Poller 60s",
@@ -575,6 +617,7 @@ class AlertStreamManager:
                                     st["last_error"] = detail
                                     raise RuntimeError(detail)
                             else:
+                                prev_reconnects = int(st.get("reconnects") or 0)
                                 st["state"] = "connected"
                                 st["mode"] = "alert_stream"
                                 st["fast_poll_interval"] = None
@@ -583,6 +626,13 @@ class AlertStreamManager:
                                 st["next_retry_seconds"] = None
                                 backoff = 3.0
                                 slot_busy_backoff = SLOT_BUSY_RETRY_MIN_SECONDS
+                                self._last_activity_mono[device_id] = time.monotonic()
+                                device_connection_manager.record_success(
+                                    device_info["host"], device_info["port"], device_info["use_https"]
+                                )
+                                if prev_reconnects > 0:
+                                    # Trigger immediate reconciliation poll on reconnect to catch missed events
+                                    self._needs_reconcile_device_ids.add(device_id)
                                 boundary = _extract_boundary(resp.headers.get("content-type", ""))
                                 buf = b""
 
@@ -591,6 +641,10 @@ class AlertStreamManager:
                                         break
                                     if not chunk:
                                         continue
+                                    self._last_activity_mono[device_id] = time.monotonic()
+                                    device_connection_manager.record_success(
+                                        device_info["host"], device_info["port"], device_info["use_https"]
+                                    )
                                     buf += chunk
                                     frames, buf = extract_stream_frames(buf, boundary=boundary)
                                     for body_bytes, part_ct in frames:

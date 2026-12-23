@@ -479,7 +479,7 @@ async function refreshStatus(){
     const unsupportedStreams = rt.unsupported_streams || 0;
     const slotBusyStreams = rt.slot_busy_streams || 0;
     const activeStreams = rt.active_streams ?? (connectedStreams + slotBusyStreams);
-    const fastPollSec = rt.fast_poll_interval_seconds || 5;
+    const fastPollSec = rt.fast_poll_interval_seconds || 20;
 
     if (totalStreams > 0) {
       document.querySelectorAll('.js-device-count').forEach(el => {

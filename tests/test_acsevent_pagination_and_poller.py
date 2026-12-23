@@ -249,7 +249,7 @@ async def test_fetch_persons_and_cards_continue_when_firmware_returns_fewer_than
 async def test_poller_startup_24h_backfill_not_masked_by_recent_alertstream_event(db, monkeypatch):
     """AlertStream inserting a minor 27 event at time T must NOT prevent Poller's startup 24h backfill
     from pulling minor 38 fingerprint events from T - 2 hours."""
-    assert poller.POLL_INTERVAL_SECONDS == 20
+    assert poller.POLL_INTERVAL_SECONDS == 60
 
     dev = Device(
         name=f"Backfill-AC-{_uid()}",

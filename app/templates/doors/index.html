@@ -327,7 +327,7 @@
 {% block scripts %}
 <script>
 const SELECTED_AREA = {{ (selected_area or '')|tojson }};
-const AUTO_REFRESH_MS = 9000;
+const AUTO_REFRESH_MS = 15000;
 let activeStatusFilter = 'all';
 let isFetchingStatus = false;
 let lastFetchedAtMs = 0;
@@ -592,8 +592,10 @@ async function refreshAllDoorStatuses(manual){
     btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Đang cập nhật...';
   }
   try{
-    let url = '/api/v1/devices/doors/status';
-    if(SELECTED_AREA) url += '?area_name=' + encodeURIComponent(SELECTED_AREA);
+    const qs = new URLSearchParams();
+    if(SELECTED_AREA) qs.set('area_name', SELECTED_AREA);
+    if(manual) qs.set('force', '1');
+    const url = '/api/v1/devices/doors/status' + (qs.toString() ? ('?' + qs.toString()) : '');
     const r = await fetch(url, { credentials: 'same-origin' });
     if(!r.ok) throw new Error('HTTP ' + r.status);
     const data = await r.json();
@@ -621,7 +623,7 @@ async function refreshAllDoorStatuses(manual){
 async function refreshDeviceDoorStatus(deviceId, btn){
   if(btn){ btn.disabled = true; btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span>'; }
   try{
-    const r = await fetch('/api/v1/devices/' + deviceId + '/doors/status', { credentials: 'same-origin' });
+    const r = await fetch('/api/v1/devices/' + deviceId + '/doors/status?force=1', { credentials: 'same-origin' });
     if(!r.ok) throw new Error('HTTP ' + r.status);
     const dev = await r.json();
     applyDeviceDoorStatus(dev);

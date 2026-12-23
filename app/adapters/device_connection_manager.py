@@ -1,0 +1,360 @@
+"""Centralized per-device HTTP Keep-Alive pool, shared runtime cache, and priority concurrency gate.
+
+Designed specifically for embedded Hikvision Access Controllers (DS-K2604T / DS-K2600 series
+running uIP/0.9 with a tiny static TCP socket table and slow blocking flash scans):
+- Reuses a single persistent HTTP/1.1 Keep-Alive connection per (scheme, host, port), eliminating
+  TIME_WAIT exhaustion and TCP SYN floods.
+- Shares DigestAuth nonce state and endpoint capability caches across adapter instances so normal
+  polls require 1 HTTP round-trip on an existing TCP socket instead of 4 HTTP calls & 3 TCP handshakes.
+- Serializes all non-stream ISAPI calls per (host, port) with 2-level priority so interactive user
+  operations and Apply jobs preempt background polling and never contend with each other.
+- Tracks per-device liveness (last successful response / AlertStream activity) and consecutive
+  failure counts to eliminate false Online/Offline flapping.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import heapq
+import logging
+import time
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from typing import Any
+
+import httpx
+
+logger = logging.getLogger("hik-access")
+
+# Pool limits tuned for Hikvision uIP/0.9 embedded HTTP server (typically 4-8 concurrent sockets max)
+DEVICE_MAX_CONNECTIONS = 2
+DEVICE_MAX_KEEPALIVE_CONNECTIONS = 1
+DEVICE_KEEPALIVE_EXPIRY_SECONDS = 45.0
+
+# Shared capability cache TTL (30 minutes)
+CAPS_CACHE_TTL_SECONDS = 1800.0
+
+# Priority levels for the per-device request gate (lower value = higher priority)
+PRIORITY_INTERACTIVE = 0
+PRIORITY_BACKGROUND = 1
+
+
+def endpoint_key(host: str, port: int = 80, use_https: bool = False) -> tuple[str, str, int]:
+    scheme = "https" if use_https else "http"
+    return (scheme, (host or "").strip(), int(port or 80))
+
+
+def host_port_key(host: str, port: int = 80) -> tuple[str, int]:
+    return ((host or "").strip(), int(port or 80))
+
+
+def credential_fingerprint(username: str, password: str) -> str:
+    raw = f"{username or ''}\x00{password or ''}".encode("utf-8", errors="replace")
+    return hashlib.sha256(raw).hexdigest()[:20]
+
+
+@dataclass
+class DeviceRuntimeState:
+    """Shared in-memory runtime state for a single Hikvision endpoint."""
+
+    cred_fp: str = ""
+    digest_auth: httpx.DigestAuth | None = None
+    cached_challenge: dict[str, str] | None = None
+    digest_nc: int = 0
+    has_authenticated_ok: bool = False
+    prefer_single_write: bool = False
+    caps_cache: dict[str, tuple[float, dict[str, Any]]] = field(default_factory=dict)
+    preferred_event_major: int | None = None
+    acs_work_status_xml_only: bool = False
+    last_success_mono: float | None = None
+    last_failure_mono: float | None = None
+    consecutive_failures: int = 0
+
+    def ensure_credentials(self, username: str, password: str) -> None:
+        fp = credential_fingerprint(username, password)
+        if fp != self.cred_fp:
+            self.cred_fp = fp
+            self.digest_auth = None
+            self.cached_challenge = None
+            self.digest_nc = 0
+            self.has_authenticated_ok = False
+            self.caps_cache.clear()
+            self.preferred_event_major = None
+            self.acs_work_status_xml_only = False
+
+    def get_or_create_digest_auth(self, username: str, password: str) -> httpx.DigestAuth:
+        self.ensure_credentials(username, password)
+        if self.digest_auth is None:
+            self.digest_auth = httpx.DigestAuth(username, password)
+        return self.digest_auth
+
+    def clear_auth_cache(self) -> None:
+        self.digest_auth = None
+        self.cached_challenge = None
+        self.digest_nc = 0
+
+    def get_cached_cap(self, key: str, ttl_seconds: float = CAPS_CACHE_TTL_SECONDS) -> dict[str, Any] | None:
+        entry = self.caps_cache.get(key)
+        if entry is None:
+            return None
+        ts, payload = entry
+        if (time.monotonic() - ts) > ttl_seconds:
+            self.caps_cache.pop(key, None)
+            return None
+        return payload
+
+    def set_cached_cap(self, key: str, payload: dict[str, Any]) -> None:
+        self.caps_cache[key] = (time.monotonic(), payload)
+
+
+class _PriorityDeviceGate:
+    """Single-slot asyncio mutex per device with priority queueing (interactive > background)."""
+
+    def __init__(self) -> None:
+        self._locked: bool = False
+        self._waiters: list[tuple[int, int, asyncio.Future[None]]] = []
+        self._seq: int = 0
+        self.in_flight: int = 0
+        self.max_observed_concurrency: int = 0
+
+    @property
+    def locked(self) -> bool:
+        return self._locked
+
+    async def acquire(self, priority: int = PRIORITY_INTERACTIVE) -> None:
+        if not self._locked and not self._waiters:
+            self._locked = True
+            self.in_flight += 1
+            if self.in_flight > self.max_observed_concurrency:
+                self.max_observed_concurrency = self.in_flight
+            return
+
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[None] = loop.create_future()
+        self._seq += 1
+        heapq.heappush(self._waiters, (int(priority), self._seq, fut))
+        try:
+            await fut
+        except BaseException:
+            if fut.done() and not fut.cancelled():
+                # Ownership was handed to us right before cancellation -> pass it along!
+                self._handoff_or_unlock()
+            raise
+        self.in_flight += 1
+        if self.in_flight > self.max_observed_concurrency:
+            self.max_observed_concurrency = self.in_flight
+
+    def release(self) -> None:
+        self.in_flight = max(0, self.in_flight - 1)
+        self._handoff_or_unlock()
+
+    def _handoff_or_unlock(self) -> None:
+        while self._waiters:
+            _, _, fut = heapq.heappop(self._waiters)
+            if not fut.done():
+                fut.set_result(None)
+                return
+        self._locked = False
+
+
+class DeviceConnectionManager:
+    """Process-wide manager for persistent Hikvision HTTP clients, runtime caches, and gates."""
+
+    def __init__(self) -> None:
+        # Keyed by (id(loop), scheme, host, port) -> (loop_ref, AsyncClient)
+        self._clients: dict[tuple[int, str, str, int], tuple[asyncio.AbstractEventLoop, httpx.AsyncClient]] = {}
+        # Keyed by (scheme, host, port) -> DeviceRuntimeState
+        self._states: dict[tuple[str, str, int], DeviceRuntimeState] = {}
+        # Keyed by (id(loop), host, port) -> (loop_ref, _PriorityDeviceGate)
+        self._gates: dict[tuple[int, str, int], tuple[asyncio.AbstractEventLoop, _PriorityDeviceGate]] = {}
+
+    def _prune_closed_loops(self) -> None:
+        for key in list(self._clients.keys()):
+            loop, client = self._clients[key]
+            if loop.is_closed() or client.is_closed:
+                self._clients.pop(key, None)
+        for key in list(self._gates.keys()):
+            loop, _ = self._gates[key]
+            if loop.is_closed():
+                self._gates.pop(key, None)
+
+    def get_state(self, host: str, port: int = 80, use_https: bool = False) -> DeviceRuntimeState:
+        ek = endpoint_key(host, port, use_https)
+        st = self._states.get(ek)
+        if st is None:
+            st = DeviceRuntimeState()
+            self._states[ek] = st
+        return st
+
+    def get_http_client(
+        self,
+        host: str,
+        port: int = 80,
+        use_https: bool = False,
+        default_timeout: float = 8.0,
+    ) -> httpx.AsyncClient:
+        """Return a persistent HTTP/1.1 Keep-Alive AsyncClient bound to the current event loop."""
+        self._prune_closed_loops()
+        loop = asyncio.get_running_loop()
+        ek = endpoint_key(host, port, use_https)
+        ck = (id(loop), ek[0], ek[1], ek[2])
+        existing = self._clients.get(ck)
+        if existing is not None:
+            saved_loop, client = existing
+            if saved_loop is loop and not client.is_closed:
+                return client
+            self._clients.pop(ck, None)
+
+        limits = httpx.Limits(
+            max_connections=DEVICE_MAX_CONNECTIONS,
+            max_keepalive_connections=DEVICE_MAX_KEEPALIVE_CONNECTIONS,
+            keepalive_expiry=DEVICE_KEEPALIVE_EXPIRY_SECONDS,
+        )
+        timeout = httpx.Timeout(
+            connect=min(5.0, max(2.0, float(default_timeout))),
+            read=max(8.0, float(default_timeout)),
+            write=max(6.0, float(default_timeout)),
+            pool=max(6.0, float(default_timeout)),
+        )
+        client = httpx.AsyncClient(
+            verify=False,
+            limits=limits,
+            timeout=timeout,
+            headers={"Connection": "keep-alive"},
+        )
+        self._clients[ck] = (loop, client)
+        return client
+
+    def get_active_client_count(self) -> int:
+        self._prune_closed_loops()
+        return sum(1 for _, (_, c) in self._clients.items() if not c.is_closed)
+
+    async def close_endpoint_client(self, host: str, port: int = 80, use_https: bool = False) -> None:
+        ek = endpoint_key(host, port, use_https)
+        to_close: list[httpx.AsyncClient] = []
+        for ck in list(self._clients.keys()):
+            if ck[1:] == ek:
+                loop, client = self._clients.pop(ck)
+                if not loop.is_closed() and not client.is_closed:
+                    to_close.append(client)
+        if to_close:
+            await asyncio.gather(*(c.aclose() for c in to_close), return_exceptions=True)
+
+    async def close_all_clients(self) -> int:
+        """Gracefully close all pooled AsyncClients (sending TCP FIN to every controller)."""
+        current_loop: asyncio.AbstractEventLoop | None = None
+        try:
+            current_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            current_loop = None
+
+        to_close: list[httpx.AsyncClient] = []
+        for ck in list(self._clients.keys()):
+            loop, client = self._clients.pop(ck)
+            if not client.is_closed and (current_loop is None or loop is current_loop) and not loop.is_closed():
+                to_close.append(client)
+        if to_close:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*(c.aclose() for c in to_close), return_exceptions=True),
+                    timeout=5.0,
+                )
+            except asyncio.TimeoutError:
+                logger.warning("Timed out closing %d pooled Hikvision HTTP client(s)", len(to_close))
+        return len(to_close)
+
+    def _get_gate(self, host: str, port: int = 80) -> _PriorityDeviceGate:
+        self._prune_closed_loops()
+        loop = asyncio.get_running_loop()
+        hp = host_port_key(host, port)
+        gk = (id(loop), hp[0], hp[1])
+        existing = self._gates.get(gk)
+        if existing is not None and existing[0] is loop:
+            return existing[1]
+        gate = _PriorityDeviceGate()
+        self._gates[gk] = (loop, gate)
+        return gate
+
+    @asynccontextmanager
+    async def acquire_device_slot(
+        self,
+        host: str,
+        port: int = 80,
+        priority: int = PRIORITY_INTERACTIVE,
+    ):
+        """Serialize non-stream ISAPI calls to a single (host, port) with priority ordering."""
+        if not (host or "").strip():
+            yield
+            return
+        gate = self._get_gate(host, port)
+        await gate.acquire(priority=priority)
+        try:
+            yield
+        finally:
+            gate.release()
+
+    def is_device_slot_busy(self, host: str, port: int = 80) -> bool:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        hp = host_port_key(host, port)
+        entry = self._gates.get((id(loop), hp[0], hp[1]))
+        return bool(entry is not None and entry[0] is loop and entry[1].locked)
+
+    def record_success(self, host: str, port: int = 80, use_https: bool = False) -> None:
+        if not (host or "").strip():
+            return
+        st = self.get_state(host, port, use_https)
+        st.last_success_mono = time.monotonic()
+        st.consecutive_failures = 0
+
+    def record_failure(self, host: str, port: int = 80, use_https: bool = False) -> int:
+        if not (host or "").strip():
+            return 1
+        st = self.get_state(host, port, use_https)
+        st.last_failure_mono = time.monotonic()
+        st.consecutive_failures += 1
+        return st.consecutive_failures
+
+    def get_consecutive_failures(self, host: str, port: int = 80, use_https: bool = False) -> int:
+        ek = endpoint_key(host, port, use_https)
+        st = self._states.get(ek)
+        return st.consecutive_failures if st is not None else 0
+
+    def get_last_success_age(self, host: str, port: int = 80, use_https: bool = False) -> float | None:
+        ek = endpoint_key(host, port, use_https)
+        st = self._states.get(ek)
+        if st is None or st.last_success_mono is None:
+            return None
+        return max(0.0, time.monotonic() - st.last_success_mono)
+
+    def has_recent_activity(
+        self,
+        host: str,
+        port: int = 80,
+        max_age_seconds: float = 55.0,
+        use_https: bool = False,
+    ) -> bool:
+        age = self.get_last_success_age(host, port, use_https=use_https)
+        return age is not None and age <= float(max_age_seconds)
+
+    def invalidate_device(self, host: str, port: int = 80, use_https: bool | None = None) -> None:
+        clean_host = (host or "").strip()
+        port_i = int(port or 80)
+        schemes = ("https",) if use_https is True else (("http",) if use_https is False else ("http", "https"))
+        for sch in schemes:
+            self._states.pop((sch, clean_host, port_i), None)
+
+    def reset_all(self) -> None:
+        """Clear runtime states and gates (intended for tests)."""
+        self._states.clear()
+        self._gates.clear()
+
+
+device_connection_manager = DeviceConnectionManager()
+
+
+async def close_all_http_clients() -> int:
+    return await device_connection_manager.close_all_clients()

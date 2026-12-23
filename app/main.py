@@ -178,6 +178,11 @@ async def lifespan(app: FastAPI):
             await t
         except asyncio.CancelledError:
             pass
+    from app.adapters.device_connection_manager import close_all_http_clients
+
+    closed_clients = await close_all_http_clients()
+    if closed_clients:
+        logger.info("Closed %d pooled Hikvision HTTP Keep-Alive client(s)", closed_clients)
     await engine.dispose()
     logger.info("Shutdown complete")
 
