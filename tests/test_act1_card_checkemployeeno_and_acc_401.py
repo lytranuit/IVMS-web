@@ -22,13 +22,17 @@ import httpx
 import pytest
 
 from app.adapters.device_connection_manager import (
-    DIGEST_NONCE_MAX_AGE_SECONDS,
+    VERIFIED_AUTH_COOLDOWN_SCHEDULE,
     device_connection_manager,
 )
-from app.adapters.hikvision_adapter import HikvisionAdapter
+from app.adapters.hikvision_adapter import (
+    HikvisionAdapter,
+    format_hikvision_auth_error,
+    parse_hikvision_auth_error_detail,
+)
 from app.core.security import encrypt_secret
 from app.models.device import Device
-from app.services import access_group_service, backup_service
+from app.services import access_group_service, backup_service, device_service
 from app.services.alert_stream import AlertStreamManager
 
 pytestmark = pytest.mark.asyncio
@@ -499,20 +503,20 @@ async def test_alert_stream_trips_circuit_breaker_if_fresh_retry_still_401():
     assert phase["conn_idx"] == 3
 
 
-async def test_shared_digest_auth_expires_after_idle_and_recovers_on_stale_false_401():
-    """Verify DeviceConnectionManager proactively drops idle DigestAuth after DIGEST_NONCE_MAX_AGE_SECONDS
-    AND HikvisionAdapter recovers when a cached DigestAuth receives 401 stale="false" from DS-K1A802AMF-B.
+async def test_shared_digest_auth_stays_alive_without_churn_and_recovers_on_stale_false_401():
+    """Verify DeviceConnectionManager keeps DigestAuth alive without 45s churn (avoiding GoAhead webs
+    session table exhaustion) AND HikvisionAdapter recovers cleanly when a cached DigestAuth
+    actually receives HTTP 401 stale="false" from DS-K1A802AMF-B.
     """
     host = f"192.0.2.{uuid.uuid4().int % 150 + 60}"
     device_connection_manager.invalidate_device(host, 80)
 
     try:
-        # Part A: Idle DigestAuth proactively refreshed after DIGEST_NONCE_MAX_AGE_SECONDS
+        # Part A: DigestAuth is reused without artificial 45s churn
         st = device_connection_manager.get_state(host, 80, False)
         auth1 = st.get_or_create_digest_auth("admin", "pw_acc")
-        st.digest_auth_updated_mono = time.monotonic() - (DIGEST_NONCE_MAX_AGE_SECONDS + 5.0)
         auth2 = st.get_or_create_digest_auth("admin", "pw_acc")
-        assert auth2 is not auth1
+        assert auth2 is auth1
 
         # Part B: Cached DigestAuth gets 401 with stale="false" even if has_authenticated_ok=False -> recovers!
         calls = {"n": 0}
@@ -552,8 +556,233 @@ async def test_shared_digest_auth_expires_after_idle_and_recovers_on_stale_false
         assert status == 200
         assert "DS-K1A802AMF-B" in text
         assert ad.auth_failed is False
+        # Credentials are now marked verified in shared state
+        assert device_connection_manager.is_credentials_verified(host, 80, "admin", "pw_acc") is True
     finally:
         device_connection_manager.invalidate_device(host, 80)
+
+
+async def test_alert_stream_handshake_serialized_with_device_gate_and_released_for_streaming():
+    """AlertStream Digest handshake MUST share device_connection_manager.acquire_device_slot with
+    HikvisionAdapter so concurrent handshakes never collide on GoAhead webs, and MUST release
+    the slot immediately once HTTP 200 streaming starts so normal ISAPI calls are never blocked.
+    """
+    host = f"192.0.2.{uuid.uuid4().int % 100 + 110}"
+    device_connection_manager.invalidate_device(host, 80)
+
+    timeline: list[str] = []
+    handshake_started = asyncio.Event()
+    stream_entered = asyncio.Event()
+    stop_event = asyncio.Event()
+
+    class _StreamingResp:
+        status_code = 200
+        headers = {"content-type": "multipart/mixed; boundary=boundary"}
+
+        async def __aenter__(self):
+            timeline.append("stream_handshake_start")
+            handshake_started.set()
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def aiter_bytes(self):
+            stream_entered.set()
+            await stop_event.wait()
+            if False:
+                yield b""
+
+    class _StreamingClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def stream(self, method: str, url: str, auth=None):
+            return _StreamingResp()
+
+    mgr = AlertStreamManager()
+    dev_info = {
+        "id": 910, "name": "A.CC.HC", "host": host, "port": 80,
+        "username": "admin", "password": "pw", "use_https": False,
+    }
+
+    try:
+        with patch("app.services.alert_stream.httpx.AsyncClient", _StreamingClient):
+            # Hold the per-device gate as if HikvisionAdapter._request is mid-handshake
+            async with device_connection_manager.acquire_device_slot(host, 80):
+                timeline.append("adapter_slot_acquired")
+                task = asyncio.create_task(mgr._stream_device(dev_info, stop_event))
+                await asyncio.sleep(0.05)
+                # AlertStream handshake MUST NOT have entered while adapter holds the gate!
+                assert not handshake_started.is_set()
+                timeline.append("adapter_slot_releasing")
+
+            # Once adapter releases gate, AlertStream handshake runs and enters streaming phase
+            await asyncio.wait_for(stream_entered.wait(), timeout=3.0)
+            assert timeline == ["adapter_slot_acquired", "adapter_slot_releasing", "stream_handshake_start"]
+
+            # While AlertStream is actively streaming (waiting in aiter_bytes), the gate MUST be free!
+            assert device_connection_manager.is_device_slot_busy(host, 80) is False
+            async with device_connection_manager.acquire_device_slot(host, 80):
+                pass  # Acquires immediately without deadlock!
+
+            stop_event.set()
+            await asyncio.wait_for(task, timeout=3.0)
+    finally:
+        device_connection_manager.invalidate_device(host, 80)
+
+
+async def test_parse_401_usercheck_xml_and_never_retry_when_locked_or_wrong_password():
+    """Verify Hikvision 401 XML/JSON diagnostics (lockStatus, unlockTime, retryLoginTime)
+    are parsed clearly AND suppress retries even on previously-authenticated adapters so we
+    never burn hardware lockout attempts.
+    """
+    locked_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<userCheck version="2.0"><statusValue>401</statusValue>'
+        '<statusString>Unauthorized</statusString><lockStatus>lock</lockStatus>'
+        '<unlockTime>1740</unlockTime></userCheck>'
+    )
+    d_lock = parse_hikvision_auth_error_detail(locked_xml)
+    assert d_lock["is_locked"] is True
+    assert d_lock["unlock_time"] == 1740
+    msg_lock = format_hikvision_auth_error(locked_xml, verified_before=True, cooldown_seconds=1755)
+    assert "KHÓA tạm thời" in msg_lock and "1740s" in msg_lock
+
+    wrong_pw_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<userCheck version="2.0"><statusValue>401</statusValue>'
+        '<retryLoginTime>4</retryLoginTime></userCheck>'
+    )
+    d_wrong = parse_hikvision_auth_error_detail(wrong_pw_xml)
+    assert d_wrong["retry_login_time"] == 4
+    msg_wrong = format_hikvision_auth_error(wrong_pw_xml)
+    assert "còn 4 lần thử" in msg_wrong
+
+    # Even if adapter was previously authenticated OK, hardware lockStatus=lock MUST stop with 0 retries!
+    calls = {"n": 0}
+
+    def locked_handler(req: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(
+            401,
+            headers={"WWW-Authenticate": 'Digest qop="auth", realm="DS", nonce="n_lock", stale="false"'},
+            text=locked_xml,
+        )
+
+    ad = HikvisionAdapter(
+        {"host": "192.0.2.199", "port": 80, "username": "admin", "password": "pw"},
+        transport=httpx.MockTransport(locked_handler),
+    )
+    ad._has_authenticated_ok = True
+    ad._nonce_retry_delay = 0.0
+    st, _ = await ad._request("GET", "/ISAPI/System/deviceInfo")
+    assert st == 401
+    assert ad.auth_failed is True
+    assert ad.last_401_detail.get("is_locked") is True
+    # 1 unauth challenge + 1 auth attempt = 2 raw requests; ZERO extra retries!
+    assert calls["n"] == 2
+
+
+async def test_verified_credentials_safe_cooldown_self_healing_vs_unverified_hard_breaker(db, monkeypatch):
+    """Verified credentials (previously HTTP 200 OK) enter a 6m->10m->15m safe cooldown on 401
+    and self-heal with 1 single read-only probe once cooldown elapses; unverified wrong passwords
+    stay permanently paused by the hard 401 Circuit Breaker.
+    """
+    uid = _uid()
+    host_v = f"10.60.1.{uuid.uuid4().int % 180 + 20}"
+    host_u = f"10.60.2.{uuid.uuid4().int % 180 + 20}"
+    device_connection_manager.invalidate_device(host_v, 80)
+    device_connection_manager.invalidate_device(host_u, 80)
+
+    dev_verified = Device(
+        name=f"A.CC.VER-{uid}",
+        host=host_v,
+        port=80,
+        username="admin",
+        password=encrypt_secret("good_pw"),
+        use_https=False,
+        model="DS-K1A802AMF-B",
+        door_count=0,
+        is_active=True,
+        is_online=True,
+        status="online",
+    )
+    dev_unverified = Device(
+        name=f"A.CC.BAD-{uid}",
+        host=host_u,
+        port=80,
+        username="admin",
+        password=encrypt_secret("wrong_pw"),
+        use_https=False,
+        model="DS-K1A802AMF-B",
+        door_count=0,
+        is_active=True,
+        is_online=False,
+        status="offline",
+    )
+    db.add_all([dev_verified, dev_unverified])
+    await db.flush()
+
+    try:
+        # 1) Mark dev_verified as previously authenticated HTTP 200 OK; leave dev_unverified unverified
+        device_connection_manager.mark_authenticated(host_v, 80, False, username="admin", password="good_pw")
+        assert device_connection_manager.is_credentials_verified(host_v, 80, "admin", "good_pw") is True
+        assert device_connection_manager.is_credentials_verified(host_u, 80, "admin", "wrong_pw") is False
+
+        # 2) Both trip 401 -> dev_verified gets 6m safe cooldown; dev_unverified gets hard permanent breaker
+        device_service.mark_device_auth_error(dev_verified)
+        device_service.mark_device_auth_error(dev_unverified)
+        assert dev_verified.status == "auth_error"
+        assert "tự thử lại 1 lần" in (dev_verified.last_error or "")
+        assert dev_unverified.status == "auth_error"
+
+        # 3) Immediately during cooldown, check_all_devices skips BOTH with 0 probes!
+        probed: list[str] = []
+
+        class _HealAdapter:
+            auth_failed = False
+            last_401_body = ""
+
+            def __init__(self, d):
+                self.d = d
+
+            async def get_health(self, *, allow_auth_retry: bool = True):
+                probed.append(self.d.host)
+                return {"online": True, "status_code": 200, "auth_error": False, "message": "OK", "model": "DS-K1A802AMF-B"}
+
+        monkeypatch.setattr(device_service, "adapter_for_device", lambda d: _HealAdapter(d))
+
+        res_during = await device_service.check_all_devices(db, update=True, skip_busy_applying=True)
+        assert host_v not in probed
+        assert host_u not in probed
+        assert any(r["id"] == dev_verified.id and r["skipped"] is True for r in res_during)
+        assert any(r["id"] == dev_unverified.id and r["skipped"] is True for r in res_during)
+
+        # 4) Advance dev_verified's cooldown past expiry -> ONLY dev_verified runs 1 single recovery probe and heals to Online!
+        st_v = device_connection_manager.get_state(host_v, 80, False)
+        assert st_v.auth_cooldown_until_mono is not None
+        assert st_v.auth_cooldown_attempts == 1
+        st_v.auth_cooldown_until_mono = time.monotonic() - 1.0
+
+        res_after = await device_service.check_all_devices(db, update=True, skip_busy_applying=True)
+        assert host_v in probed
+        assert host_u not in probed  # Unverified wrong password STILL permanently skipped!
+        assert dev_verified.status == "online"
+        assert dev_verified.is_online is True
+        assert dev_verified.last_error is None
+        assert dev_unverified.status == "auth_error"
+        assert any(r["id"] == dev_verified.id and r["online"] is True for r in res_after)
+        assert VERIFIED_AUTH_COOLDOWN_SCHEDULE[0] >= 300.0
+    finally:
+        device_connection_manager.invalidate_device(host_v, 80)
+        device_connection_manager.invalidate_device(host_u, 80)
 
 
 # ============================================================================

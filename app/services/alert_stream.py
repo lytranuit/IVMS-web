@@ -12,8 +12,13 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.device_connection_manager import (
+    PRIORITY_INTERACTIVE,
     credential_fingerprint,
     device_connection_manager,
+)
+from app.adapters.hikvision_adapter import (
+    format_hikvision_auth_error,
+    parse_hikvision_auth_error_detail,
 )
 from app.core.database import async_session_factory
 from app.core.security import decrypt_secret
@@ -499,7 +504,12 @@ class AlertStreamManager:
                     logger.warning("AlertStream ingest failed for device #%s: %s", device_id, e)
                     return False
 
-    async def _trip_auth_error(self, device_id: int) -> None:
+    async def _trip_auth_error(
+        self,
+        device_id: int,
+        message: str | None = None,
+        raw_401_body: str | bytes | None = None,
+    ) -> None:
         from app.services import event_service
         from app.services.device_service import mark_device_auth_error
 
@@ -508,7 +518,7 @@ class AlertStreamManager:
                 try:
                     device = await db.get(Device, device_id)
                     if device is not None:
-                        mark_device_auth_error(device)
+                        mark_device_auth_error(device, message=message, raw_401_body=raw_401_body)
                         await db.commit()
                 except Exception as e:
                     await db.rollback()
@@ -556,46 +566,96 @@ class AlertStreamManager:
                 self._active_clients[device_id] = client
                 try:
                     async with client:
-                        # Strictly READ-ONLY GET request
-                        async with client.stream("GET", url, auth=auth) as resp:
+                        # Serialize ONLY the Digest auth handshake with the per-device slot so
+                        # AlertStream and HikvisionAdapter (poller/health) never contend on
+                        # GoAhead webs Digest nonces; release the slot immediately before streaming.
+                        stream_cm = client.stream("GET", url, auth=auth)
+                        async with device_connection_manager.acquire_device_slot(
+                            device_info["host"], device_info["port"], priority=PRIORITY_INTERACTIVE
+                        ):
+                            resp = await stream_cm.__aenter__()
+                        try:
                             if resp.status_code == 401:
+                                err_body_401 = b""
+                                try:
+                                    err_body_401 = await resp.aread()
+                                except Exception:
+                                    err_body_401 = b""
+                                detail_401 = parse_hikvision_auth_error_detail(err_body_401)
                                 www_auth = resp.headers.get("www-authenticate", "") or ""
                                 is_stale = bool(re.search(r'\bstale\s*=\s*"?true"?', www_auth, re.I))
+                                explicit_reject = bool(
+                                    detail_401.get("is_locked")
+                                    or detail_401.get("retry_login_time") is not None
+                                )
                                 # If this stream ALREADY authenticated OK earlier in this session
-                                # (or server explicitly flagged stale=true), allow 1 single fresh retry
-                                # before tripping the 401 Circuit Breaker. First-time wrong passwords
-                                # still trip immediately with 0 retries!
-                                if (has_connected_once or is_stale) and not stale_retry_used:
+                                # (or server explicitly flagged stale=true) AND the device did NOT
+                                # report hardware lockout or wrong-password retryLoginTime, allow
+                                # 1 single clean serialized retry before tripping Circuit Breaker.
+                                if (has_connected_once or is_stale) and not stale_retry_used and not explicit_reject:
                                     stale_retry_used = True
                                     st["state"] = "reconnecting"
                                     st["last_error"] = "HTTP 401 (nonce refresh retry 1/1)"
                                     logger.info(
-                                        "AlertStream %s (%s) received 401 after previous valid auth (stale=%s); "
+                                        "AlertStream %s (%s) received 401 after previous valid auth (stale=%s, detail=%s); "
                                         "retrying once with fresh DigestAuth before tripping 401 Circuit Breaker",
                                         device_name,
                                         device_info["host"],
                                         is_stale,
+                                        detail_401 or "none",
                                     )
                                     wait_seconds = self._auth_retry_delay
                                 else:
-                                    # 401 Circuit Breaker: stop immediately, NEVER retry
+                                    verified, cooldown = device_connection_manager.record_auth_failure(
+                                        device_info["host"],
+                                        device_info["port"],
+                                        device_info["username"],
+                                        device_info["password"],
+                                        device_info["use_https"],
+                                        unlock_seconds=detail_401.get("unlock_time"),
+                                    )
+                                    err_msg = format_hikvision_auth_error(
+                                        err_body_401,
+                                        verified_before=verified,
+                                        cooldown_seconds=cooldown,
+                                        default_message=AUTH_ERROR_MESSAGE,
+                                    )
+                                    # 401 Circuit Breaker: stop immediately, NEVER loop
                                     st["state"] = "auth_error"
                                     st["mode"] = "stopped"
                                     st["fast_poll_interval"] = None
-                                    st["sub_status_code"] = "unauthorized"
-                                    st["last_error"] = AUTH_ERROR_MESSAGE
+                                    st["sub_status_code"] = detail_401.get("sub_status_code") or "unauthorized"
+                                    st["last_error"] = err_msg
                                     logger.warning(
-                                        "AlertStream 401 Circuit Breaker tripped for %s (%s): stopping stream",
+                                        "AlertStream 401 Circuit Breaker tripped for %s (%s): detail=%s verified=%s cooldown=%s",
                                         device_name,
                                         device_info["host"],
+                                        detail_401 or err_body_401.decode("utf-8", errors="replace")[:160],
+                                        verified,
+                                        cooldown,
                                     )
-                                    await self._trip_auth_error(device_id)
+                                    try:
+                                        try:
+                                            await self._trip_auth_error(
+                                                device_id, message=err_msg, raw_401_body=err_body_401
+                                            )
+                                        except TypeError:
+                                            await self._trip_auth_error(device_id)
+                                    except Exception as trip_err:
+                                        logger.warning(
+                                            "AlertStream _trip_auth_error failed for %s: %s",
+                                            device_name, trip_err,
+                                        )
                                     return
                             elif resp.status_code != 200:
                                 has_connected_once = True
                                 stale_retry_used = False
                                 device_connection_manager.mark_authenticated(
-                                    device_info["host"], device_info["port"], device_info["use_https"]
+                                    device_info["host"],
+                                    device_info["port"],
+                                    device_info["use_https"],
+                                    username=device_info["username"],
+                                    password=device_info["password"],
                                 )
                                 err_body = await resp.aread()
                                 sub_code, status_str = _parse_alert_error_body(err_body)
@@ -653,7 +713,11 @@ class AlertStreamManager:
                                 has_connected_once = True
                                 stale_retry_used = False
                                 device_connection_manager.mark_authenticated(
-                                    device_info["host"], device_info["port"], device_info["use_https"]
+                                    device_info["host"],
+                                    device_info["port"],
+                                    device_info["use_https"],
+                                    username=device_info["username"],
+                                    password=device_info["password"],
                                 )
                                 prev_reconnects = int(st.get("reconnects") or 0)
                                 st["state"] = "connected"
@@ -692,6 +756,8 @@ class AlertStreamManager:
                                             if inserted:
                                                 st["events_received"] = int(st.get("events_received") or 0) + 1
                                                 st["last_event_at"] = datetime.now(timezone.utc).isoformat()
+                        finally:
+                            await stream_cm.__aexit__(None, None, None)
                 finally:
                     self._active_clients.pop(device_id, None)
             except asyncio.CancelledError:

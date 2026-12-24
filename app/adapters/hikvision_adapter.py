@@ -135,6 +135,134 @@ def _is_card_belong_to_other_error(status: int, text: str) -> bool:
     return "cardnobelongtoother" in low or "belongtoother" in low
 
 
+def parse_hikvision_auth_error_detail(raw_body: str | bytes | None) -> dict[str, Any]:
+    """Parse Hikvision HTTP 401 XML/JSON body (<userCheck> / <ResponseStatus>) into structured fields.
+
+    Extracts lockStatus, retryLoginTime, unlockTime, statusValue, statusString, subStatusCode
+    so operators and circuit-breaker logic can distinguish:
+    - Hardware account lockout (lockStatus=lock / unlockTime>0)
+    - Wrong password rejection (retryLoginTime present)
+    - Transient / session / nonce 401 (no lockStatus, no retryLoginTime)
+    """
+    if not raw_body:
+        return {}
+    text = raw_body.decode("utf-8", errors="replace").strip() if isinstance(raw_body, (bytes, bytearray)) else str(raw_body).strip()
+    if not text:
+        return {}
+    if text.startswith("HTTP 401:"):
+        text = text[len("HTTP 401:"):].strip()
+
+    fields: dict[str, str] = {}
+    json_idx = text.find("{")
+    xml_idx = text.find("<")
+    if json_idx >= 0 and (xml_idx < 0 or json_idx < xml_idx):
+        try:
+            obj = json.loads(text[json_idx:])
+            if isinstance(obj, dict):
+                node = obj.get("userCheck") if isinstance(obj.get("userCheck"), dict) else obj
+                for k, v in node.items():
+                    if v is not None and not isinstance(v, (dict, list)):
+                        fields[str(k)] = str(v).strip()
+        except Exception:
+            pass
+    elif xml_idx >= 0:
+        xml_text = text[xml_idx:]
+        try:
+            root = ET.fromstring(xml_text)
+            for elem in root.iter():
+                tag = elem.tag.split("}")[-1] if "}" in elem.tag else elem.tag
+                if elem.text and elem.text.strip():
+                    fields[tag] = elem.text.strip()
+        except Exception:
+            for tag in ("statusValue", "statusString", "subStatusCode", "lockStatus", "retryLoginTime", "unlockTime", "isActivated"):
+                m = re.search(rf"<{tag}>\s*([^<]+?)\s*</{tag}>", xml_text, re.I)
+                if m:
+                    fields[tag] = m.group(1).strip()
+
+    def _int_or_none(val: Any) -> int | None:
+        if val is None or val == "":
+            return None
+        try:
+            return int(str(val).strip())
+        except (TypeError, ValueError):
+            return None
+
+    lock_status = (fields.get("lockStatus") or "").strip().lower()
+    retry_login_time = _int_or_none(fields.get("retryLoginTime"))
+    unlock_time = _int_or_none(fields.get("unlockTime"))
+    sub_status = (fields.get("subStatusCode") or "").strip()
+    status_string = (fields.get("statusString") or "").strip()
+    is_locked = lock_status in ("lock", "locked", "true", "1") or (unlock_time is not None and unlock_time > 0)
+
+    out: dict[str, Any] = {}
+    if lock_status:
+        out["lock_status"] = lock_status
+    if retry_login_time is not None:
+        out["retry_login_time"] = retry_login_time
+    if unlock_time is not None:
+        out["unlock_time"] = unlock_time
+    if sub_status:
+        out["sub_status_code"] = sub_status
+    if status_string:
+        out["status_string"] = status_string
+    if is_locked:
+        out["is_locked"] = True
+    return out
+
+
+def format_hikvision_auth_error(
+    raw_body: str | bytes | None = None,
+    *,
+    verified_before: bool = False,
+    cooldown_seconds: float | None = None,
+    default_message: str | None = None,
+) -> str:
+    """Build a clear diagnostic Vietnamese error string from a Hikvision HTTP 401 body."""
+    detail = parse_hikvision_auth_error_detail(raw_body)
+    cd_note = ""
+    if verified_before and cooldown_seconds is not None and cooldown_seconds > 0:
+        mins = max(1, int(round(cooldown_seconds / 60.0)))
+        cd_note = f"; tự thử lại an toàn 1 lần sau {mins} phút"
+
+    if detail.get("is_locked"):
+        unlock_s = detail.get("unlock_time")
+        if unlock_s and unlock_s > 0:
+            unlock_mins = max(1, int(round(unlock_s / 60.0)))
+            return (
+                f"HTTP 401 — Tài khoản thiết bị đang bị KHÓA tạm thời "
+                f"(lockStatus={detail.get('lock_status', 'lock')}, mở khóa sau ~{unlock_mins} phút / {unlock_s}s"
+                f"{cd_note})"
+            )
+        return (
+            f"HTTP 401 — Tài khoản thiết bị đang bị KHÓA tạm thời "
+            f"(lockStatus={detail.get('lock_status', 'lock')}{cd_note})"
+        )
+
+    retry_left = detail.get("retry_login_time")
+    if retry_left is not None:
+        return (
+            f"HTTP 401 — Thiết bị từ chối mật khẩu (còn {retry_left} lần thử trước khi khóa tài khoản — "
+            f"kiểm tra lại mật khẩu lưu trên máy chủ; Circuit Breaker đã tạm dừng{cd_note})"
+        )
+
+    sub = detail.get("sub_status_code")
+    if verified_before and cooldown_seconds is not None and cooldown_seconds > 0:
+        mins = max(1, int(round(cooldown_seconds / 60.0)))
+        extra = f" [{sub}]" if sub else ""
+        return (
+            f"HTTP 401 — Phiên xác thực bị thiết bị từ chối tạm thời{extra} "
+            f"(mật khẩu đã từng xác thực HTTP 200 thành công; tạm nghỉ an toàn {mins} phút rồi tự thử lại 1 lần)"
+        )
+
+    base = default_message or (
+        "HTTP 401 — Sai mật khẩu hoặc tài khoản đang bị tạm khóa "
+        "(Circuit Breaker đã tạm dừng tự động kết nối; sửa mật khẩu hoặc bấm Kiểm tra kết nối để mở lại)"
+    )
+    if sub and sub not in base:
+        return f"{base} [{sub}]"
+    return base
+
+
 def _is_card_already_exist_error(status: int, text: str) -> bool:
     """Return True when CardInfo fails because cardNo already exists (without belongToOther)."""
     if status not in (200, 400, 409):
@@ -448,6 +576,8 @@ class HikvisionAdapter(DeviceAdapter):
         self._caps_cache: dict[str, Any] = {}
         self.last_status_code: int | None = None
         self.last_error: str | None = None
+        self.last_401_body: str = ""
+        self.last_401_detail: dict[str, Any] = {}
         self.auth_failed: bool = False
         self._has_authenticated_ok: bool = False
         self._cached_challenge: dict[str, str] | None = None
@@ -488,6 +618,10 @@ class HikvisionAdapter(DeviceAdapter):
             st.has_authenticated_ok = False
             return
         st.has_authenticated_ok = self._has_authenticated_ok
+        if self._has_authenticated_ok and st.cred_fp:
+            st.verified_cred_fp = st.cred_fp
+            st.auth_cooldown_until_mono = None
+            st.auth_cooldown_attempts = 0
         st.cached_challenge = dict(self._cached_challenge) if self._cached_challenge else None
         st.digest_nc = self._digest_nc
         st.prefer_single_write = self._prefer_single_write
@@ -497,7 +631,6 @@ class HikvisionAdapter(DeviceAdapter):
         if st is not None:
             if fresh:
                 st.digest_auth = httpx.DigestAuth(self._device_username, self._device_password)
-                st.digest_auth_updated_mono = time.monotonic()
                 return st.digest_auth
             return st.get_or_create_digest_auth(self._device_username, self._device_password)
         if fresh or self._local_digest_auth is None:
@@ -819,6 +952,7 @@ class HikvisionAdapter(DeviceAdapter):
         files = kwargs.pop("files", None)
         data = kwargs.pop("data", None)
         timeout = kwargs.pop("timeout", self.timeout)
+        allow_auth_retry = bool(kwargs.pop("allow_auth_retry", True))
 
         can_single_write = (
             self.transport is None
@@ -877,10 +1011,18 @@ class HikvisionAdapter(DeviceAdapter):
                         auth=digest_auth, timeout=req_timeout,
                     )
 
-                auth_obj = self._get_digest_auth(fresh=False)
+                auth_obj = self._get_digest_auth(fresh=not allow_auth_retry)
                 used_cached_digest = bool(getattr(auth_obj, "_last_challenge", None))
                 resp = await send(client, auth_obj)
                 if resp.status_code != 401:
+                    return resp
+                if not allow_auth_retry:
+                    self._clear_digest_auth()
+                    return resp
+                detail_401 = parse_hikvision_auth_error_detail(resp.text)
+                # Never retry if device explicitly reports hardware lockout or wrong-password retry countdown!
+                if detail_401.get("is_locked") or detail_401.get("retry_login_time") is not None:
+                    self._clear_digest_auth()
                     return resp
                 resp_ch = self._parse_digest_challenge(resp.headers.get("www-authenticate", ""))
                 # Strict 401 Circuit Breaker: on a brand-new uncached attempt that was never
@@ -889,7 +1031,8 @@ class HikvisionAdapter(DeviceAdapter):
                     self._clear_digest_auth()
                     return resp
                 # Previously authenticated session, cached stale nonce (e.g. DS-K1A802AMF-B returning
-                # 401 with stale="false" on expired nonce), or explicit stale=true: allow bounded fresh retries.
+                # 401 with stale="false" on expired nonce), or explicit stale=true: allow bounded fresh retries
+                # while still holding the exclusive per-device slot so AlertStream cannot contend.
                 active_client = client
                 for _ in range(2):
                     if self._nonce_retry_delay > 0:
@@ -905,6 +1048,9 @@ class HikvisionAdapter(DeviceAdapter):
                     resp = await send(active_client, self._get_digest_auth(fresh=True))
                     if resp.status_code != 401:
                         return resp
+                    retry_detail = parse_hikvision_auth_error_detail(resp.text)
+                    if retry_detail.get("is_locked") or retry_detail.get("retry_login_time") is not None:
+                        break
                 self._clear_digest_auth()
                 return resp
 
@@ -934,8 +1080,14 @@ class HikvisionAdapter(DeviceAdapter):
                 if r.status_code == 401:
                     self.auth_failed = True
                     self.last_status_code = 401
+                    self.last_401_body = r.text or ""
+                    self.last_401_detail = parse_hikvision_auth_error_detail(self.last_401_body)
                     self.last_error = f"HTTP 401: {r.text[:200]}"
                     self._sync_state_to_shared(auth_failed=True)
+                    logger.warning(
+                        "ISAPI HTTP 401 on %s %s %s (detail=%s)",
+                        self.host, method, path, self.last_401_detail or r.text[:160],
+                    )
                     return 401, r.text
                 self._has_authenticated_ok = True
                 self._sync_state_to_shared()
@@ -1038,8 +1190,10 @@ class HikvisionAdapter(DeviceAdapter):
             info["gender"] = gender
         return {"UserInfo": info}
 
-    async def get_device_info(self) -> dict:
-        status, text = await self._request("GET", "/ISAPI/System/deviceInfo")
+    async def get_device_info(self, *, allow_auth_retry: bool = True) -> dict:
+        status, text = await self._request(
+            "GET", "/ISAPI/System/deviceInfo", allow_auth_retry=allow_auth_retry
+        )
         if status != 200:
             return {
                 "online": False,
@@ -1047,15 +1201,16 @@ class HikvisionAdapter(DeviceAdapter):
                 "auth_error": status == 401,
                 "message": f"HTTP {status}",
                 "raw": text[:300],
+                "raw_401_body": self.last_401_body if status == 401 else "",
             }
         info = _parse_xml_info(text)
         return {"online": True, "status_code": 200, "auth_error": False, "message": "OK", "info": info, "raw": text}
 
-    async def get_health(self) -> dict:
+    async def get_health(self, *, allow_auth_retry: bool = True) -> dict:
         if not self.host:
             return {"online": False, "status_code": None, "auth_error": False, "message": "Device not configured"}
         try:
-            res = await self.get_device_info()
+            res = await self.get_device_info(allow_auth_retry=allow_auth_retry)
             if res.get("online"):
                 info = res.get("info", {})
                 return {
@@ -1073,6 +1228,7 @@ class HikvisionAdapter(DeviceAdapter):
                 "status_code": res.get("status_code"),
                 "auth_error": bool(res.get("auth_error")),
                 "message": res.get("message", "Offline"),
+                "raw_401_body": res.get("raw_401_body") or self.last_401_body,
             }
         except Exception as e:
             return {"online": False, "status_code": None, "auth_error": False, "message": str(e)}

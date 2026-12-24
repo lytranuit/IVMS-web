@@ -10,9 +10,13 @@ from app.adapters.device_connection_manager import (
     PRIORITY_BACKGROUND,
     device_connection_manager,
 )
-from app.adapters.hikvision_adapter import HikvisionAdapter
+from app.adapters.hikvision_adapter import (
+    HikvisionAdapter,
+    format_hikvision_auth_error,
+    parse_hikvision_auth_error_detail,
+)
 from app.core.config import settings
-from app.core.security import encrypt_secret
+from app.core.security import decrypt_secret, encrypt_secret
 from app.models.device import Device
 from app.models.device_sync_log import DeviceSyncLog
 from app.services.factory_catalog import (
@@ -75,11 +79,42 @@ def _effective_status(device: Device) -> str:
     return "offline"
 
 
-def mark_device_auth_error(device: Device, message: str | None = None) -> None:
-    """Trip the 401 circuit breaker on a Device ORM instance."""
+def mark_device_auth_error(
+    device: Device,
+    message: str | None = None,
+    *,
+    raw_401_body: str | bytes | None = None,
+) -> None:
+    """Trip the 401 circuit breaker on a Device ORM instance.
+
+    - Parses Hikvision XML/JSON 401 details (lockStatus, retryLoginTime, unlockTime, subStatusCode)
+      into device.last_error so the UI immediately explains whether the password was rejected or the
+      hardware account is temporarily locked.
+    - Arms a long safe self-healing cooldown (6m -> 10m -> 15m, single read-only probe) ONLY when
+      this exact credential fingerprint previously authenticated HTTP 200 OK; unverified credentials
+      stay permanently paused until edited or manually re-tested.
+    """
+    detail = parse_hikvision_auth_error_detail(raw_401_body)
+    verified, cooldown = device_connection_manager.record_auth_failure(
+        device.host or "",
+        int(device.port or 80),
+        device.username or "",
+        decrypt_secret(device.password),
+        bool(getattr(device, "use_https", False)),
+        unlock_seconds=detail.get("unlock_time"),
+    )
+    if message:
+        final_msg = message
+    else:
+        final_msg = format_hikvision_auth_error(
+            raw_401_body,
+            verified_before=verified,
+            cooldown_seconds=cooldown,
+            default_message=AUTH_ERROR_MESSAGE,
+        )
     device.status = "auth_error"
     device.is_online = False
-    device.last_error = (message or AUTH_ERROR_MESSAGE)[:500]
+    device.last_error = final_msg[:500]
 
 
 def _is_spare_door_label(entry: dict | None) -> bool:
@@ -374,9 +409,15 @@ async def test_device_connection(device: Device, update: bool = True,
         if res["auth_error"]:
             res["online"] = False
             res["status"] = "auth_error"
-            res["message"] = AUTH_ERROR_MESSAGE
+            raw_401 = health.get("raw_401_body") or getattr(adapter, "last_401_body", "")
+            mark_device_auth_error(device, raw_401_body=raw_401)
+            res["message"] = device.last_error or AUTH_ERROR_MESSAGE
         elif res["online"]:
             res["status"] = "online"
+            device_connection_manager.mark_authenticated(
+                device.host, device.port, bool(device.use_https),
+                username=device.username, password=decrypt_secret(device.password),
+            )
             device_connection_manager.record_success(device.host, device.port, bool(device.use_https))
             if health.get("model"):
                 device.model = health.get("model")
@@ -405,7 +446,8 @@ async def test_device_connection(device: Device, update: bool = True,
         res["message"] = str(e)
     now = datetime.now(timezone.utc)
     if res["auth_error"]:
-        mark_device_auth_error(device, res["message"])
+        if device.status != "auth_error":
+            mark_device_auth_error(device, res["message"])
     elif res["online"]:
         device.status = "online"
         device.is_online = True
@@ -643,20 +685,34 @@ async def check_all_devices(
     now = datetime.now(timezone.utc)
 
     to_probe: list[Device] = []
+    cooldown_probe_ids: set[int] = set()
     skipped_results: list[dict] = []
     for dev in devices:
         if not include_auth_error and _effective_status(dev) == "auth_error":
-            skipped_results.append({
-                "id": dev.id,
-                "name": dev.name,
-                "host": dev.host,
-                "port": dev.port,
-                "online": False,
-                "status": "auth_error",
-                "auth_error": True,
-                "skipped": True,
-                "message": dev.last_error or AUTH_ERROR_MESSAGE,
-            })
+            # Safe zero-lockout self-healing: ONLY if this exact credential fingerprint previously
+            # authenticated HTTP 200 OK AND the 6-15 minute cooldown has elapsed, permit 1 single
+            # read-only probe (allow_auth_retry=False). Unverified passwords NEVER auto-probe.
+            if device_connection_manager.is_auth_cooldown_ready(
+                dev.host, dev.port, dev.username or "", decrypt_secret(dev.password), bool(dev.use_https)
+            ):
+                logger.info(
+                    "Auth cooldown elapsed for previously-verified device %s (%s); running 1 safe recovery probe",
+                    dev.name, dev.host,
+                )
+                cooldown_probe_ids.add(dev.id)
+                to_probe.append(dev)
+            else:
+                skipped_results.append({
+                    "id": dev.id,
+                    "name": dev.name,
+                    "host": dev.host,
+                    "port": dev.port,
+                    "online": False,
+                    "status": "auth_error",
+                    "auth_error": True,
+                    "skipped": True,
+                    "message": dev.last_error or AUTH_ERROR_MESSAGE,
+                })
         elif skip_busy_applying and access_group_service.is_device_busy_applying(dev):
             skipped_results.append({
                 "id": dev.id,
@@ -701,12 +757,19 @@ async def check_all_devices(
     async def probe(dev: Device) -> dict:
         async with sem:
             adapter = adapter_for_device(dev)
+            is_cooldown_probe = dev.id in cooldown_probe_ids
             if isinstance(adapter, HikvisionAdapter) and is_background:
                 adapter.priority = PRIORITY_BACKGROUND
             try:
-                health = await asyncio.wait_for(adapter.get_health(), timeout=HEALTH_PROBE_TIMEOUT_SECONDS)
+                if is_cooldown_probe and isinstance(adapter, HikvisionAdapter):
+                    health = await asyncio.wait_for(
+                        adapter.get_health(allow_auth_retry=False), timeout=HEALTH_PROBE_TIMEOUT_SECONDS
+                    )
+                else:
+                    health = await asyncio.wait_for(adapter.get_health(), timeout=HEALTH_PROBE_TIMEOUT_SECONDS)
                 if (
                     not is_background
+                    and not is_cooldown_probe
                     and not health.get("online")
                     and not (health.get("auth_error") or getattr(adapter, "auth_failed", False))
                 ):
@@ -716,6 +779,7 @@ async def check_all_devices(
                     "id": dev.id,
                     "online": bool(health.get("online")),
                     "auth_error": bool(health.get("auth_error") or getattr(adapter, "auth_failed", False)),
+                    "raw_401_body": health.get("raw_401_body") or getattr(adapter, "last_401_body", ""),
                     "health": health,
                 }
             except Exception as e:
@@ -723,6 +787,7 @@ async def check_all_devices(
                     "id": dev.id,
                     "online": False,
                     "auth_error": bool(getattr(adapter, "auth_failed", False)),
+                    "raw_401_body": getattr(adapter, "last_401_body", ""),
                     "health": {"online": False, "message": f"{type(e).__name__}: {e}" if str(e) else type(e).__name__},
                 }
 
@@ -741,11 +806,15 @@ async def check_all_devices(
         transient_held = False
         failures = 0
         if auth_err:
-            mark_device_auth_error(dev)
+            mark_device_auth_error(dev, raw_401_body=item.get("raw_401_body"))
             status_val = "auth_error"
             msg = dev.last_error or AUTH_ERROR_MESSAGE
-            logger.warning("401 Circuit Breaker tripped for %s (%s): pausing poller/alertStream", dev.name, dev.host)
+            logger.warning("401 Circuit Breaker tripped for %s (%s): %s", dev.name, dev.host, msg)
         elif online:
+            device_connection_manager.mark_authenticated(
+                dev.host, dev.port, bool(dev.use_https),
+                username=dev.username, password=decrypt_secret(dev.password),
+            )
             device_connection_manager.record_success(dev.host, dev.port, bool(dev.use_https))
             dev.status = "online"
             dev.is_online = True

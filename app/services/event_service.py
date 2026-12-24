@@ -820,7 +820,10 @@ async def sync_device_events(db: AsyncSession, device: Device, hours: float = 24
             fetch_error = getattr(adapter, "last_error", None)
 
         if auth_failed:
-            mark_device_auth_error(device)
+            raw_401 = getattr(adapter, "last_401_body", "") if adapter is not None else ""
+            if not raw_401 and fetch_error and ("<" in str(fetch_error) or "{" in str(fetch_error)):
+                raw_401 = str(fetch_error)
+            mark_device_auth_error(device, raw_401_body=raw_401 or None)
             error = device.last_error
         else:
             batch_res = await ingest_raw_events_batch(
@@ -838,7 +841,7 @@ async def sync_device_events(db: AsyncSession, device: Device, hours: float = 24
                 error = str(fetch_error)
     except Exception as e:
         if adapter is not None and getattr(adapter, "auth_failed", False):
-            mark_device_auth_error(device)
+            mark_device_auth_error(device, raw_401_body=getattr(adapter, "last_401_body", ""))
             error = device.last_error
         else:
             error = str(e)

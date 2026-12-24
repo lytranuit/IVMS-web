@@ -32,9 +32,12 @@ DEVICE_MAX_CONNECTIONS = 2
 DEVICE_MAX_KEEPALIVE_CONNECTIONS = 1
 DEVICE_KEEPALIVE_EXPIRY_SECONDS = 45.0
 
-# Max idle age before refreshing cached httpx.DigestAuth nonce (prevents sending expired nonces
-# to DS-K1A802AMF-B / embedded webs servers that return 401 with stale="false")
-DIGEST_NONCE_MAX_AGE_SECONDS = 45.0
+# Safe cooldown schedule (seconds) for credentials that previously authenticated HTTP 200 OK.
+# Only 1 single read-only probe is permitted per cooldown window (6m -> 10m -> 15m), so it can
+# NEVER hit Hikvision's 5-consecutive-failures 30-minute lockout while still self-healing after
+# transient GoAhead webs session/nonce glitches or external hardware unlocks.
+VERIFIED_AUTH_COOLDOWN_SCHEDULE: tuple[float, ...] = (360.0, 600.0, 900.0)
+MAX_AUTH_COOLDOWN_SECONDS = 2100.0
 
 # Shared capability cache TTL (30 minutes)
 CAPS_CACHE_TTL_SECONDS = 1800.0
@@ -63,8 +66,8 @@ class DeviceRuntimeState:
     """Shared in-memory runtime state for a single Hikvision endpoint."""
 
     cred_fp: str = ""
+    verified_cred_fp: str = ""
     digest_auth: httpx.DigestAuth | None = None
-    digest_auth_updated_mono: float | None = None
     cached_challenge: dict[str, str] | None = None
     digest_nc: int = 0
     has_authenticated_ok: bool = False
@@ -75,39 +78,32 @@ class DeviceRuntimeState:
     last_success_mono: float | None = None
     last_failure_mono: float | None = None
     consecutive_failures: int = 0
+    auth_cooldown_until_mono: float | None = None
+    auth_cooldown_attempts: int = 0
 
     def ensure_credentials(self, username: str, password: str) -> None:
         fp = credential_fingerprint(username, password)
         if fp != self.cred_fp:
             self.cred_fp = fp
+            self.verified_cred_fp = ""
             self.digest_auth = None
-            self.digest_auth_updated_mono = None
             self.cached_challenge = None
             self.digest_nc = 0
             self.has_authenticated_ok = False
+            self.auth_cooldown_until_mono = None
+            self.auth_cooldown_attempts = 0
             self.caps_cache.clear()
             self.preferred_event_major = None
             self.acs_work_status_xml_only = False
 
     def get_or_create_digest_auth(self, username: str, password: str) -> httpx.DigestAuth:
         self.ensure_credentials(username, password)
-        now = time.monotonic()
-        if (
-            self.digest_auth is not None
-            and self.digest_auth_updated_mono is not None
-            and (now - self.digest_auth_updated_mono) > DIGEST_NONCE_MAX_AGE_SECONDS
-        ):
-            # Proactively discard idle DigestAuth so expired nonces are never sent preemptively
-            self.digest_auth = None
-            self.digest_auth_updated_mono = None
         if self.digest_auth is None:
             self.digest_auth = httpx.DigestAuth(username, password)
-            self.digest_auth_updated_mono = now
         return self.digest_auth
 
     def clear_auth_cache(self) -> None:
         self.digest_auth = None
-        self.digest_auth_updated_mono = None
         self.cached_challenge = None
         self.digest_nc = 0
 
@@ -324,18 +320,109 @@ class DeviceConnectionManager:
         if not (host or "").strip():
             return
         st = self.get_state(host, port, use_https)
-        now = time.monotonic()
-        st.last_success_mono = now
-        if st.digest_auth is not None:
-            st.digest_auth_updated_mono = now
+        st.last_success_mono = time.monotonic()
         st.consecutive_failures = 0
 
-    def mark_authenticated(self, host: str, port: int = 80, use_https: bool = False) -> None:
-        """Record that credentials for this endpoint have authenticated successfully."""
+    def mark_authenticated(
+        self,
+        host: str,
+        port: int = 80,
+        use_https: bool = False,
+        *,
+        username: str | None = None,
+        password: str | None = None,
+    ) -> None:
+        """Record that the current credentials for this endpoint authenticated successfully."""
         if not (host or "").strip():
             return
         st = self.get_state(host, port, use_https)
+        if username is not None or password is not None:
+            st.ensure_credentials(username or "", password or "")
         st.has_authenticated_ok = True
+        if st.cred_fp:
+            st.verified_cred_fp = st.cred_fp
+        st.auth_cooldown_until_mono = None
+        st.auth_cooldown_attempts = 0
+
+    def is_credentials_verified(
+        self,
+        host: str,
+        port: int = 80,
+        username: str = "",
+        password: str = "",
+        use_https: bool = False,
+    ) -> bool:
+        """Return True iff this exact (username, password) previously authenticated HTTP 200 OK."""
+        if not (host or "").strip():
+            return False
+        ek = endpoint_key(host, port, use_https)
+        st = self._states.get(ek)
+        if st is None or not st.verified_cred_fp:
+            return False
+        return st.verified_cred_fp == credential_fingerprint(username, password)
+
+    def record_auth_failure(
+        self,
+        host: str,
+        port: int = 80,
+        username: str = "",
+        password: str = "",
+        use_https: bool = False,
+        *,
+        unlock_seconds: int | None = None,
+    ) -> tuple[bool, float | None]:
+        """Record a 401 failure and arm a long safe cooldown ONLY if credentials were verified OK before.
+
+        Returns (was_verified_before, cooldown_seconds_or_None).
+        Unverified/new passwords NEVER arm auto-recovery cooldown (strict hard Circuit Breaker).
+        """
+        if not (host or "").strip():
+            return False, None
+        st = self.get_state(host, port, use_https)
+        st.ensure_credentials(username, password)
+        st.clear_auth_cache()
+        st.has_authenticated_ok = False
+        if not st.verified_cred_fp or st.verified_cred_fp != st.cred_fp:
+            st.auth_cooldown_until_mono = None
+            st.auth_cooldown_attempts = 0
+            return False, None
+
+        now = time.monotonic()
+        # Avoid double-advancing cooldown if both AlertStream and Poller report the same 401 simultaneously
+        if st.auth_cooldown_until_mono is not None and st.auth_cooldown_until_mono > now:
+            return True, max(1.0, st.auth_cooldown_until_mono - now)
+
+        idx = min(st.auth_cooldown_attempts, len(VERIFIED_AUTH_COOLDOWN_SCHEDULE) - 1)
+        cooldown = float(VERIFIED_AUTH_COOLDOWN_SCHEDULE[idx])
+        if unlock_seconds is not None and unlock_seconds > 0:
+            cooldown = max(cooldown, min(float(unlock_seconds) + 15.0, MAX_AUTH_COOLDOWN_SECONDS))
+        st.auth_cooldown_until_mono = now + cooldown
+        st.auth_cooldown_attempts += 1
+        return True, cooldown
+
+    def is_auth_cooldown_ready(
+        self,
+        host: str,
+        port: int = 80,
+        username: str = "",
+        password: str = "",
+        use_https: bool = False,
+    ) -> bool:
+        """Return True ONLY when verified credentials have waited out their safe cooldown."""
+        if not self.is_credentials_verified(host, port, username, password, use_https=use_https):
+            return False
+        ek = endpoint_key(host, port, use_https)
+        st = self._states.get(ek)
+        if st is None or st.auth_cooldown_until_mono is None:
+            return False
+        return time.monotonic() >= st.auth_cooldown_until_mono
+
+    def clear_auth_cooldown(self, host: str, port: int = 80, use_https: bool = False) -> None:
+        ek = endpoint_key(host, port, use_https)
+        st = self._states.get(ek)
+        if st is not None:
+            st.auth_cooldown_until_mono = None
+            st.auth_cooldown_attempts = 0
 
     def record_failure(self, host: str, port: int = 80, use_https: bool = False) -> int:
         if not (host or "").strip():
