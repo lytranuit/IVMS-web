@@ -32,6 +32,10 @@ DEVICE_MAX_CONNECTIONS = 2
 DEVICE_MAX_KEEPALIVE_CONNECTIONS = 1
 DEVICE_KEEPALIVE_EXPIRY_SECONDS = 45.0
 
+# Max idle age before refreshing cached httpx.DigestAuth nonce (prevents sending expired nonces
+# to DS-K1A802AMF-B / embedded webs servers that return 401 with stale="false")
+DIGEST_NONCE_MAX_AGE_SECONDS = 45.0
+
 # Shared capability cache TTL (30 minutes)
 CAPS_CACHE_TTL_SECONDS = 1800.0
 
@@ -60,6 +64,7 @@ class DeviceRuntimeState:
 
     cred_fp: str = ""
     digest_auth: httpx.DigestAuth | None = None
+    digest_auth_updated_mono: float | None = None
     cached_challenge: dict[str, str] | None = None
     digest_nc: int = 0
     has_authenticated_ok: bool = False
@@ -76,6 +81,7 @@ class DeviceRuntimeState:
         if fp != self.cred_fp:
             self.cred_fp = fp
             self.digest_auth = None
+            self.digest_auth_updated_mono = None
             self.cached_challenge = None
             self.digest_nc = 0
             self.has_authenticated_ok = False
@@ -85,12 +91,23 @@ class DeviceRuntimeState:
 
     def get_or_create_digest_auth(self, username: str, password: str) -> httpx.DigestAuth:
         self.ensure_credentials(username, password)
+        now = time.monotonic()
+        if (
+            self.digest_auth is not None
+            and self.digest_auth_updated_mono is not None
+            and (now - self.digest_auth_updated_mono) > DIGEST_NONCE_MAX_AGE_SECONDS
+        ):
+            # Proactively discard idle DigestAuth so expired nonces are never sent preemptively
+            self.digest_auth = None
+            self.digest_auth_updated_mono = None
         if self.digest_auth is None:
             self.digest_auth = httpx.DigestAuth(username, password)
+            self.digest_auth_updated_mono = now
         return self.digest_auth
 
     def clear_auth_cache(self) -> None:
         self.digest_auth = None
+        self.digest_auth_updated_mono = None
         self.cached_challenge = None
         self.digest_nc = 0
 
@@ -307,8 +324,18 @@ class DeviceConnectionManager:
         if not (host or "").strip():
             return
         st = self.get_state(host, port, use_https)
-        st.last_success_mono = time.monotonic()
+        now = time.monotonic()
+        st.last_success_mono = now
+        if st.digest_auth is not None:
+            st.digest_auth_updated_mono = now
         st.consecutive_failures = 0
+
+    def mark_authenticated(self, host: str, port: int = 80, use_https: bool = False) -> None:
+        """Record that credentials for this endpoint have authenticated successfully."""
+        if not (host or "").strip():
+            return
+        st = self.get_state(host, port, use_https)
+        st.has_authenticated_ok = True
 
     def record_failure(self, host: str, port: int = 80, use_https: bool = False) -> int:
         if not (host or "").strip():

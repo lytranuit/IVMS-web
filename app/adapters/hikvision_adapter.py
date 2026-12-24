@@ -113,6 +113,39 @@ def _is_employee_already_exist_response(status: int, text: str) -> bool:
     return False
 
 
+def _is_card_check_employee_error(status: int, text: str) -> bool:
+    """Return True when CardInfo SetUp/Record/Modify fails with checkEmployeeNo (1610612759)."""
+    if status not in (200, 400, 409):
+        return False
+    low = (text or "").lower()
+    if "checkemployeeno" in low:
+        return True
+    if re.search(r'"errorcode"\s*:\s*["\']?1610612759\b', low):
+        return True
+    if re.search(r"<errorcode>\s*1610612759\s*</errorcode>", low):
+        return True
+    return False
+
+
+def _is_card_belong_to_other_error(status: int, text: str) -> bool:
+    """Return True when CardInfo fails because cardNo already belongs to another employeeNo."""
+    if status not in (200, 400, 409):
+        return False
+    low = (text or "").lower()
+    return "cardnobelongtoother" in low or "belongtoother" in low
+
+
+def _is_card_already_exist_error(status: int, text: str) -> bool:
+    """Return True when CardInfo fails because cardNo already exists (without belongToOther)."""
+    if status not in (200, 400, 409):
+        return False
+    low = (text or "").lower()
+    return (
+        ("cardnoalreadyexist" in low or "alreadyexist" in low)
+        and "belongtoother" not in low
+    )
+
+
 def _should_stop_pagination(
     page: list,
     state: Any,
@@ -464,6 +497,7 @@ class HikvisionAdapter(DeviceAdapter):
         if st is not None:
             if fresh:
                 st.digest_auth = httpx.DigestAuth(self._device_username, self._device_password)
+                st.digest_auth_updated_mono = time.monotonic()
                 return st.digest_auth
             return st.get_or_create_digest_auth(self._device_username, self._device_password)
         if fresh or self._local_digest_auth is None:
@@ -826,35 +860,49 @@ class HikvisionAdapter(DeviceAdapter):
                     pool=max(6.0, float(timeout)),
                 )
 
-                async def send(digest_auth: httpx.DigestAuth):
+                async def send(active_client: httpx.AsyncClient, digest_auth: httpx.DigestAuth):
                     if files is not None:
-                        return await client.request(
+                        return await active_client.request(
                             method, url, files=files, data=data, headers=headers,
                             auth=digest_auth, timeout=req_timeout,
                         )
                     if json_body is not None or isinstance(body, dict):
                         raw_bytes, raw_hdrs = _serialize_body()
-                        return await client.request(
+                        return await active_client.request(
                             method, url, content=raw_bytes, headers=raw_hdrs,
                             auth=digest_auth, timeout=req_timeout,
                         )
-                    return await client.request(
+                    return await active_client.request(
                         method, url, content=body, headers=headers,
                         auth=digest_auth, timeout=req_timeout,
                     )
 
-                resp = await send(self._get_digest_auth(fresh=False))
+                auth_obj = self._get_digest_auth(fresh=False)
+                used_cached_digest = bool(getattr(auth_obj, "_last_challenge", None))
+                resp = await send(client, auth_obj)
                 if resp.status_code != 401:
                     return resp
                 resp_ch = self._parse_digest_challenge(resp.headers.get("www-authenticate", ""))
-                if not self._has_authenticated_ok and not self._is_stale_challenge(resp_ch):
+                # Strict 401 Circuit Breaker: on a brand-new uncached attempt that was never
+                # authenticated OK and is not stale=true, fail fast with 0 retries!
+                if not self._has_authenticated_ok and not self._is_stale_challenge(resp_ch) and not used_cached_digest:
                     self._clear_digest_auth()
                     return resp
-                # Previously authenticated session (or stale=true): allow up to 2 fresh-nonce retries
+                # Previously authenticated session, cached stale nonce (e.g. DS-K1A802AMF-B returning
+                # 401 with stale="false" on expired nonce), or explicit stale=true: allow bounded fresh retries.
+                active_client = client
                 for _ in range(2):
                     if self._nonce_retry_delay > 0:
                         await asyncio.sleep(self._nonce_retry_delay)
-                    resp = await send(self._get_digest_auth(fresh=True))
+                    if use_pooled_client:
+                        # Recycle pooled Keep-Alive socket so embedded webs server negotiates a clean nonce
+                        await device_connection_manager.close_endpoint_client(
+                            self.host, self.port, self.use_https
+                        )
+                        active_client = device_connection_manager.get_http_client(
+                            self.host, self.port, self.use_https, default_timeout=self.timeout
+                        )
+                    resp = await send(active_client, self._get_digest_auth(fresh=True))
                     if resp.status_code != 401:
                         return resp
                 self._clear_digest_auth()
@@ -1352,9 +1400,22 @@ class HikvisionAdapter(DeviceAdapter):
         caps = await self._get_capabilities(
             "card", "/ISAPI/AccessControl/CardInfo/capabilities?format=json"
         )
+        raw = caps.get("raw") or {}
+        node = raw.get("CardInfo") if isinstance(raw, dict) and isinstance(raw.get("CardInfo"), dict) else (raw if isinstance(raw, dict) else {})
+        card_types: list[str] = []
+        support_functions: list[str] = []
+        if isinstance(node, dict):
+            ct_opt = str((node.get("cardType") or {}).get("@opt") or "").strip() if isinstance(node.get("cardType"), dict) else ""
+            if ct_opt:
+                card_types = [t.strip() for t in ct_opt.split(",") if t.strip()]
+            sf_opt = str((node.get("supportFunction") or {}).get("@opt") or "").strip() if isinstance(node.get("supportFunction"), dict) else ""
+            if sf_opt:
+                support_functions = [f.strip().lower() for f in sf_opt.split(",") if f.strip()]
         return {
             "supported": caps["supported"],
             "max_results": _extract_max_results(caps.get("text", ""), 5),
+            "card_types": card_types,
+            "support_functions": support_functions,
         }
 
     async def get_event_capabilities(self) -> dict:
@@ -2465,6 +2526,140 @@ class HikvisionAdapter(DeviceAdapter):
             for tok in ("notsupport", "badurl", "invalidoperation", "methodnotallowed")
         )
 
+    async def _search_card_by_no(self, card_no: str) -> tuple[bool, list[dict]]:
+        """Read-only lookup of CardInfo records by cardNo."""
+        s_status, s_text = await self._request(
+            "POST",
+            "/ISAPI/AccessControl/CardInfo/Search?format=json",
+            content={
+                "CardInfoSearchCond": {
+                    "searchID": "chk_c_" + uuid.uuid4().hex[:10],
+                    "searchResultPosition": 0,
+                    "maxResults": 10,
+                    "CardNoList": [{"cardNo": str(card_no)}],
+                }
+            },
+            headers={"Content-Type": "application/json"},
+        )
+        if s_status != 200 or not s_text:
+            return False, []
+        s_data = self._safe_json(s_text) or {}
+        s_node = s_data.get("CardInfoSearch", s_data)
+        s_cards = s_node.get("CardInfo", []) or []
+        if isinstance(s_cards, dict):
+            s_cards = [s_cards]
+        return True, [c for c in s_cards if isinstance(c, dict)]
+
+    async def _search_user_by_emp(self, emp_no: str) -> tuple[bool, bool]:
+        """Read-only check whether employeeNo exists in UserInfo on device."""
+        u_status, u_text = await self._request(
+            "POST",
+            "/ISAPI/AccessControl/UserInfo/Search?format=json",
+            content={
+                "UserInfoSearchCond": {
+                    "searchID": "chk_u_" + uuid.uuid4().hex[:10],
+                    "searchResultPosition": 0,
+                    "maxResults": 5,
+                    "EmployeeNoList": [{"employeeNo": str(emp_no)}],
+                }
+            },
+            headers={"Content-Type": "application/json"},
+        )
+        if u_status != 200 or not u_text:
+            return False, False
+        u_data = self._safe_json(u_text) or {}
+        u_node = u_data.get("UserInfoSearch", u_data)
+        u_list = u_node.get("UserInfo", []) or []
+        if isinstance(u_list, dict):
+            u_list = [u_list]
+        exists = any(
+            str(u.get("employeeNo") or "") == str(emp_no)
+            for u in u_list if isinstance(u, dict)
+        )
+        return True, exists
+
+    async def _try_upsert_card_info(
+        self,
+        body: dict,
+        emp_no: str,
+        card_no: str,
+    ) -> tuple[bool, int, str]:
+        """Attempt CardInfo write via SetUp -> Record -> Modify -> verify Search (never touches UserInfo)."""
+        # 1) Prefer CardInfo/SetUp (upsert): creates or updates card without ever touching UserInfo.doorRight
+        status, text = await self._request_with_busy_retry(
+            "PUT", "/ISAPI/AccessControl/CardInfo/SetUp?format=json",
+            content=body, headers={"Content-Type": "application/json"},
+        )
+        if _is_ok_response(status, text):
+            self.last_error = None
+            self._last_write_monotonic = time.monotonic()
+            logger.info("Set card %s (SetUp) for %s on %s", card_no, emp_no, self.host)
+            return True, status, text
+        if self.auth_failed:
+            return False, status, text
+
+        if self._is_endpoint_unsupported(status, text):
+            # 2) Fallback to CardInfo/Record when firmware does not implement SetUp
+            status, text = await self._request_with_busy_retry(
+                "POST", "/ISAPI/AccessControl/CardInfo/Record?format=json",
+                content=body, headers={"Content-Type": "application/json"},
+            )
+            if _is_ok_response(status, text):
+                self.last_error = None
+                self._last_write_monotonic = time.monotonic()
+                logger.info("Set card %s (Record) for %s on %s", card_no, emp_no, self.host)
+                return True, status, text
+            if self.auth_failed:
+                return False, status, text
+
+            if _is_card_already_exist_error(status, text):
+                # 3) Card already exists -> update via CardInfo/Modify (never UserInfo/Modify!)
+                m_status, m_text = await self._request_with_busy_retry(
+                    "PUT", "/ISAPI/AccessControl/CardInfo/Modify?format=json",
+                    content=body, headers={"Content-Type": "application/json"},
+                )
+                if _is_ok_response(m_status, m_text):
+                    self.last_error = None
+                    self._last_write_monotonic = time.monotonic()
+                    logger.info("Set card %s (Modify) for %s on %s", card_no, emp_no, self.host)
+                    return True, m_status, m_text
+                if self.auth_failed:
+                    return False, m_status, m_text
+                if self._is_endpoint_unsupported(m_status, m_text):
+                    # Firmware lacks both SetUp & Modify; verify card already belongs to this employee
+                    s_status, s_text = await self._request(
+                        "POST", "/ISAPI/AccessControl/CardInfo/Search?format=json",
+                        content={
+                            "CardInfoSearchCond": {
+                                "searchID": "chk_" + uuid.uuid4().hex[:10],
+                                "searchResultPosition": 0,
+                                "maxResults": 30,
+                                "EmployeeNoList": [{"employeeNo": emp_no}],
+                            }
+                        },
+                        headers={"Content-Type": "application/json"},
+                    )
+                    if s_status == 200 and s_text:
+                        s_data = self._safe_json(s_text) or {}
+                        s_node = s_data.get("CardInfoSearch", s_data)
+                        s_cards = s_node.get("CardInfo", []) or []
+                        if isinstance(s_cards, dict):
+                            s_cards = [s_cards]
+                        if any(
+                            str(c.get("cardNo") or "") == card_no
+                            and str(c.get("employeeNo") or "") == emp_no
+                            for c in s_cards if isinstance(c, dict)
+                        ):
+                            self.last_error = None
+                            logger.info(
+                                "Card %s already assigned to %s on %s (verified via Search)",
+                                card_no, emp_no, self.host,
+                            )
+                            return True, s_status, s_text
+                return False, m_status, m_text
+
+        return False, status, text
+
     async def set_card(
         self,
         employee_number: str,
@@ -2487,97 +2682,125 @@ class HikvisionAdapter(DeviceAdapter):
             if caps["supported"]:
                 emp_no = str(employee_number)[:32]
                 card_no = str(card_number)
+                req_card_type = (card_type or "normalCard").strip() or "normalCard"
+                allowed_types = caps.get("card_types") or []
+                if allowed_types and req_card_type not in allowed_types:
+                    req_card_type = "normalCard" if "normalCard" in allowed_types else allowed_types[0]
                 body = {"CardInfo": {
                     "employeeNo": emp_no,
                     "cardNo": card_no,
-                    "cardType": card_type or "normalCard",
+                    "cardType": req_card_type,
                 }}
 
-                # 1) Prefer CardInfo/SetUp (upsert): creates or updates card without ever touching UserInfo.doorRight
-                status, text = await self._request_with_busy_retry(
-                    "PUT", "/ISAPI/AccessControl/CardInfo/SetUp?format=json",
-                    content=body, headers={"Content-Type": "application/json"},
-                )
-                if _is_ok_response(status, text):
-                    self.last_error = None
-                    self._last_write_monotonic = time.monotonic()
-                    logger.info("Set card %s (SetUp) for %s on %s", card_no, emp_no, self.host)
+                ok, status, text = await self._try_upsert_card_info(body, emp_no, card_no)
+                if ok:
                     return True
                 if self.auth_failed:
                     self.last_error = f"HTTP {status}: {(text or '')[:200]}"
                     return False
 
-                if self._is_endpoint_unsupported(status, text):
-                    # 2) Fallback to CardInfo/Record when firmware does not implement SetUp
-                    status, text = await self._request_with_busy_retry(
-                        "POST", "/ISAPI/AccessControl/CardInfo/Record?format=json",
-                        content=body, headers={"Content-Type": "application/json"},
-                    )
-                    if _is_ok_response(status, text):
-                        self.last_error = None
-                        self._last_write_monotonic = time.monotonic()
-                        logger.info("Set card %s (Record) for %s on %s", card_no, emp_no, self.host)
-                        return True
+                orig_status, orig_text = status, text
+                is_check_emp = _is_card_check_employee_error(status, text)
+                is_belong_other = _is_card_belong_to_other_error(status, text)
+                is_already_exist = _is_card_already_exist_error(status, text)
+
+                if is_check_emp or is_belong_other or is_already_exist:
+                    # Diagnose exact cause read-only first:
+                    # 1) Card already bound to another employeeNo on device (e.g. DS-K1T320MFWX returns
+                    #    HTTP 400 errorCode=1610612759 errorMsg="checkEmployeeNo" when cardNo belongs to
+                    #    a previous employee, while DS-K2604T may return cardNoBelongToOther).
+                    reclaimed_card = False
+                    search_ok, found_cards = await self._search_card_by_no(card_no)
                     if self.auth_failed:
-                        self.last_error = f"HTTP {status}: {(text or '')[:200]}"
+                        self.last_error = f"HTTP {self.last_status_code or 401}: {(self.last_error or '')[:200]}"
                         return False
 
-                    low_rec = (text or "").lower()
-                    already_exists = (
-                        ("cardnoalreadyexist" in low_rec or "alreadyexist" in low_rec)
-                        and "belongtoother" not in low_rec
-                    )
-                    if already_exists:
-                        # 3) Card already exists -> update via CardInfo/Modify (never UserInfo/Modify!)
-                        m_status, m_text = await self._request_with_busy_retry(
-                            "PUT", "/ISAPI/AccessControl/CardInfo/Modify?format=json",
-                            content=body, headers={"Content-Type": "application/json"},
+                    if search_ok:
+                        same_owner = any(
+                            str(c.get("cardNo") or "") == card_no
+                            and str(c.get("employeeNo") or "") == emp_no
+                            for c in found_cards
                         )
-                        if _is_ok_response(m_status, m_text):
+                        if same_owner:
                             self.last_error = None
-                            self._last_write_monotonic = time.monotonic()
-                            logger.info("Set card %s (Modify) for %s on %s", card_no, emp_no, self.host)
-                            return True
-                        if self.auth_failed:
-                            self.last_error = f"HTTP {m_status}: {(m_text or '')[:200]}"
-                            return False
-                        if self._is_endpoint_unsupported(m_status, m_text):
-                            # Firmware lacks both SetUp & Modify; verify card already belongs to this employee
-                            s_status, s_text = await self._request(
-                                "POST", "/ISAPI/AccessControl/CardInfo/Search?format=json",
-                                content={
-                                    "CardInfoSearchCond": {
-                                        "searchID": "chk_" + uuid.uuid4().hex[:10],
-                                        "searchResultPosition": 0,
-                                        "maxResults": 30,
-                                        "EmployeeNoList": [{"employeeNo": emp_no}],
-                                    }
-                                },
-                                headers={"Content-Type": "application/json"},
+                            logger.info(
+                                "Card %s already assigned to %s on %s (verified via CardNoList Search)",
+                                card_no, emp_no, self.host,
                             )
-                            if s_status == 200 and s_text:
-                                s_data = self._safe_json(s_text) or {}
-                                s_node = s_data.get("CardInfoSearch", s_data)
-                                s_cards = s_node.get("CardInfo", []) or []
-                                if isinstance(s_cards, dict):
-                                    s_cards = [s_cards]
-                                if any(
-                                    str(c.get("cardNo") or "") == card_no
-                                    and str(c.get("employeeNo") or "") == emp_no
-                                    for c in s_cards if isinstance(c, dict)
-                                ):
-                                    self.last_error = None
-                                    logger.info(
-                                        "Card %s already assigned to %s on %s (verified via Search)",
-                                        card_no, emp_no, self.host,
-                                    )
+                            return True
+                        other_owners = [
+                            str(c.get("employeeNo") or "")
+                            for c in found_cards
+                            if str(c.get("cardNo") or "") == card_no
+                            and str(c.get("employeeNo") or "") != emp_no
+                        ]
+                        if other_owners:
+                            logger.info(
+                                "Card %s on %s is currently bound to %s (target %s); "
+                                "deleting conflicting card via CardInfo/Delete before re-assigning",
+                                card_no, self.host, ",".join(other_owners), emp_no,
+                            )
+                            if await self.delete_card(other_owners[0] or emp_no, card_no):
+                                reclaimed_card = True
+                                ok2, st2, txt2 = await self._try_upsert_card_info(body, emp_no, card_no)
+                                if ok2:
                                     return True
-                        self.last_error = f"HTTP {m_status}: {(m_text or '')[:200]}"
-                        logger.warning(
-                            "CardInfo/Modify %s for %s on %s failed: HTTP %s - %s",
-                            card_no, emp_no, self.host, m_status, (m_text or "")[:300],
-                        )
-                        return False
+                                if self.auth_failed:
+                                    self.last_error = f"HTTP {st2}: {(txt2 or '')[:200]}"
+                                    return False
+                                status, text = st2, txt2
+                                is_check_emp = _is_card_check_employee_error(status, text)
+
+                    # 2) If still checkEmployeeNo (1610612759), check whether target UserInfo is missing
+                    #    on the device (ONLY create UserInfo when Search confirms it is absent, with full
+                    #    door_rights + RightPlan so DS-K2604T multi-door permissions are never degraded).
+                    if is_check_emp and not self.auth_failed:
+                        u_ok, u_exists = await self._search_user_by_emp(emp_no)
+                        if self.auth_failed:
+                            self.last_error = f"HTTP {self.last_status_code or 401}: {(self.last_error or '')[:200]}"
+                            return False
+                        if u_ok and not u_exists:
+                            logger.info(
+                                "Card %s checkEmployeeNo on %s: target user %s missing on device; "
+                                "creating UserInfo with full door_rights=%s before retrying card",
+                                card_no, self.host, emp_no, door_rights,
+                            )
+                            created = await self.create_person(
+                                emp_no,
+                                full_name or emp_no,
+                                validity_start=validity_start,
+                                validity_end=validity_end,
+                                door_rights=door_rights,
+                                right_plan=right_plan,
+                                plan_template_no=plan_template_no,
+                                pin=pin,
+                                gender=gender,
+                            )
+                            if self.auth_failed:
+                                return False
+                            if created:
+                                ok3, st3, txt3 = await self._try_upsert_card_info(body, emp_no, card_no)
+                                if ok3:
+                                    return True
+                                if self.auth_failed:
+                                    self.last_error = f"HTTP {st3}: {(txt3 or '')[:200]}"
+                                    return False
+                                status, text = st3, txt3
+                        elif u_ok and u_exists and not reclaimed_card:
+                            # User exists on device, yet CardInfo/Search by CardNoList returned nothing/unsupported:
+                            # safely try CardInfo/Delete by CardNoList once to clear any stale conflicting record.
+                            if await self.delete_card(emp_no, card_no):
+                                ok4, st4, txt4 = await self._try_upsert_card_info(body, emp_no, card_no)
+                                if ok4:
+                                    return True
+                                if self.auth_failed:
+                                    self.last_error = f"HTTP {st4}: {(txt4 or '')[:200]}"
+                                    return False
+                                status, text = st4, txt4
+
+                    # Preserve the clearest original error when recovery endpoints were unsupported
+                    if self._is_endpoint_unsupported(status, text):
+                        status, text = orig_status, orig_text
 
                 # Never fall through to UserInfo/Modify when CardInfo API is supported
                 self.last_error = f"HTTP {status}: {(text or '')[:200]}"

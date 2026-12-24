@@ -1150,6 +1150,33 @@ def _migrate_restored_sqlite_sync(target_db: Path) -> None:
         sync_engine.dispose()
 
 
+def _audit_restored_device_passwords_sync(target_db: Path) -> list[str]:
+    """Return device names whose encrypted passwords cannot be decrypted with this server's key."""
+    from app.core.security import decrypt_secret, is_encrypted_secret
+
+    undecryptable: list[str] = []
+    conn = _connect_sqlite_readonly(target_db, timeout=10.0)
+    try:
+        cur = conn.cursor()
+        tables = {
+            row[0]
+            for row in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "devices" not in tables:
+            return []
+        for name, pw in cur.execute("SELECT name, password FROM devices WHERE password IS NOT NULL AND password != ''").fetchall():
+            if not pw:
+                continue
+            looks_encrypted = is_encrypted_secret(pw) or (isinstance(pw, str) and pw.startswith("gAAAAA") and len(pw) >= 60)
+            if looks_encrypted and not decrypt_secret(pw):
+                undecryptable.append(str(name or ""))
+    except Exception as e:
+        logger.debug("Audit restored device passwords skipped: %s", e)
+    finally:
+        conn.close()
+    return undecryptable
+
+
 async def restore_backup(
     source_path: Path,
     *,
@@ -1226,10 +1253,24 @@ async def restore_backup(
 
     invalidate_caches()
     try:
-        from app.services import sql_server_service
+        from app.adapters.device_connection_manager import device_connection_manager
+        from app.services import device_service, sql_server_service
+
+        await device_connection_manager.close_all_clients()
+        device_connection_manager.reset_all()
+        device_service.invalidate_door_status_cache()
         sql_server_service.invalidate_stats_cache()
     except Exception:
         pass
+
+    undecryptable_devices = await asyncio.to_thread(_audit_restored_device_passwords_sync, target_db)
+    if undecryptable_devices:
+        logger.warning(
+            "Restored DB contains %d device(s) whose encrypted passwords could not be decrypted with "
+            "this server's ENCRYPTION_KEY/SECRET_KEY (%s). Copy the original .env key or re-enter passwords.",
+            len(undecryptable_devices),
+            ", ".join(undecryptable_devices[:10]),
+        )
 
     return {
         "ok": True,
@@ -1239,6 +1280,7 @@ async def restore_backup(
         "faces_restored": faces_restored,
         "restore_method": restore_method,
         "manifest": manifest,
+        "undecryptable_device_passwords": undecryptable_devices,
     }
 
 

@@ -11,7 +11,10 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.adapters.device_connection_manager import device_connection_manager
+from app.adapters.device_connection_manager import (
+    credential_fingerprint,
+    device_connection_manager,
+)
 from app.core.database import async_session_factory
 from app.core.security import decrypt_secret
 from app.models.device import Device
@@ -385,6 +388,7 @@ class AlertStreamManager:
 
     def __init__(self):
         self._tasks: dict[int, asyncio.Task] = {}
+        self._task_cred_fp: dict[int, tuple[str, int, bool, str]] = {}
         self._active_clients: dict[int, Any] = {}
         self._status: dict[int, dict[str, Any]] = {}
         self._last_activity_mono: dict[int, float] = {}
@@ -392,6 +396,7 @@ class AlertStreamManager:
         self._running = False
         self._stop_event: asyncio.Event | None = None
         self._db_write_lock = asyncio.Lock()
+        self._auth_retry_delay: float = 1.0
 
     def get_slot_busy_device_ids(self) -> list[int]:
         """Return device IDs currently in deployExceedMax (slot_busy) state for Fast-Poll."""
@@ -516,7 +521,6 @@ class AlertStreamManager:
         device_name = device_info["name"]
         scheme = "https" if device_info["use_https"] else "http"
         url = f"{scheme}://{device_info['host']}:{device_info['port']}/ISAPI/Event/notification/alertStream"
-        auth = httpx.DigestAuth(device_info["username"], device_info["password"])
 
         st = self._status.setdefault(device_id, {
             "device_id": device_id,
@@ -535,11 +539,16 @@ class AlertStreamManager:
         })
         backoff = 3.0
         slot_busy_backoff = SLOT_BUSY_RETRY_MIN_SECONDS
+        has_connected_once = False
+        stale_retry_used = False
 
         while not stop_event.is_set():
             if st.get("state") != "slot_busy":
                 st["state"] = "connecting"
             wait_seconds = backoff
+            # Always create a fresh DigestAuth per reconnect so a 5-10 min old expired nonce
+            # is never reused on DS-K1A802AMF-B / embedded webs servers (which return 401 stale="false").
+            auth = httpx.DigestAuth(device_info["username"], device_info["password"])
             try:
                 # Longer read timeout (300s) prevents needless reconnect churn on quiet uIP/0.9 controllers
                 timeout = httpx.Timeout(connect=10.0, read=300.0, write=10.0, pool=10.0)
@@ -550,20 +559,44 @@ class AlertStreamManager:
                         # Strictly READ-ONLY GET request
                         async with client.stream("GET", url, auth=auth) as resp:
                             if resp.status_code == 401:
-                                # 401 Circuit Breaker: stop immediately, NEVER retry
-                                st["state"] = "auth_error"
-                                st["mode"] = "stopped"
-                                st["fast_poll_interval"] = None
-                                st["sub_status_code"] = "unauthorized"
-                                st["last_error"] = AUTH_ERROR_MESSAGE
-                                logger.warning(
-                                    "AlertStream 401 Circuit Breaker tripped for %s (%s): stopping stream",
-                                    device_name,
-                                    device_info["host"],
+                                www_auth = resp.headers.get("www-authenticate", "") or ""
+                                is_stale = bool(re.search(r'\bstale\s*=\s*"?true"?', www_auth, re.I))
+                                # If this stream ALREADY authenticated OK earlier in this session
+                                # (or server explicitly flagged stale=true), allow 1 single fresh retry
+                                # before tripping the 401 Circuit Breaker. First-time wrong passwords
+                                # still trip immediately with 0 retries!
+                                if (has_connected_once or is_stale) and not stale_retry_used:
+                                    stale_retry_used = True
+                                    st["state"] = "reconnecting"
+                                    st["last_error"] = "HTTP 401 (nonce refresh retry 1/1)"
+                                    logger.info(
+                                        "AlertStream %s (%s) received 401 after previous valid auth (stale=%s); "
+                                        "retrying once with fresh DigestAuth before tripping 401 Circuit Breaker",
+                                        device_name,
+                                        device_info["host"],
+                                        is_stale,
+                                    )
+                                    wait_seconds = self._auth_retry_delay
+                                else:
+                                    # 401 Circuit Breaker: stop immediately, NEVER retry
+                                    st["state"] = "auth_error"
+                                    st["mode"] = "stopped"
+                                    st["fast_poll_interval"] = None
+                                    st["sub_status_code"] = "unauthorized"
+                                    st["last_error"] = AUTH_ERROR_MESSAGE
+                                    logger.warning(
+                                        "AlertStream 401 Circuit Breaker tripped for %s (%s): stopping stream",
+                                        device_name,
+                                        device_info["host"],
+                                    )
+                                    await self._trip_auth_error(device_id)
+                                    return
+                            elif resp.status_code != 200:
+                                has_connected_once = True
+                                stale_retry_used = False
+                                device_connection_manager.mark_authenticated(
+                                    device_info["host"], device_info["port"], device_info["use_https"]
                                 )
-                                await self._trip_auth_error(device_id)
-                                return
-                            if resp.status_code != 200:
                                 err_body = await resp.aread()
                                 sub_code, status_str = _parse_alert_error_body(err_body)
                                 st["sub_status_code"] = sub_code or None
@@ -617,6 +650,11 @@ class AlertStreamManager:
                                     st["last_error"] = detail
                                     raise RuntimeError(detail)
                             else:
+                                has_connected_once = True
+                                stale_retry_used = False
+                                device_connection_manager.mark_authenticated(
+                                    device_info["host"], device_info["port"], device_info["use_https"]
+                                )
                                 prev_reconnects = int(st.get("reconnects") or 0)
                                 st["state"] = "connected"
                                 st["mode"] = "alert_stream"
@@ -695,6 +733,7 @@ class AlertStreamManager:
         for did in list(self._tasks.keys()):
             if did not in eligible_ids:
                 task = self._tasks.pop(did)
+                self._task_cred_fp.pop(did, None)
                 if not task.done():
                     task.cancel()
                 if did in auth_err_ids and did in self._status:
@@ -702,14 +741,19 @@ class AlertStreamManager:
                 else:
                     self._status.pop(did, None)
 
-        # Start missing or finished tasks (only for non-auth_error active devices, 1 stream per IP:port)
+        # Start missing, finished, or credential-changed tasks (only for non-auth_error active devices, 1 stream per IP:port)
         seen_endpoints: set[tuple[str, int]] = set()
         for d in eligible:
             endpoint = ((d.host or "").strip(), int(d.port or 80))
             if endpoint in seen_endpoints:
                 continue
             seen_endpoints.add(endpoint)
+            plain_pw = decrypt_secret(d.password)
+            cur_fp = (endpoint[0], endpoint[1], bool(d.use_https), credential_fingerprint(d.username or "", plain_pw))
             existing = self._tasks.get(d.id)
+            if existing is not None and not existing.done() and self._task_cred_fp.get(d.id) != cur_fp:
+                existing.cancel()
+                existing = None
             if existing is None or existing.done():
                 info = {
                     "id": d.id,
@@ -717,9 +761,10 @@ class AlertStreamManager:
                     "host": d.host,
                     "port": d.port,
                     "username": d.username,
-                    "password": decrypt_secret(d.password),
+                    "password": plain_pw,
                     "use_https": d.use_https,
                 }
+                self._task_cred_fp[d.id] = cur_fp
                 self._tasks[d.id] = asyncio.create_task(self._stream_device(info, stop_event))
 
     async def stop(self) -> None:
@@ -751,6 +796,7 @@ class AlertStreamManager:
             except asyncio.TimeoutError:
                 pass
         self._tasks.clear()
+        self._task_cred_fp.clear()
 
     async def run(self, stop_event: asyncio.Event):
         self._running = True
