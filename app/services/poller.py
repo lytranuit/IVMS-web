@@ -218,6 +218,7 @@ async def run_fast_poll_once(device_ids: list[int] | None = None) -> dict:
                             "next_watermark": next_watermark,
                             "raw_events": raw_events,
                             "auth_failed": auth_failed,
+                            "raw_401_body": getattr(adapter, "last_401_body", ""),
                             "error": err,
                         }
                 except Exception as e:
@@ -229,6 +230,7 @@ async def run_fast_poll_once(device_ids: list[int] | None = None) -> dict:
                         "next_watermark": next_watermark,
                         "raw_events": [],
                         "auth_failed": False,
+                        "raw_401_body": "",
                         "error": f"{type(e).__name__}: {e}" if str(e) else type(e).__name__,
                     }
                 finally:
@@ -253,6 +255,7 @@ async def run_fast_poll_once(device_ids: list[int] | None = None) -> dict:
                             prefetched_raw_events=item["raw_events"],
                             prefetched_error=item["error"],
                             prefetched_auth_failed=item["auth_failed"],
+                            prefetched_raw_401_body=item.get("raw_401_body"),
                             person_index=person_index,
                         )
                         synced = int(res.get("synced") or 0)
@@ -399,6 +402,7 @@ async def run_poll_once():
                             "is_backfill": is_backfill,
                             "raw_events": raw_events,
                             "auth_failed": auth_failed,
+                            "raw_401_body": getattr(adapter, "last_401_body", ""),
                             "error": err,
                         }
                 except Exception as e:
@@ -411,6 +415,7 @@ async def run_poll_once():
                         "is_backfill": is_backfill,
                         "raw_events": [],
                         "auth_failed": False,
+                        "raw_401_body": "",
                         "error": f"{type(e).__name__}: {e}" if str(e) else type(e).__name__,
                     }
                 finally:
@@ -437,6 +442,7 @@ async def run_poll_once():
                             prefetched_raw_events=item["raw_events"],
                             prefetched_error=item["error"],
                             prefetched_auth_failed=item["auth_failed"],
+                            prefetched_raw_401_body=item.get("raw_401_body"),
                             person_index=person_index,
                         )
                         if not res.get("error"):

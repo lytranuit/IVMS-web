@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 import time
 from datetime import datetime, timezone
 
@@ -79,6 +80,32 @@ def _effective_status(device: Device) -> str:
     return "offline"
 
 
+def _is_persisted_lockout_ready(device: Device, now_utc: datetime) -> bool:
+    """Return True when a previously-online device saved with hardware lockStatus=lock has waited
+    past its recorded unlockTime even across a server restart (when in-RAM cooldown was lost).
+
+    Strictly requires:
+    - device.last_seen is not None (credentials were previously verified online)
+    - device.last_error explicitly mentions `lockStatus=lock`
+    - device.updated_at is at least (unlock_seconds + 15s) in the past
+    Unverified/wrong passwords NEVER match this guard.
+    """
+    if device.last_seen is None:
+        return False
+    err_txt = device.last_error or ""
+    if "lockstatus=lock" not in err_txt.lower():
+        return False
+    ref_ts = device.updated_at
+    if ref_ts is None:
+        return False
+    if ref_ts.tzinfo is None:
+        ref_ts = ref_ts.replace(tzinfo=timezone.utc)
+    m = re.search(r"/\s*(\d+)s\b", err_txt)
+    unlock_s = int(m.group(1)) if m else 1800
+    wait_s = max(60, min(unlock_s + 15, 2100))
+    return (now_utc - ref_ts).total_seconds() >= wait_s
+
+
 def mark_device_auth_error(
     device: Device,
     message: str | None = None,
@@ -90,11 +117,13 @@ def mark_device_auth_error(
     - Parses Hikvision XML/JSON 401 details (lockStatus, retryLoginTime, unlockTime, subStatusCode)
       into device.last_error so the UI immediately explains whether the password was rejected or the
       hardware account is temporarily locked.
-    - Arms a long safe self-healing cooldown (6m -> 10m -> 15m, single read-only probe) ONLY when
-      this exact credential fingerprint previously authenticated HTTP 200 OK; unverified credentials
-      stay permanently paused until edited or manually re-tested.
+    - Arms a long safe self-healing cooldown (6m -> 10m -> 15m, or explicit hardware unlockTime+15s,
+      single read-only probe) ONLY when this exact credential fingerprint previously authenticated
+      HTTP 200 OK (or hardware explicitly reported lockStatus=lock on a previously-online device);
+      unverified wrong passwords stay permanently paused until edited or manually re-tested.
     """
     detail = parse_hikvision_auth_error_detail(raw_401_body)
+    allow_persisted_lock = bool(detail.get("is_locked") and device.last_seen is not None)
     verified, cooldown = device_connection_manager.record_auth_failure(
         device.host or "",
         int(device.port or 80),
@@ -102,6 +131,7 @@ def mark_device_auth_error(
         decrypt_secret(device.password),
         bool(getattr(device, "use_https", False)),
         unlock_seconds=detail.get("unlock_time"),
+        allow_persisted_lock_recovery=allow_persisted_lock,
     )
     if message:
         final_msg = message
@@ -483,7 +513,7 @@ async def read_isapi_door_names(db: AsyncSession, device: Device) -> dict:
         params = await asyncio.wait_for(adapter.get_door_params(count), timeout=20.0)
     except Exception as e:
         if getattr(adapter, "auth_failed", False):
-            mark_device_auth_error(device)
+            mark_device_auth_error(device, raw_401_body=getattr(adapter, "last_401_body", ""))
             await db.flush()
             return {
                 "ok": False,
@@ -503,7 +533,7 @@ async def read_isapi_door_names(db: AsyncSession, device: Device) -> dict:
         }
 
     if getattr(adapter, "auth_failed", False):
-        mark_device_auth_error(device)
+        mark_device_auth_error(device, raw_401_body=getattr(adapter, "last_401_body", ""))
         await db.flush()
         return {
             "ok": False,
@@ -603,7 +633,7 @@ async def rename_device_door(
                     "message": str(e),
                 }
             if device_push.get("auth_error") or getattr(adapter, "auth_failed", False):
-                mark_device_auth_error(device)
+                mark_device_auth_error(device, raw_401_body=getattr(adapter, "last_401_body", ""))
             elif device_push.get("ok"):
                 new_entry["isapi_door_name"] = clean_name
 
@@ -690,14 +720,23 @@ async def check_all_devices(
     for dev in devices:
         if not include_auth_error and _effective_status(dev) == "auth_error":
             # Safe zero-lockout self-healing: ONLY if this exact credential fingerprint previously
-            # authenticated HTTP 200 OK AND the 6-15 minute cooldown has elapsed, permit 1 single
-            # read-only probe (allow_auth_retry=False). Unverified passwords NEVER auto-probe.
-            if device_connection_manager.is_auth_cooldown_ready(
+            # authenticated HTTP 200 OK AND cooldown has elapsed (or a previously-online device
+            # saved with hardware lockStatus=lock has waited past unlockTime+15s after restart),
+            # permit 1 single read-only probe (allow_auth_retry=False). Unverified passwords NEVER auto-probe.
+            ram_ready = device_connection_manager.is_auth_cooldown_ready(
                 dev.host, dev.port, dev.username or "", decrypt_secret(dev.password), bool(dev.use_https)
-            ):
+            )
+            st_dev = device_connection_manager.get_state(dev.host, dev.port, bool(dev.use_https))
+            persisted_ready = (
+                not ram_ready
+                and st_dev.auth_cooldown_until_mono is None
+                and _is_persisted_lockout_ready(dev, now)
+            )
+            if ram_ready or persisted_ready:
                 logger.info(
-                    "Auth cooldown elapsed for previously-verified device %s (%s); running 1 safe recovery probe",
-                    dev.name, dev.host,
+                    "Auth cooldown elapsed for previously-verified device %s (%s, persisted=%s); "
+                    "running 1 safe recovery probe",
+                    dev.name, dev.host, persisted_ready,
                 )
                 cooldown_probe_ids.add(dev.id)
                 to_probe.append(dev)
@@ -1004,7 +1043,7 @@ async def get_device_door_statuses(
         except Exception as e:
             auth_err = bool(getattr(adapter, "auth_failed", False))
             if auth_err:
-                mark_device_auth_error(device)
+                mark_device_auth_error(device, raw_401_body=getattr(adapter, "last_401_body", ""))
                 return {
                     **base,
                     "status": "auth_error",
@@ -1029,7 +1068,7 @@ async def get_device_door_statuses(
             }
 
         if res.get("auth_error") or getattr(adapter, "auth_failed", False):
-            mark_device_auth_error(device)
+            mark_device_auth_error(device, raw_401_body=getattr(adapter, "last_401_body", ""))
             return {
                 **base,
                 "status": "auth_error",

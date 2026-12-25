@@ -780,6 +780,7 @@ async def sync_device_events(db: AsyncSession, device: Device, hours: float = 24
                              prefetched_raw_events: list[dict] | None = None,
                              prefetched_error: str | None = None,
                              prefetched_auth_failed: bool = False,
+                             prefetched_raw_401_body: str | None = None,
                              person_index: tuple[dict[str, PersonRef], dict[str, PersonRef]] | None = None) -> dict:
     from app.services.device_service import adapter_for_device, mark_device_auth_error
     from app.services.factory_catalog import AUTH_ERROR_MESSAGE
@@ -820,7 +821,7 @@ async def sync_device_events(db: AsyncSession, device: Device, hours: float = 24
             fetch_error = getattr(adapter, "last_error", None)
 
         if auth_failed:
-            raw_401 = getattr(adapter, "last_401_body", "") if adapter is not None else ""
+            raw_401 = prefetched_raw_401_body or (getattr(adapter, "last_401_body", "") if adapter is not None else "")
             if not raw_401 and fetch_error and ("<" in str(fetch_error) or "{" in str(fetch_error)):
                 raw_401 = str(fetch_error)
             mark_device_auth_error(device, raw_401_body=raw_401 or None)

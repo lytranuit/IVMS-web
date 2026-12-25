@@ -16,6 +16,8 @@ from app.adapters.base import DeviceAdapter, DeviceEvent
 from app.adapters.device_connection_manager import (
     PRIORITY_INTERACTIVE,
     device_connection_manager,
+    is_goahead_webs_server,
+    is_no_preemptive_digest_model,
 )
 from app.core.config import settings
 from app.core.security import decrypt_secret
@@ -550,6 +552,7 @@ class HikvisionAdapter(DeviceAdapter):
             password = decrypt_secret(_parse_device_attr(device, "password", "") or "")
             use_https = bool(_parse_device_attr(device, "use_https", False))
             serial = _parse_device_attr(device, "serial", "") or ""
+            model = _parse_device_attr(device, "model", "") or ""
         else:
             host = ""
             port = 80
@@ -557,6 +560,7 @@ class HikvisionAdapter(DeviceAdapter):
             password = ""
             use_https = False
             serial = ""
+            model = ""
         scheme = "https" if use_https else "http"
         self.host = host
         self.port = port
@@ -565,6 +569,7 @@ class HikvisionAdapter(DeviceAdapter):
         self._device_password = password
         self.use_https = use_https
         self.serial = serial or ""
+        self.model = str(model or "").strip()
         self.transport = transport
         self.timeout = timeout
         self.priority = int(priority)
@@ -580,6 +585,7 @@ class HikvisionAdapter(DeviceAdapter):
         self.last_401_detail: dict[str, Any] = {}
         self.auth_failed: bool = False
         self._has_authenticated_ok: bool = False
+        self._no_preemptive_digest: bool = is_no_preemptive_digest_model(self.model)
         self._cached_challenge: dict[str, str] | None = None
         self._digest_nc: int = 0
         self._local_digest_auth: httpx.DigestAuth | None = None
@@ -597,9 +603,13 @@ class HikvisionAdapter(DeviceAdapter):
         if self._use_shared_runtime:
             st = device_connection_manager.get_state(self.host, self.port, self.use_https)
             st.ensure_credentials(self._device_username, self._device_password)
+            if self._no_preemptive_digest:
+                st.mark_server_fingerprint(model=self.model)
+            self._no_preemptive_digest = self._no_preemptive_digest or st.no_preemptive_digest
             self._has_authenticated_ok = st.has_authenticated_ok
-            self._cached_challenge = dict(st.cached_challenge) if st.cached_challenge else None
-            self._digest_nc = st.digest_nc
+            if not self._no_preemptive_digest:
+                self._cached_challenge = dict(st.cached_challenge) if st.cached_challenge else None
+                self._digest_nc = st.digest_nc
             self._prefer_single_write = st.prefer_single_write
 
     def _get_shared_state(self):
@@ -613,6 +623,8 @@ class HikvisionAdapter(DeviceAdapter):
         st = self._get_shared_state()
         if st is None:
             return
+        if self._no_preemptive_digest:
+            st.no_preemptive_digest = True
         if auth_failed:
             st.clear_auth_cache()
             st.has_authenticated_ok = False
@@ -620,17 +632,45 @@ class HikvisionAdapter(DeviceAdapter):
         st.has_authenticated_ok = self._has_authenticated_ok
         if self._has_authenticated_ok and st.cred_fp:
             st.verified_cred_fp = st.cred_fp
+            st.persisted_lock_recovery_fp = ""
             st.auth_cooldown_until_mono = None
             st.auth_cooldown_attempts = 0
-        st.cached_challenge = dict(self._cached_challenge) if self._cached_challenge else None
-        st.digest_nc = self._digest_nc
+        if self._no_preemptive_digest:
+            st.clear_auth_cache()
+        else:
+            st.cached_challenge = dict(self._cached_challenge) if self._cached_challenge else None
+            st.digest_nc = self._digest_nc
         st.prefer_single_write = self._prefer_single_write
 
+    def _note_response_server_header(self, server_header: str | None) -> None:
+        srv = (server_header or "").strip()
+        if not srv:
+            return
+        st = self._get_shared_state()
+        if st is not None:
+            if st.mark_server_fingerprint(model=self.model, server_header=srv):
+                self._no_preemptive_digest = True
+                self._cached_challenge = None
+                self._digest_nc = 0
+                self._local_digest_auth = None
+        elif is_goahead_webs_server(srv):
+            self._no_preemptive_digest = True
+            self._cached_challenge = None
+            self._digest_nc = 0
+            self._local_digest_auth = None
+
     def _get_digest_auth(self, *, fresh: bool = False) -> httpx.DigestAuth:
+        if self._no_preemptive_digest:
+            self._local_digest_auth = None
+            st = self._get_shared_state()
+            if st is not None:
+                st.clear_auth_cache()
+            return httpx.DigestAuth(self._device_username, self._device_password)
         st = self._get_shared_state()
         if st is not None:
             if fresh:
                 st.digest_auth = httpx.DigestAuth(self._device_username, self._device_password)
+                st.digest_auth_last_used_mono = time.monotonic()
                 return st.digest_auth
             return st.get_or_create_digest_auth(self._device_username, self._device_password)
         if fresh or self._local_digest_auth is None:
@@ -844,8 +884,8 @@ class HikvisionAdapter(DeviceAdapter):
         used_cached = False
         last_text = ""
 
-        # Fast path: reuse cached Digest challenge in 1 single TCP write
-        if self._cached_challenge is not None:
+        # Fast path: reuse cached Digest challenge in 1 single TCP write (NEVER on GoAhead webs / DS-K1A802)
+        if self._cached_challenge is not None and not self._no_preemptive_digest:
             used_cached = True
             next_nc = self._digest_nc + 1
             auth_headers = dict(headers or {})
@@ -853,6 +893,7 @@ class HikvisionAdapter(DeviceAdapter):
                 method, path, self._cached_challenge, nc_int=next_nc
             )
             st_c, hdrs_c, resp_c = await self._raw_http_exchange(method, path, body_bytes, auth_headers, timeout)
+            self._note_response_server_header(hdrs_c.get("server"))
             text_c = resp_c.decode("utf-8", errors="replace")
             if st_c != 401:
                 self._digest_nc = next_nc
@@ -885,6 +926,7 @@ class HikvisionAdapter(DeviceAdapter):
             if not challenge:
                 probe_headers = dict(headers or {})
                 st1, hdrs1, resp1 = await self._raw_http_exchange(method, path, b"", probe_headers, timeout)
+                self._note_response_server_header(hdrs1.get("server"))
                 text1 = resp1.decode("utf-8", errors="replace")
                 if st1 != 401:
                     self._has_authenticated_ok = True
@@ -897,21 +939,34 @@ class HikvisionAdapter(DeviceAdapter):
                 challenge = self._parse_digest_challenge(hdrs1.get("www-authenticate", ""))
                 if not challenge:
                     last_text = text1
-                    if self._has_authenticated_ok and attempt + 1 < max_fresh_attempts:
+                    detail_1 = parse_hikvision_auth_error_detail(text1)
+                    if (
+                        self._has_authenticated_ok
+                        and attempt + 1 < max_fresh_attempts
+                        and not detail_1.get("is_locked")
+                        and detail_1.get("retry_login_time") is None
+                    ):
                         continue
                     self.auth_failed = True
                     self.last_status_code = 401
-                    self.last_error = f"HTTP 401: {text1[:200]}"
+                    self.last_401_body = text1 or ""
+                    self.last_401_detail = detail_1
+                    self.last_error = f"HTTP 401: {text1[:400]}"
                     self._sync_state_to_shared(auth_failed=True)
                     return 401, text1
 
             auth_headers = dict(headers or {})
             auth_headers["Authorization"] = self._build_digest_header(method, path, challenge, nc_int=1)
             st2, hdrs2, resp2 = await self._raw_http_exchange(method, path, body_bytes, auth_headers, timeout)
+            self._note_response_server_header(hdrs2.get("server"))
             text2 = resp2.decode("utf-8", errors="replace")
             if st2 != 401:
-                self._cached_challenge = challenge
-                self._digest_nc = 1
+                if not self._no_preemptive_digest:
+                    self._cached_challenge = challenge
+                    self._digest_nc = 1
+                else:
+                    self._cached_challenge = None
+                    self._digest_nc = 0
                 self._has_authenticated_ok = True
                 self.last_status_code = st2
                 self.last_error = None
@@ -921,13 +976,20 @@ class HikvisionAdapter(DeviceAdapter):
                 return st2, text2
 
             last_text = text2
+            detail_2 = parse_hikvision_auth_error_detail(text2)
             next_ch = self._parse_digest_challenge(hdrs2.get("www-authenticate", ""))
             is_stale = self._is_stale_challenge(next_ch)
-            # Strict Circuit Breaker: never retry wrong credentials on first auth attempt
-            if not self._has_authenticated_ok and not is_stale:
+            # Strict Circuit Breaker: never retry locked/wrong credentials
+            if (
+                detail_2.get("is_locked")
+                or detail_2.get("retry_login_time") is not None
+                or (not self._has_authenticated_ok and not is_stale)
+            ):
                 self.auth_failed = True
                 self.last_status_code = 401
-                self.last_error = f"HTTP 401: {text2[:200]}"
+                self.last_401_body = text2 or ""
+                self.last_401_detail = detail_2
+                self.last_error = f"HTTP 401: {text2[:400]}"
                 self._sync_state_to_shared(auth_failed=True)
                 return 401, text2
             if next_ch:
@@ -935,7 +997,9 @@ class HikvisionAdapter(DeviceAdapter):
 
         self.auth_failed = True
         self.last_status_code = 401
-        self.last_error = f"HTTP 401: {last_text[:200]}"
+        self.last_401_body = last_text or ""
+        self.last_401_detail = parse_hikvision_auth_error_detail(self.last_401_body)
+        self.last_error = f"HTTP 401: {last_text[:400]}"
         self._sync_state_to_shared(auth_failed=True)
         return 401, last_text
 
@@ -1014,7 +1078,14 @@ class HikvisionAdapter(DeviceAdapter):
                 auth_obj = self._get_digest_auth(fresh=not allow_auth_retry)
                 used_cached_digest = bool(getattr(auth_obj, "_last_challenge", None))
                 resp = await send(client, auth_obj)
+                self._note_response_server_header(resp.headers.get("server"))
                 if resp.status_code != 401:
+                    if self._no_preemptive_digest:
+                        self._clear_digest_auth()
+                    else:
+                        st_ok = self._get_shared_state()
+                        if st_ok is not None:
+                            st_ok.digest_auth_last_used_mono = time.monotonic()
                     return resp
                 if not allow_auth_retry:
                     self._clear_digest_auth()
@@ -1046,7 +1117,14 @@ class HikvisionAdapter(DeviceAdapter):
                             self.host, self.port, self.use_https, default_timeout=self.timeout
                         )
                     resp = await send(active_client, self._get_digest_auth(fresh=True))
+                    self._note_response_server_header(resp.headers.get("server"))
                     if resp.status_code != 401:
+                        if self._no_preemptive_digest:
+                            self._clear_digest_auth()
+                        else:
+                            st_ok = self._get_shared_state()
+                            if st_ok is not None:
+                                st_ok.digest_auth_last_used_mono = time.monotonic()
                         return resp
                     retry_detail = parse_hikvision_auth_error_detail(resp.text)
                     if retry_detail.get("is_locked") or retry_detail.get("retry_login_time") is not None:
@@ -1082,7 +1160,7 @@ class HikvisionAdapter(DeviceAdapter):
                     self.last_status_code = 401
                     self.last_401_body = r.text or ""
                     self.last_401_detail = parse_hikvision_auth_error_detail(self.last_401_body)
-                    self.last_error = f"HTTP 401: {r.text[:200]}"
+                    self.last_error = f"HTTP 401: {r.text[:400]}"
                     self._sync_state_to_shared(auth_failed=True)
                     logger.warning(
                         "ISAPI HTTP 401 on %s %s %s (detail=%s)",
@@ -1111,7 +1189,9 @@ class HikvisionAdapter(DeviceAdapter):
                     if r.status_code == 401:
                         self.auth_failed = True
                         self.last_status_code = 401
-                        self.last_error = f"HTTP 401: {r.text[:200]}"
+                        self.last_401_body = r.text or ""
+                        self.last_401_detail = parse_hikvision_auth_error_detail(self.last_401_body)
+                        self.last_error = f"HTTP 401: {r.text[:400]}"
                         self._sync_state_to_shared(auth_failed=True)
                         return 401, r.text
                 self.last_status_code = r.status_code

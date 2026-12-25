@@ -15,6 +15,8 @@ from app.adapters.device_connection_manager import (
     PRIORITY_INTERACTIVE,
     credential_fingerprint,
     device_connection_manager,
+    is_goahead_webs_server,
+    is_no_preemptive_digest_model,
 )
 from app.adapters.hikvision_adapter import (
     format_hikvision_auth_error,
@@ -574,6 +576,16 @@ class AlertStreamManager:
                             device_info["host"], device_info["port"], priority=PRIORITY_INTERACTIVE
                         ):
                             resp = await stream_cm.__aenter__()
+                            # AlertStream negotiated a fresh server nonce which may have evicted any
+                            # older cached DigestAuth nonce in DeviceRuntimeState -> purge it cleanly.
+                            device_connection_manager.clear_auth_cache(
+                                device_info["host"], device_info["port"], device_info["use_https"]
+                            )
+                            srv_hdr = resp.headers.get("server", "") if hasattr(resp, "headers") else ""
+                            if is_goahead_webs_server(srv_hdr):
+                                device_connection_manager.get_state(
+                                    device_info["host"], device_info["port"], device_info["use_https"]
+                                ).mark_server_fingerprint(server_header=srv_hdr)
                         try:
                             if resp.status_code == 401:
                                 err_body_401 = b""
@@ -710,6 +722,11 @@ class AlertStreamManager:
                                     st["last_error"] = detail
                                     raise RuntimeError(detail)
                             else:
+                                resp_ct = (resp.headers.get("content-type", "") or "").lower()
+                                resp_cl = resp.headers.get("content-length")
+                                is_finite_non_multipart = bool(resp_cl is not None and "multipart" not in resp_ct)
+                                stream_started_mono = time.monotonic()
+                                events_in_session = 0
                                 has_connected_once = True
                                 stale_retry_used = False
                                 device_connection_manager.mark_authenticated(
@@ -720,19 +737,18 @@ class AlertStreamManager:
                                     password=device_info["password"],
                                 )
                                 prev_reconnects = int(st.get("reconnects") or 0)
-                                st["state"] = "connected"
-                                st["mode"] = "alert_stream"
-                                st["fast_poll_interval"] = None
-                                st["last_error"] = None
-                                st["sub_status_code"] = None
-                                st["next_retry_seconds"] = None
-                                backoff = 3.0
-                                slot_busy_backoff = SLOT_BUSY_RETRY_MIN_SECONDS
+                                if not is_finite_non_multipart:
+                                    st["state"] = "connected"
+                                    st["mode"] = "alert_stream"
+                                    st["fast_poll_interval"] = None
+                                    st["last_error"] = None
+                                    st["sub_status_code"] = None
+                                    st["next_retry_seconds"] = None
                                 self._last_activity_mono[device_id] = time.monotonic()
                                 device_connection_manager.record_success(
                                     device_info["host"], device_info["port"], device_info["use_https"]
                                 )
-                                if prev_reconnects > 0:
+                                if prev_reconnects > 0 and not is_finite_non_multipart:
                                     # Trigger immediate reconciliation poll on reconnect to catch missed events
                                     self._needs_reconcile_device_ids.add(device_id)
                                 boundary = _extract_boundary(resp.headers.get("content-type", ""))
@@ -754,8 +770,41 @@ class AlertStreamManager:
                                         for item in parsed:
                                             inserted = await self._ingest_stream_event(device_id, item)
                                             if inserted:
+                                                events_in_session += 1
                                                 st["events_received"] = int(st.get("events_received") or 0) + 1
                                                 st["last_event_at"] = datetime.now(timezone.utc).isoformat()
+
+                                stream_elapsed = time.monotonic() - stream_started_mono
+                                if not stop_event.is_set():
+                                    if is_finite_non_multipart or ("multipart" not in resp_ct and events_in_session == 0 and stream_elapsed < 5.0):
+                                        # GoAhead webs (DS-K1A802AMF-B) returns HTTP 200 Content-Length: 40
+                                        # (<?xml version="1.0" encoding="UTF-8"?>) and closes immediately when
+                                        # the single alertStream slot is already held. Switch to Fast-Poll +
+                                        # exponential backoff instead of hammering reconnects every 3s.
+                                        st["state"] = "slot_busy"
+                                        st["mode"] = "fast_poll"
+                                        st["fast_poll_interval"] = FAST_POLL_INTERVAL_SECONDS
+                                        st["sub_status_code"] = "streamBusyEmpty200"
+                                        st["last_error"] = SLOT_BUSY_FRIENDLY_MESSAGE
+                                        st["reconnects"] = int(st.get("reconnects") or 0) + 1
+                                        wait_seconds = slot_busy_backoff
+                                        st["next_retry_seconds"] = int(wait_seconds)
+                                        slot_busy_backoff = min(slot_busy_backoff * 2.0, SLOT_BUSY_RETRY_MAX_SECONDS)
+                                        logger.info(
+                                            "AlertStream %s (%s) returned finite non-multipart HTTP 200 (%s, %.2fs) — "
+                                            "switching to Fast-Poll %ds and backing off %.0fs",
+                                            device_name,
+                                            device_info["host"],
+                                            resp_ct or "unknown",
+                                            stream_elapsed,
+                                            FAST_POLL_INTERVAL_SECONDS,
+                                            wait_seconds,
+                                        )
+                                    else:
+                                        slot_busy_backoff = SLOT_BUSY_RETRY_MIN_SECONDS
+                                        if events_in_session > 0 or stream_elapsed >= 10.0:
+                                            backoff = 3.0
+                                        st["reconnects"] = int(st.get("reconnects") or 0) + 1
                         finally:
                             await stream_cm.__aexit__(None, None, None)
                 finally:
@@ -791,11 +840,21 @@ class AlertStreamManager:
                 select(Device).where(Device.is_active.is_(True)).order_by(Device.name)
             )).scalars().all())
 
-        eligible = [d for d in all_active if (d.status or "").lower() != "auth_error"]
+        eligible = [
+            d for d in all_active
+            if (d.status or "").lower() != "auth_error"
+            and not is_no_preemptive_digest_model(d.model)
+        ]
+        poller_only_devices = [
+            d for d in all_active
+            if (d.status or "").lower() != "auth_error"
+            and is_no_preemptive_digest_model(d.model)
+        ]
         auth_err_ids = {d.id for d in all_active if (d.status or "").lower() == "auth_error"}
+        poller_only_ids = {d.id for d in poller_only_devices}
         eligible_ids = {d.id for d in eligible}
 
-        # Cancel removed/deactivated/auth_error devices
+        # Cancel removed/deactivated/auth_error/poller-only devices
         for did in list(self._tasks.keys()):
             if did not in eligible_ids:
                 task = self._tasks.pop(did)
@@ -804,8 +863,31 @@ class AlertStreamManager:
                     task.cancel()
                 if did in auth_err_ids and did in self._status:
                     self._status[did]["state"] = "auth_error"
-                else:
+                elif did not in poller_only_ids:
                     self._status.pop(did, None)
+
+        # DS-K1A802AMF-B (GoAhead webs): skip persistent alertStream (sends 0 heartbeats, holds
+        # scarce webs worker slots, drops Keep-Alive to 8s, and forces 300s nonce-evicting reconnects);
+        # rely cleanly on stateless Poller 60s instead.
+        for d in poller_only_devices:
+            self._status[d.id] = {
+                "device_id": d.id,
+                "device_name": d.name,
+                "host": d.host,
+                "state": "unsupported",
+                "mode": "poller",
+                "fast_poll_interval": None,
+                "events_received": int((self._status.get(d.id) or {}).get("events_received") or 0),
+                "last_event_at": (self._status.get(d.id) or {}).get("last_event_at"),
+                "last_fast_poll_at": None,
+                "last_error": (
+                    f"{d.model} (GoAhead webs): dùng Poller 60s ổn định, tránh giữ khe alertStream / "
+                    "xoay nonce gây khóa 401"
+                ),
+                "sub_status_code": "websPollerOnly",
+                "next_retry_seconds": None,
+                "reconnects": 0,
+            }
 
         # Start missing, finished, or credential-changed tasks (only for non-auth_error active devices, 1 stream per IP:port)
         seen_endpoints: set[tuple[str, int]] = set()

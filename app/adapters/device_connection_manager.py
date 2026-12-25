@@ -32,12 +32,25 @@ DEVICE_MAX_CONNECTIONS = 2
 DEVICE_MAX_KEEPALIVE_CONNECTIONS = 1
 DEVICE_KEEPALIVE_EXPIRY_SECONDS = 45.0
 
+# Max idle lifetime (seconds) for cached DigestAuth on non-uIP/0.9 devices so a 300s-idle
+# reconcile poll never sends a preemptive expired Authorization: Digest header.
+DIGEST_AUTH_IDLE_MAX_SECONDS = 50.0
+
+# Hardware families (e.g. DS-K1A802AMF-B running GoAhead `Server: webs` V1.4.0) that evict
+# older Digest nonces quickly and IMMEDIATELY trigger 30-minute hardware lockout
+# (`lockStatus=lock, unlockTime=1800, retryLoginTime=0`) on a SINGLE preemptive stale nonce.
+# For these devices we NEVER reuse cached DigestAuth / Authorization headers across requests;
+# every request performs a clean RFC 2617 unauthenticated challenge -> fresh Digest -> 200 OK
+# on the pooled Keep-Alive TCP socket.
+NO_PREEMPTIVE_DIGEST_MODEL_PREFIXES: tuple[str, ...] = ("DS-K1A802",)
+
 # Safe cooldown schedule (seconds) for credentials that previously authenticated HTTP 200 OK.
 # Only 1 single read-only probe is permitted per cooldown window (6m -> 10m -> 15m), so it can
 # NEVER hit Hikvision's 5-consecutive-failures 30-minute lockout while still self-healing after
 # transient GoAhead webs session/nonce glitches or external hardware unlocks.
 VERIFIED_AUTH_COOLDOWN_SCHEDULE: tuple[float, ...] = (360.0, 600.0, 900.0)
 MAX_AUTH_COOLDOWN_SECONDS = 2100.0
+MIN_HARDWARE_UNLOCK_COOLDOWN_SECONDS = 60.0
 
 # Shared capability cache TTL (30 minutes)
 CAPS_CACHE_TTL_SECONDS = 1800.0
@@ -45,6 +58,17 @@ CAPS_CACHE_TTL_SECONDS = 1800.0
 # Priority levels for the per-device request gate (lower value = higher priority)
 PRIORITY_INTERACTIVE = 0
 PRIORITY_BACKGROUND = 1
+
+
+def is_no_preemptive_digest_model(model: str | None) -> bool:
+    """Return True for Hikvision models (e.g. DS-K1A802AMF-B) that lock on stale preemptive nonces."""
+    m = (model or "").strip().upper()
+    return bool(m and any(m.startswith(prefix) for prefix in NO_PREEMPTIVE_DIGEST_MODEL_PREFIXES))
+
+
+def is_goahead_webs_server(server_header: str | None) -> bool:
+    """Return True when HTTP response identifies GoAhead `Server: webs`."""
+    return (server_header or "").strip().lower() == "webs"
 
 
 def endpoint_key(host: str, port: int = 80, use_https: bool = False) -> tuple[str, str, int]:
@@ -67,10 +91,14 @@ class DeviceRuntimeState:
 
     cred_fp: str = ""
     verified_cred_fp: str = ""
+    persisted_lock_recovery_fp: str = ""
     digest_auth: httpx.DigestAuth | None = None
+    digest_auth_last_used_mono: float | None = None
     cached_challenge: dict[str, str] | None = None
     digest_nc: int = 0
     has_authenticated_ok: bool = False
+    no_preemptive_digest: bool = False
+    server_header: str = ""
     prefer_single_write: bool = False
     caps_cache: dict[str, tuple[float, dict[str, Any]]] = field(default_factory=dict)
     preferred_event_major: int | None = None
@@ -86,7 +114,9 @@ class DeviceRuntimeState:
         if fp != self.cred_fp:
             self.cred_fp = fp
             self.verified_cred_fp = ""
+            self.persisted_lock_recovery_fp = ""
             self.digest_auth = None
+            self.digest_auth_last_used_mono = None
             self.cached_challenge = None
             self.digest_nc = 0
             self.has_authenticated_ok = False
@@ -96,14 +126,52 @@ class DeviceRuntimeState:
             self.preferred_event_major = None
             self.acs_work_status_xml_only = False
 
-    def get_or_create_digest_auth(self, username: str, password: str) -> httpx.DigestAuth:
+    def mark_server_fingerprint(
+        self,
+        *,
+        model: str | None = None,
+        server_header: str | None = None,
+    ) -> bool:
+        """Record detected model / HTTP Server header and disable preemptive Digest if GoAhead webs."""
+        if server_header:
+            self.server_header = server_header.strip()
+        if is_no_preemptive_digest_model(model) or is_goahead_webs_server(server_header):
+            self.no_preemptive_digest = True
+            self.clear_auth_cache()
+            return True
+        return self.no_preemptive_digest
+
+    def get_or_create_digest_auth(
+        self,
+        username: str,
+        password: str,
+        *,
+        allow_cached: bool = True,
+    ) -> httpx.DigestAuth:
         self.ensure_credentials(username, password)
+        if not allow_cached or self.no_preemptive_digest:
+            self.digest_auth = None
+            self.digest_auth_last_used_mono = None
+            self.cached_challenge = None
+            self.digest_nc = 0
+            return httpx.DigestAuth(username, password)
+        now = time.monotonic()
+        if (
+            self.digest_auth is not None
+            and self.digest_auth_last_used_mono is not None
+            and (now - self.digest_auth_last_used_mono) > DIGEST_AUTH_IDLE_MAX_SECONDS
+            and self.server_header.strip().lower() != "uip/0.9"
+        ):
+            self.digest_auth = None
+            self.digest_auth_last_used_mono = None
         if self.digest_auth is None:
             self.digest_auth = httpx.DigestAuth(username, password)
+        self.digest_auth_last_used_mono = now
         return self.digest_auth
 
     def clear_auth_cache(self) -> None:
         self.digest_auth = None
+        self.digest_auth_last_used_mono = None
         self.cached_challenge = None
         self.digest_nc = 0
 
@@ -323,6 +391,15 @@ class DeviceConnectionManager:
         st.last_success_mono = time.monotonic()
         st.consecutive_failures = 0
 
+    def clear_auth_cache(self, host: str, port: int = 80, use_https: bool = False) -> None:
+        """Purge cached DigestAuth nonce state for an endpoint (e.g. after AlertStream handshake)."""
+        if not (host or "").strip():
+            return
+        ek = endpoint_key(host, port, use_https)
+        st = self._states.get(ek)
+        if st is not None:
+            st.clear_auth_cache()
+
     def mark_authenticated(
         self,
         host: str,
@@ -341,6 +418,7 @@ class DeviceConnectionManager:
         st.has_authenticated_ok = True
         if st.cred_fp:
             st.verified_cred_fp = st.cred_fp
+            st.persisted_lock_recovery_fp = ""
         st.auth_cooldown_until_mono = None
         st.auth_cooldown_attempts = 0
 
@@ -370,11 +448,13 @@ class DeviceConnectionManager:
         use_https: bool = False,
         *,
         unlock_seconds: int | None = None,
+        allow_persisted_lock_recovery: bool = False,
     ) -> tuple[bool, float | None]:
-        """Record a 401 failure and arm a long safe cooldown ONLY if credentials were verified OK before.
+        """Record a 401 failure and arm a long safe cooldown ONLY if credentials were verified OK before
+        (or hardware explicitly reported lockStatus=lock on a previously-online device after restart).
 
-        Returns (was_verified_before, cooldown_seconds_or_None).
-        Unverified/new passwords NEVER arm auto-recovery cooldown (strict hard Circuit Breaker).
+        Returns (can_auto_recover, cooldown_seconds_or_None).
+        Unverified/new wrong passwords NEVER arm auto-recovery cooldown (strict hard Circuit Breaker).
         """
         if not (host or "").strip():
             return False, None
@@ -382,20 +462,31 @@ class DeviceConnectionManager:
         st.ensure_credentials(username, password)
         st.clear_auth_cache()
         st.has_authenticated_ok = False
-        if not st.verified_cred_fp or st.verified_cred_fp != st.cred_fp:
+        is_verified = bool(st.verified_cred_fp and st.verified_cred_fp == st.cred_fp)
+        can_recover = is_verified or bool(allow_persisted_lock_recovery and unlock_seconds is not None and unlock_seconds > 0)
+        if not can_recover:
             st.auth_cooldown_until_mono = None
             st.auth_cooldown_attempts = 0
             return False, None
+
+        if not is_verified and allow_persisted_lock_recovery:
+            st.persisted_lock_recovery_fp = st.cred_fp
 
         now = time.monotonic()
         # Avoid double-advancing cooldown if both AlertStream and Poller report the same 401 simultaneously
         if st.auth_cooldown_until_mono is not None and st.auth_cooldown_until_mono > now:
             return True, max(1.0, st.auth_cooldown_until_mono - now)
 
-        idx = min(st.auth_cooldown_attempts, len(VERIFIED_AUTH_COOLDOWN_SCHEDULE) - 1)
-        cooldown = float(VERIFIED_AUTH_COOLDOWN_SCHEDULE[idx])
         if unlock_seconds is not None and unlock_seconds > 0:
-            cooldown = max(cooldown, min(float(unlock_seconds) + 15.0, MAX_AUTH_COOLDOWN_SECONDS))
+            # Trust explicit hardware unlockTime (+15s safety margin, >=60s floor) so recovery
+            # fires right after hardware unlock without waiting an unnecessary extra 10-15 minutes.
+            cooldown = max(
+                MIN_HARDWARE_UNLOCK_COOLDOWN_SECONDS,
+                min(float(unlock_seconds) + 15.0, MAX_AUTH_COOLDOWN_SECONDS),
+            )
+        else:
+            idx = min(st.auth_cooldown_attempts, len(VERIFIED_AUTH_COOLDOWN_SCHEDULE) - 1)
+            cooldown = float(VERIFIED_AUTH_COOLDOWN_SCHEDULE[idx])
         st.auth_cooldown_until_mono = now + cooldown
         st.auth_cooldown_attempts += 1
         return True, cooldown
@@ -408,12 +499,15 @@ class DeviceConnectionManager:
         password: str = "",
         use_https: bool = False,
     ) -> bool:
-        """Return True ONLY when verified credentials have waited out their safe cooldown."""
-        if not self.is_credentials_verified(host, port, username, password, use_https=use_https):
+        """Return True ONLY when verified (or persisted-lockout) credentials have waited out their safe cooldown."""
+        if not (host or "").strip():
             return False
         ek = endpoint_key(host, port, use_https)
         st = self._states.get(ek)
         if st is None or st.auth_cooldown_until_mono is None:
+            return False
+        fp = credential_fingerprint(username, password)
+        if fp != st.verified_cred_fp and fp != st.persisted_lock_recovery_fp:
             return False
         return time.monotonic() >= st.auth_cooldown_until_mono
 
