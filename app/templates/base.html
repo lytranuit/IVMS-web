@@ -82,6 +82,9 @@
       <ul class="dropdown-menu dropdown-menu-end">
         <li><span class="dropdown-item-text small text-muted"><i class="bi bi-person-circle"></i> {{ user_role }}</span></li>
         <li><hr class="dropdown-divider"></li>
+        {% if user_role == 'ADMIN' %}
+        <li><a class="dropdown-item" href="/account/password"><i class="bi bi-key"></i> Đổi mật khẩu</a></li>
+        {% endif %}
         <li><a class="dropdown-item" href="/logout"><i class="bi bi-box-arrow-right"></i> Sign Out</a></li>
       </ul>
     </div>

@@ -12,7 +12,7 @@ from passlib.context import CryptContext
 
 from app.core.config import settings
 
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+pwd_context = CryptContext(schemes=["bcrypt", "bcrypt_sha256"], deprecated="auto")
 
 ENC_PREFIX = "enc:"
 
@@ -23,6 +23,10 @@ def hash_password(password: str) -> str:
 
 def verify_password(plain: str, hashed: str) -> bool:
     return pwd_context.verify(plain, hashed)
+
+
+def password_version(hashed: str) -> str:
+    return hmac.new(settings.secret_key.encode(), b"session:" + hashed.encode(), hashlib.sha256).hexdigest()
 
 
 def create_access_token(data: dict) -> str:

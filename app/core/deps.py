@@ -3,7 +3,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.security import decode_access_token
+from app.core.security import decode_access_token, password_version, pwd_context
 from app.models.user import User
 from app.services import api_key_service
 
@@ -34,6 +34,12 @@ async def _resolve_user(token: str | None, db: AsyncSession) -> User:
     user = result.scalar_one_or_none()
     if user is None or not user.is_active:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found or inactive")
+    # Pre-upgrade JWTs are valid only until the first password change.
+    version = payload.get("pwd")
+    if version != password_version(user.password_hash) and not (
+        version is None and pwd_context.identify(user.password_hash) == "bcrypt"
+    ):
+        raise HTTPException(status_code=401, detail="Phiên đã hết hạn. Vui lòng đăng nhập lại.")
     return user
 
 

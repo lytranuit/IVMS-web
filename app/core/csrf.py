@@ -48,9 +48,13 @@ async def require_csrf(request: Request) -> None:
         return
     if not request.cookies.get("access_token"):
         return
+    require_cookie_csrf(request)
+
+
+def require_cookie_csrf(request: Request) -> None:
     cookie_token = request.cookies.get("csrf_token") or ""
     header_token = request.headers.get("X-CSRF-Token") or request.headers.get("x-csrf-token") or ""
-    if not cookie_token or not header_token or not hmac.compare_digest(cookie_token, header_token):
+    if not cookie_token or not hmac.compare_digest(cookie_token.encode(), header_token.encode()):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Invalid or missing CSRF token",

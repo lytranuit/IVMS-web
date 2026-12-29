@@ -9,12 +9,12 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.core.csrf import require_csrf
+from app.core.csrf import require_cookie_csrf, require_csrf
+from starlette.concurrency import run_in_threadpool
 from app.core.database import get_db
 from app.core.deps import get_current_user, get_current_user_from_cookie
 from app.core.security import (
-    create_access_token,
-    decode_access_token,
+    verify_password,
     detect_image_extension,
     login_rate_limiter,
 )
@@ -87,6 +87,52 @@ async def login_submit(request: Request, db: AsyncSession = Depends(get_db)):
         secure=bool(settings.cookie_secure or is_https),
     )
     return resp
+
+
+@router.get("/account/password", response_class=HTMLResponse)
+async def password_page(request: Request, user: User = Depends(get_current_user_from_cookie)):
+    _require_admin_page(user)
+    return templates.TemplateResponse(
+        request, "auth/password.html", {"user_role": user.role, "username": user.username},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.post("/account/password", dependencies=[Depends(require_cookie_csrf)])
+async def change_password(
+    request: Request, user: User = Depends(get_current_user_from_cookie),
+    db: AsyncSession = Depends(get_db),
+):
+    _require_admin_page(user)
+    form = await request.form()
+    current, new, confirm = (form.get(k) for k in ("current_password", "new_password", "confirm_password"))
+    if not all(isinstance(v, str) and v for v in (current, new, confirm)):
+        raise HTTPException(400, "Vui lòng nhập đủ ba trường mật khẩu.")
+    if new != confirm:
+        raise HTTPException(400, "Xác nhận mật khẩu mới không khớp.")
+    if not 15 <= len(new) <= 128 or new.isspace() or "\x00" in new:
+        raise HTTPException(400, "Dùng từ 15 đến 128 ký tự, không chỉ gồm khoảng trắng.")
+    ip = request.client.host if request.client else "unknown"
+    key = f"password:{user.id}:{ip}"
+    limited, delay = login_rate_limiter.is_limited(key)
+    if limited:
+        raise HTTPException(429, f"Thử lại sau {delay} giây.")
+    if len(current) > 4096 or "\x00" in current or not await run_in_threadpool(
+        verify_password, current, user.password_hash
+    ):
+        login_rate_limiter.record_failure(key)
+        raise HTTPException(400, "Mật khẩu hiện tại không đúng.")
+    if new == current or await run_in_threadpool(verify_password, new, user.password_hash):
+        raise HTTPException(400, "Mật khẩu mới phải khác mật khẩu hiện tại.")
+    if not await auth_service.change_password(db, user, new):
+        raise HTTPException(409, "Tài khoản đã thay đổi. Vui lòng đăng nhập lại.")
+    await audit_service.log(db, user.username, "PASSWORD_CHANGED", "auth", str(user.id), ip_address=ip)
+    await db.commit()
+    login_rate_limiter.reset_key(key)
+    response = HTMLResponse(status_code=204)
+    response.delete_cookie("access_token")
+    response.delete_cookie("csrf_token")
+    return response
 
 
 @router.get("/logout")
