@@ -110,8 +110,8 @@ async def change_password(
         raise HTTPException(400, "Vui lòng nhập đủ ba trường mật khẩu.")
     if new != confirm:
         raise HTTPException(400, "Xác nhận mật khẩu mới không khớp.")
-    if not 15 <= len(new) <= 128 or new.isspace() or "\x00" in new:
-        raise HTTPException(400, "Dùng từ 15 đến 128 ký tự, không chỉ gồm khoảng trắng.")
+    if not 10 <= len(new) <= 128 or new.isspace() or "\x00" in new:
+        raise HTTPException(400, "Dùng từ 10 đến 128 ký tự, không chỉ gồm khoảng trắng.")
     ip = request.client.host if request.client else "unknown"
     key = f"password:{user.id}:{ip}"
     limited, delay = login_rate_limiter.is_limited(key)

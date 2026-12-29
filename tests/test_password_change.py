@@ -1,4 +1,5 @@
 import httpx
+import pytest
 from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -11,13 +12,15 @@ from app.models.user import User
 from app.services.auth_service import bootstrap_admin
 
 
-async def test_password_change(tmp_path, monkeypatch):
+@pytest.mark.parametrize("length", [10, 128])
+async def test_password_change(tmp_path, monkeypatch, length):
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path.as_posix()}/test.db")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
-    old = "old test passphrase"
-    new = "mật khẩu thử nghiệm mới"
+    old = "old-pass" if length == 10 else "old test passphrase"
+    new = "TestPass9!" + "x" * (length - 10)
+    assert len(new) == length
     async with sessions.begin() as db:
         for name, role in [("admin", "ADMIN"), ("viewer", "VIEWER")]:
             db.add(User(username=name, role=role, password_hash=hash_password(old)))
@@ -50,7 +53,8 @@ async def test_password_change(tmp_path, monkeypatch):
             assert (await client.post(path, headers=extra, data=data)).status_code == 403
         for invalid in [
             dict(current_password="wrong"), dict(confirm_password="different"),
-            dict(new_password="short", confirm_password="short"),
+            dict(new_password="a" * 9, confirm_password="a" * 9),
+            dict(new_password="b" * 129, confirm_password="b" * 129),
             dict(new_password=old, confirm_password=old),
         ]:
             response = await client.post(path, headers=headers, data=data | invalid)
