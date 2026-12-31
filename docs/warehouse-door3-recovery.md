@@ -2,7 +2,7 @@
 
 ## Phạm vi
 
-Chỉ xử lý A.MF2.F1.8, DS-K2604T, 192.168.40.28, cửa 3 R.MF2.F1.27.
+Chỉ xử lý A.MF2.F1.8, DS-K2604T, IP theo danh m?c, cửa 3 R.MF2.F1.27.
 Đối chiếu sê-ri theo danh mục production trước khi đọc. Dùng giờ Việt Nam UTC+07,
 khoảng từ 00:00 ngày 21/12/2026 đến mốc chốt được duyệt, không gồm mốc cuối.
 Tách phần trước và sau 10:41:59 ngày 22/12 để duyệt đúng khoảng.
@@ -15,7 +15,7 @@ Tách phần trước và sau 10:41:59 ngày 22/12 để duyệt đúng khoảng
 2. Đọc Person trên production. Xác minh duy nhất mã gốc hoặc biến thể có số 0
    đầu, trạng thái active, hiệu lực tại lúc quét và tư cách theo lịch sử nhân sự.
    Nếu thiếu lịch sử, mã mơ hồ hoặc không khớp thì chuyển kiểm tra riêng.
-3. Đọc khóa ID và datetime từ NHANSU.dbo.a_hik và từ access_events trên mọi
+3. Đọc khóa ID và datetime từ b?ng SQL ??ch và từ access_events trên mọi
    thiết bị. Dùng cùng cách chuẩn hóa Person, cùng giây địa phương. Tách serialNo
    của bộ đích từ event_id. Tra thêm theo tên máy nếu device_id từng thay đổi.
 4. Gọi tools.preview_warehouse_events.preview trong bộ nhớ với các tập trên.

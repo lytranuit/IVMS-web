@@ -7,14 +7,14 @@ from datetime import datetime, timedelta, timezone
 VN = timezone(timedelta(hours=7))
 
 
-def preview(device, events, *, start, end, eligible, sql_keys, web_keys, web_serials):
+def preview(device, events, *, expected_host, start, end, eligible, sql_keys, web_keys, web_serials):
     """Return counts only. Keys are (canonical Person ID, aware VN second).
 
     eligible(raw_id, time) must return a unique, active, valid Person ID or None.
     sql_keys and web_keys cover ALL sources, not just this door.
     """
     if (device.name, device.host, device.model) != (
-        "A.MF2.F1.8", "192.168.40.28", "DS-K2604T"
+        "A.MF2.F1.8", expected_host, "DS-K2604T"
     ):
         raise ValueError("Unexpected device")
     if start.tzinfo is None or end.tzinfo is None or start >= end:
