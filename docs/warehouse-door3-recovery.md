@@ -25,6 +25,44 @@ Tách phần trước và sau 10:41:59 ngày 22/12 để duyệt đúng khoảng
 
 ## Điều kiện áp dụng
 
+### Cập nhật trên máy chủ bằng PowerShell
+
+Chỉ thao tác tại thư mục cài đặt thực trên máy chủ đã xác minh chạy bằng
+start-native.ps1. Kiểm tra git remote get-url origin trỏ tới lytranuit/IVMS-web,
+nhánh main sạch và PID trong logs/server.pid thuộc đúng tiến trình uvicorn hoặc
+tiến trình cha quản lý nó. Nếu dùng dịch vụ khác thì dùng quy trình của dịch vụ đó.
+Script dừng có thể buộc tắt tiến trình sau khi chờ. Không chạy khi chưa có
+cửa sổ bảo trì, bản sao lưu và phê duyệt tác động nhận tự động các cửa khác.
+
+```powershell
+$old = git rev-parse HEAD
+$fix = 'ddfc0d7c4abbbee014a7672a9e63c285c5439cd0'
+if ((git branch --show-current) -ne 'main' -or (git status --porcelain)) { throw 'Check branch and changes' }
+git fetch origin main
+if ($LASTEXITCODE -ne 0 -or (git rev-parse FETCH_HEAD) -ne $fix) { throw 'Review remote revision' }
+if ($old -ne (git rev-parse "$fix^")) { throw 'Review intervening changes' }
+git diff --stat $old $fix
+Get-Content .\logs\server.pid
+Get-NetTCPConnection -LocalPort 8000 -State Listen
+```
+
+Ghi lại $old ngoài phiên PowerShell. Sau khi kiểm tra thủ công các điều kiện trên,
+chạy tiếp trong cùng phiên, dừng nếu có lỗi.
+
+```powershell
+& .\stop-native.ps1
+if (Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue) { throw 'Listener still active' }
+git merge --ff-only $fix
+if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD) -ne $fix) { throw 'Verify deployment' }
+& .\start-native.ps1
+Get-Content .\logs\server.out.log -Tail 30
+```
+
+Kiểm tra Health, Events và SQL theo mục cuối. Để lùi phiên bản khi cần,
+xác nhận thư mục sạch, dừng đúng tiến trình như trên, chạy
+`git switch --detach $old`, kiểm tra HEAD rồi chạy `.\start-native.ps1`.
+Ghi nhận trạng thái detached và chỉ quay lại main khi đã duyệt triển khai lại.
+
 Không dùng nút Sync hay API sync theo thiết bị vì bao gồm cửa 2. Bộ đọc mới
 dùng chung cho AlertStream và polling. Khi triển khai, luồng tự động có thể
 ghi tiếp các cửa khác, kể cả khi poller tự đọc bù sau khởi động. Khi chưa được
