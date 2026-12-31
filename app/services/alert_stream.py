@@ -11,6 +11,7 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.adapters.event_json import load_event_json
 from app.adapters.device_connection_manager import (
     PRIORITY_INTERACTIVE,
     credential_fingerprint,
@@ -187,7 +188,7 @@ def _parse_single_part(raw_part: bytes, part_content_type: str = "") -> dict[str
         return None
     if text.startswith("{"):
         try:
-            obj = json.loads(text)
+            obj = load_event_json(text)
         except Exception:
             return None
         return _normalize_alert_dict(obj)
@@ -202,7 +203,7 @@ def _parse_single_part(raw_part: bytes, part_content_type: str = "") -> dict[str
     json_idx = text.find("{")
     if json_idx >= 0:
         try:
-            obj = json.loads(text[json_idx:])
+            obj = load_event_json(text[json_idx:])
             return _normalize_alert_dict(obj)
         except Exception:
             return None

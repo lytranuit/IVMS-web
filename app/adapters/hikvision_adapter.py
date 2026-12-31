@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from app.adapters.base import DeviceAdapter, DeviceEvent
+from app.adapters.event_json import load_event_json
 from app.adapters.device_connection_manager import (
     PRIORITY_INTERACTIVE,
     device_connection_manager,
@@ -3299,7 +3300,7 @@ class HikvisionAdapter(DeviceAdapter):
                     self.last_error = f"HTTP {status}: {text[:120]}"
                     logger.warning("Fetch events %s: HTTP %s - %s", self.host, status, text[:200])
                     break
-                data = self._safe_json(text) or {}
+                data = load_event_json(text)
                 search = data.get("AcsEvent", data)
                 page = search.get("InfoList", []) or []
                 if isinstance(page, dict):
@@ -3354,7 +3355,7 @@ class HikvisionAdapter(DeviceAdapter):
             )
             if status != 200:
                 return events
-            data = self._safe_json(text) or {}
+            data = load_event_json(text)
             total = int(data.get("AcsEvent", {}).get("totalMatches", 0) or 0)
             position = max(0, total - page_size)
             while position < total:
@@ -3369,7 +3370,7 @@ class HikvisionAdapter(DeviceAdapter):
                 )
                 if status != 200:
                     break
-                page_data = self._safe_json(text) or {}
+                page_data = load_event_json(text)
                 search = page_data.get("AcsEvent", page_data)
                 info_list = search.get("InfoList", []) or []
                 if isinstance(info_list, dict):
