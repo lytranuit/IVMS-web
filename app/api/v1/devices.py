@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.csrf import require_csrf
@@ -41,7 +41,7 @@ class DoorRenameIn(BaseModel):
 
 
 class SyncEventsIn(BaseModel):
-    hours: float = 24
+    hours: float = Field(default=24, ge=0.1, le=744, allow_inf_nan=False)
 
 
 def _ip(request: Request) -> str | None:
@@ -352,7 +352,7 @@ async def sync_device_events_api(
     device = await device_service.get_device(db, device_id)
     if device is None:
         raise HTTPException(status_code=404, detail="Device not found")
-    hours = max(0.1, min(float(body.hours or 24), 168.0))
+    hours = body.hours
     result = await event_service.sync_device_events(db, device, hours=hours)
     await audit_service.log(db, current_user.username, "DEVICE_SYNC_EVENTS", "device", str(device_id),
                             f"{device.name}: synced={result.get('synced')} skipped={result.get('skipped')}",
