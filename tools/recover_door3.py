@@ -28,12 +28,12 @@ from app.models.person import Person
 from app.services import audit_service, event_service as events, sql_server_service as sql
 
 VN = timezone(timedelta(hours=7))
-START = datetime(2026, 12, 21, tzinfo=VN)
+START = datetime(2026, 12, 1, tzinfo=VN)
 END = datetime(2027, 1, 1, tzinfo=VN)
 NAME = "A.MF2.F1.8"
 DOOR = "R.MF2.F1.27"
 MODEL = "DS-K2604T"
-FIX = "ddfc0d7c4abbbee014a7672a9e63c285c5439cd0"
+FIX = "b979165e76bcb4da6e10eec3a3fb353fba3508dc"
 
 
 class Stop(Exception):
@@ -70,13 +70,22 @@ def fetch(device):
 
         check(field("System/deviceInfo", "serialNumber") == device.serial, "Serial mismatch")
         check(field("AccessControl/Door/param/3", "doorName") == DOOR, "Door mismatch")
+        return read_month(request)
+
+
+def read_month(request):
+    rows = []
+    serials = set()
+    for day in range((END - START).days):
+        start = START + timedelta(days=day)
+        stop = start + timedelta(days=1)
         sid = uuid.uuid4().hex
-        rows = []
+        position = 0
         total = None
         for _ in range(1000):
-            cond = dict(searchID=sid, searchResultPosition=len(rows), maxResults=30,
-                        major=5, minor=38, startTime=START.isoformat(),
-                        endTime=(END - timedelta(seconds=1)).isoformat())
+            cond = dict(searchID=sid, searchResultPosition=position, maxResults=30,
+                        major=5, minor=38, startTime=start.isoformat(),
+                        endTime=(stop - timedelta(seconds=1)).isoformat())
             result = load_event_json(request("AccessControl/AcsEvent?format=json",
                                              {"AcsEventCond": cond}))["AcsEvent"]
             if total is None:
@@ -84,13 +93,32 @@ def fetch(device):
             page = result.get("InfoList", [])
             check(isinstance(page, list) and len(page) == int(result["numOfMatches"])
                   and total == int(result["totalMatches"]), "Unstable result")
+            for row in page:
+                stamp = datetime.fromisoformat(row["time"])
+                serial = int(row["serialNo"])
+                check(stamp.utcoffset() == timedelta(hours=7) and start <= stamp < stop
+                      and (row.get("major"), row.get("minor")) == (5, 38)
+                      and serial > 0 and serial not in serials,
+                      "Out-of-window or repeated event")
+                serials.add(serial)
             rows.extend(page)
-            if len(rows) == total:
-                check(total > 0, "No source history. Verify retention.")
-                return rows
-            check(page and len(rows) < total, "Incomplete page")
+            position += len(page)
             time.sleep(0.15)
-        raise Stop("Page limit")
+            if position == total:
+                break
+            check(page and position < total, "Incomplete page")
+        else:
+            raise Stop("Page limit")
+    check(rows, "No source history. Verify retention.")
+    return rows
+
+
+def coverage(rows):
+    daily = Counter(datetime.fromisoformat(row["time"]).day for row in rows)
+    return {"first": min(row["time"] for row in rows),
+            "last": max(row["time"] for row in rows),
+            "empty_days_controller": [d for d in range(1, 32) if not daily[d]],
+            "controller_rows": len(rows)}
 
 
 class Target:
@@ -268,6 +296,7 @@ async def run(args):
             cfg = (await db.scalars(select(sql.ThirdPartyDbConfig))).one()
             target = Target(cfg, args.sql_host, args.sql_database, args.sql_table)
             rows = fetch(device)
+            print(json.dumps(coverage(rows)), flush=True)
             pending, counts, token = await plan(db, device, rows, target)
             print(json.dumps(dict(counts=counts, plan=token), sort_keys=True), flush=True)
             if not args.apply or not pending:

@@ -60,7 +60,7 @@ async def test_plan_apply_replay(db, monkeypatch):
     d, p = await seed(db, monkeypatch)
     sql = FakeSQL()
     rows = [row(), row(2), row(3, door=2, hour=10), row(4, minor=39), row(5, minor=21),
-            row(6, emp="999"), row(7, hour=-1), row(8, hour=264)]
+            row(6, emp="999"), row(7, hour=-1), row(8, hour=744)]
     pending, counts, token = await r.plan(db, d, rows, sql)
     assert counts == dict(door3_raw=3, duplicate=1, review_identity=1, candidate=1)
     assert not sql.pushed
@@ -194,3 +194,38 @@ async def test_change_after_preview_blocks_push(db, monkeypatch):
         await r.apply(db, d, pending, target, token)
     assert not target.pushed
     await db.rollback()
+
+
+def test_month_pages_and_boundaries(monkeypatch):
+    monkeypatch.setattr(r.time, "sleep", lambda _: None)
+    calls = []
+
+    def request(path, body):
+        q = body["AcsEventCond"]
+        start = r.datetime.fromisoformat(q["startTime"])
+        assert start.hour == 0 and start.month == 12 and start.year == 2026
+        assert start.utcoffset() == timedelta(hours=7)
+        assert r.datetime.fromisoformat(q["endTime"]) == start + timedelta(days=1, seconds=-1)
+        calls.append((start.day, q["searchID"], q["searchResultPosition"]))
+        items = []
+        if start.day in (1, 31):
+            index = q["searchResultPosition"]
+            items = [dict(row(start.day * 10 + index), time=q["startTime"] if index == 0 else q["endTime"])]
+        data = dict(totalMatches=2 if items else 0, numOfMatches=len(items), InfoList=items)
+        return json.dumps({"AcsEvent": data}).replace("}]", ",}]")
+
+    rows = r.read_month(request)
+    assert len(rows) == 4 and len(calls) == 33
+    assert len({sid for _, sid, _ in calls}) == 31
+    assert rows[0]["time"] == "2026-12-01T00:00:00+07:00"
+    assert rows[-1]["time"] == "2026-12-31T23:59:59+07:00"
+    assert r.coverage(rows)["empty_days_controller"] == list(range(2, 31))
+
+
+@pytest.mark.parametrize("bad", ["empty", "duplicate", "outside"])
+def test_incomplete_month_stops(monkeypatch, bad):
+    monkeypatch.setattr(r.time, "sleep", lambda _: None)
+    items = {"empty": [], "duplicate": [row(), row()], "outside": [row(hour=24)]}[bad]
+    with pytest.raises(r.Stop):
+        r.read_month(lambda *_: json.dumps({"AcsEvent": dict(
+            totalMatches=2, numOfMatches=len(items), InfoList=items)}))

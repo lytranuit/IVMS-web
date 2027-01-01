@@ -4,7 +4,7 @@ Gói ngoại tuyến chạy trong thư mục iVMS-Web Windows đã cài đặt. 
 
 ## Phạm vi và điều kiện dừng
 
-Chỉ A.MF2.F1.8, DS-K2604T, cửa 3 R.MF2.F1.27. Cố định 00:00 ngày 21/12/2026 đến hết 31/12/2026 giờ Việt Nam. AcsEvent dùng truy vấn tìm kiếm theo bộ, major 5 minor 38. Công cụ kiểm tra sê-ri và tên cửa trực tiếp bằng tài khoản đã cấu hình, dừng nếu HTTP cuối không thành công. Không thử lại nếu có dấu hiệu khóa hay sai mật khẩu. Đọc cả bộ để nhận ra va chạm nhưng không ghi cửa khác. Không dùng tổng số cũ làm chỉ tiêu. Nếu máy đã xoay vòng lịch sử, chỉ đối soát được phần còn giữ.
+Chỉ A.MF2.F1.8, DS-K2604T, cửa 3 R.MF2.F1.27. Cố định 00:00 ngày 01/12/2026 đến hết 31/12/2026 giờ Việt Nam. Chia 31 ngày từ 00:00:00 đến 23:59:59. empty_days_controller liệt kê ngày không có lượt thành công của cả bộ. Đối chiếu thêm với SQL vì ngày trống chưa chứng minh mất lịch sử. Dừng nếu trang thiếu, serial lặp hoặc sai khoảng. AcsEvent dùng truy vấn tìm kiếm theo bộ, major 5 minor 38. Công cụ kiểm tra sê-ri và tên cửa trực tiếp bằng tài khoản đã cấu hình, dừng nếu HTTP cuối không thành công. Không thử lại nếu có dấu hiệu khóa hay sai mật khẩu. Đọc cả bộ để nhận ra va chạm nhưng không ghi cửa khác. Không dùng tổng số cũ làm chỉ tiêu. Chức năng Events > Đồng bộ từ thiết bị > Chọn tháng theo lịch ghi cho tất cả cửa của thiết bị đã chọn. Không dùng nút này để bù riêng cửa 3. Nếu máy đã xoay vòng lịch sử, chỉ đối soát được phần còn giữ.
 
 Xác minh đúng repo lytranuit/IVMS-web, múi giờ UTC+07, cấu hình SQLite và SQL (database, schema dbo, table) theo hồ sơ vận hành. Đảm bảo SQL có ràng buộc duy nhất ID + datetime và không có tác nhân ghi cạnh tranh, kể cả iVMS cũ. Kiểm tra bản sao nhất quán SQLite gồm WAL, cấu hình và điểm phục hồi SQL theo quy trình nội bộ. Lưu bản sao ngoài repo trong vùng bảo mật. Xác nhận có thể phục hồi. Không tiếp tục nếu thiếu điều kiện này.
 
@@ -16,7 +16,7 @@ PowerShell tại thư mục ứng dụng, kiểm tra thủ công remote và phi�
 
 ~~~powershell
 $old = git rev-parse HEAD
-$fix = 'ddfc0d7c4abbbee014a7672a9e63c285c5439cd0'
+$fix = 'b979165e76bcb4da6e10eec3a3fb353fba3508dc'
 git fetch origin main
 if ($LASTEXITCODE -ne 0 -or (git rev-parse FETCH_HEAD) -ne $fix) { throw 'Review remote' }
 if ((git branch --show-current) -ne 'main' -or (git status --porcelain)) { throw 'Review working tree' }
