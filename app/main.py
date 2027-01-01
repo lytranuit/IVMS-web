@@ -169,6 +169,7 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.warning("USB fingerprint bridge shutdown warning: %s", e)
     _poll_stop_event.set()
+    await sql_server_service.finish_drain()
     await alert_stream.alert_stream_manager.stop()
     poll_task.cancel()
     fast_poll_task.cancel()
