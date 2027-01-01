@@ -38,33 +38,16 @@ function Stop-ProcessGracefulThenForce([int]$ProcessId) {
     Stop-Process -Id $ProcessId -Force -ErrorAction SilentlyContinue
 }
 
-$stoppedAny = $false
-if (Test-Path $PidFile) {
-    $pidValue = (Get-Content $PidFile | Select-Object -First 1)
-    if ($pidValue -and ($pidValue -match '^\d+$')) {
-        $p = Get-Process -Id ([int]$pidValue) -ErrorAction SilentlyContinue
-        if ($p) {
-            Stop-ProcessGracefulThenForce ([int]$pidValue)
-            Write-Host "Da dung server (PID $pidValue)" -ForegroundColor Green
-            $stoppedAny = $true
-        } else {
-            Write-Host "Khong co process PID $pidValue" -ForegroundColor Yellow
-        }
-    }
-    Remove-Item $PidFile -Force -ErrorAction SilentlyContinue
-} else {
-    Write-Host "Khong tim thay logs\server.pid" -ForegroundColor Yellow
-}
-
-# Clean up any lingering listener on configured port so duplicate AlertStream slots cannot accumulate
-$listener = Get-NetTCPConnection -LocalPort $BindPort -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($listener -and $listener.OwningProcess -and $listener.OwningProcess -gt 0) {
-    $orphanPid = [int]$listener.OwningProcess
-    Stop-ProcessGracefulThenForce $orphanPid
-    Write-Host "Da dong tien trinh con giu cong $BindPort (PID $orphanPid)" -ForegroundColor Yellow
-    $stoppedAny = $true
-}
-
-if (-not $stoppedAny) {
-    Write-Host "Khong co server nao dang chay." -ForegroundColor Yellow
-}
+$ErrorActionPreference = 'Stop'
+. (Join-Path $RootDir 'native-guards.ps1')
+New-Item -ItemType Directory -Force -Path (Join-Path $RootDir 'logs') | Out-Null
+$lock = Enter-NativeLock $RootDir
+try {
+    $serverPid = Get-NativeListener $BindPort (Join-Path $RootDir 'venv\Scripts\python.exe')
+    if ($serverPid) {
+        Stop-ProcessGracefulThenForce $serverPid
+        if (Get-Process -Id $serverPid -ErrorAction SilentlyContinue) { throw 'Server still running' }
+        Write-Host "Stopped PID $serverPid"
+    } else { Write-Host 'No listener' }
+    Remove-Item -LiteralPath $PidFile -ErrorAction SilentlyContinue
+} finally { $lock.Dispose() }

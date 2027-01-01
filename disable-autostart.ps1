@@ -29,9 +29,11 @@ Write-Host "============================================================" -Foreg
 Write-Host "  iVMS-Web - Go bo tu dong khoi dong cung Windows" -ForegroundColor Cyan
 Write-Host "============================================================" -ForegroundColor Cyan
 
-$existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+. (Join-Path $PSScriptRoot 'native-guards.ps1')
+Assert-NativeAutostart $TaskName (Join-Path $PSScriptRoot 'start-native.ps1') -OnlyOwn
+$existing = Get-ScheduledTask -TaskPath '\' -TaskName $TaskName -ErrorAction SilentlyContinue
 if ($existing) {
-    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+    Unregister-ScheduledTask -TaskPath '\' -TaskName $TaskName -Confirm:$false
     Write-Host "Da go bo thanh cong Scheduled Task '$TaskName'!" -ForegroundColor Green
 } else {
     Write-Host "Khong tim thay Scheduled Task '$TaskName' (da duoc go hoac chua cai dat)." -ForegroundColor Yellow

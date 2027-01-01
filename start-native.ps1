@@ -32,22 +32,20 @@ $PidFile = Join-Path $LogDir "server.pid"
 $OutLog = Join-Path $LogDir "server.out.log"
 $ErrLog = Join-Path $LogDir "server.err.log"
 
-if (Test-Path $PidFile) {
-    $oldPid = (Get-Content $PidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
-    if ($oldPid -and (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) {
-        Write-Host "Server dang chay san (PID $oldPid): http://localhost:$BindPort" -ForegroundColor Yellow
-        exit 0
-    }
-}
-
-# Secondary idempotency guard (e.g. AtStartup + AtLogOn overlap before server.pid is written)
-$existingListener = Get-NetTCPConnection -LocalPort $BindPort -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($existingListener -and $existingListener.OwningProcess -gt 0) {
-    $existingPid = [int]$existingListener.OwningProcess
+. (Join-Path $RootDir 'native-guards.ps1')
+$lock = Enter-NativeLock $RootDir
+try {
+$existingPid = Get-NativeListener $BindPort $Python
+if ($existingPid) {
     $existingPid | Out-File -Encoding ascii $PidFile
-    Write-Host "Server dang chay san tren cong $BindPort (PID $existingPid): http://localhost:$BindPort" -ForegroundColor Yellow
+    Write-Host "Already running (PID $existingPid)"
     exit 0
 }
+
+# A previous launch may still be migrating the database before binding.
+$pending = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction Stop |
+    Where-Object { $_.ExecutablePath -eq $Python -and $_.CommandLine -match '\s-m\s+uvicorn\s+app\.main:app(\s|$)' }
+if ($pending) { throw 'Native server already starting. Check logs before retrying.' }
 
 # Sanitize TEMP / TMP so detached server never inherits an ephemeral shell temp dir
 # (e.g. acp-temp/orca) or an inaccessible systemprofile Temp when running as NT AUTHORITY\SYSTEM at boot.
@@ -118,15 +116,8 @@ if ($created.ReturnValue -ne 0) {
     Write-Host "Khong tao duoc process server (ReturnValue $($created.ReturnValue))" -ForegroundColor Red
     exit 1
 }
-$wrapperPid = [int]$created.ProcessId
-$serverPid = $wrapperPid
-for ($i = 0; $i -lt 20; $i++) {
-    Start-Sleep -Milliseconds 250
-    $child = Get-CimInstance Win32_Process -Filter "ParentProcessId=$wrapperPid" -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -like 'python*' } | Select-Object -First 1
-    if ($child) { $serverPid = [int]$child.ProcessId; break }
-}
-$url = "http://localhost:$BindPort"
+$probeHost = if ($BindHost -eq '0.0.0.0') { '127.0.0.1' } else { $BindHost }
+$url = "http://${probeHost}:$BindPort"
 $ok = $false
 for ($i = 0; $i -lt 30; $i++) {
     Start-Sleep -Seconds 1
@@ -138,8 +129,8 @@ for ($i = 0; $i -lt 30; $i++) {
 
 if ($ok) {
     # The venv python.exe is a launcher stub; record the real listening process.
-    $listener = Get-NetTCPConnection -LocalPort $BindPort -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($listener -and $listener.OwningProcess) { $serverPid = [int]$listener.OwningProcess }
+    $serverPid = Get-NativeListener $BindPort $Python
+    if (!$serverPid) { throw 'Server listener unavailable' }
     $serverPid | Out-File -Encoding ascii $PidFile
     $lanIp = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
         Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' -and $_.PrefixOrigin -ne 'WellKnown' } |
@@ -154,3 +145,4 @@ if ($ok) {
     Write-Host "Server chua phan hoi sau 30s. Xem log: $ErrLog" -ForegroundColor Red
     exit 1
 }
+} finally { $lock.Dispose() }

@@ -287,7 +287,7 @@ def test_autostart_scripts_exist_and_have_valid_configuration():
     assert 'systemprofile' in start_ps1
     assert 'Join-Path $LogDir "tmp"' in start_ps1
     assert 'Test-WritableDir' in start_ps1
-    assert 'Get-NetTCPConnection -LocalPort $BindPort -State Listen' in start_ps1
+    assert 'Get-NativeListener $BindPort $Python' in start_ps1
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="PowerShell AST parser check is Windows-only")

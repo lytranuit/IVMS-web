@@ -38,8 +38,10 @@ if (-not (Test-Path -LiteralPath $StartScript)) {
     exit 1
 }
 if (-not (Test-Path -LiteralPath $PythonExe)) {
-    Write-Host "Canh bao: Chua tim thay venv ($PythonExe). Hay tao venv truoc khi khoi dong lai may." -ForegroundColor Yellow
+    throw 'Missing venv. Install dependencies first.'
 }
+. (Join-Path $RootDir 'native-guards.ps1')
+Assert-NativeAutostart $TaskName $StartScript
 
 # Ensure logs\tmp exists so SYSTEM account has a guaranteed writable temp directory on boot
 New-Item -ItemType Directory -Force -Path (Join-Path $RootDir "logs\tmp") | Out-Null
@@ -61,6 +63,7 @@ $settings = New-ScheduledTaskSettingsSet `
     -DontStopIfGoingOnBatteries `
     -StartWhenAvailable `
     -ExecutionTimeLimit (New-TimeSpan -Seconds 0) `
+    -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) `
     -MultipleInstances IgnoreNew
 
 $actionArgs = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$StartScript`""
