@@ -492,8 +492,7 @@ async def run_poll_once():
                 logger.info("Event polling synced %d new events", total_synced)
             try:
                 from app.services import sql_server_service
-                sql_res = await sql_server_service.sync_pending_events(db, limit=1000)
-                await db.commit()
+                sql_res = await sql_server_service.sync_and_commit(db, limit=1000)
                 if sql_res.get("synced"):
                     logger.info("SQL Server retry sync pushed %d events", sql_res["synced"])
             except Exception as e:

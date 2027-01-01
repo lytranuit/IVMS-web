@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import time
+import uuid
 from datetime import datetime, timezone
 from typing import Any
 
@@ -142,6 +143,9 @@ EXIT_DIRECTIONS = {"checkout", "breakout", "overtimeout", "out", "exit"}
 ENTER_DIRECTIONS = {"checkin", "breakin", "overtimein", "in", "enter"}
 
 _sync_lock = asyncio.Lock()
+_queue_gate = asyncio.Lock()
+_drain_task: asyncio.Task | None = None
+_drain_status: dict[str, Any] | None = None
 _pending_notify_task: asyncio.Task | None = None
 
 # Module-level RAM caches to avoid Windows ODBC Registry scans and full-table COUNT(*) on /status
@@ -1278,16 +1282,117 @@ def warm_caches_in_background() -> None:
     loop.create_task(warm_caches())
 
 
+def drain_status():
+    return dict(_drain_status) if _drain_status else None
+
+
+def draining():
+    return _drain_task is not None and not _drain_task.done()
+
+
+async def sync_and_commit(db, **kwargs):
+    """Keep normal writers serialized through the commit visible to a new run."""
+    async with _queue_gate:
+        result = await sync_pending_events(db, **kwargs)
+        await db.commit()
+        return result
+
+
+def _target_settings(cfg):
+    # Compare in memory only. Never send credentials to the browser or audit.
+    return tuple(getattr(cfg, k) for k in (
+        "host", "port", "database", "username", "password_encrypted", "schema_name",
+        "table_name", "only_valid_auth", "column_mapping", "format_options",
+        "direction_default", "driver_preference", "encrypt_connection",
+    ))
+
+
+async def start_drain(db, actor: str):
+    """Snapshot actual eligible IDs, including when new events arrive backdated."""
+    global _drain_task, _drain_status
+    from app.services import audit_service, backup_service
+
+    async with _queue_gate:
+        if draining():
+            return drain_status()
+        if backup_service.is_restore_in_progress():
+            raise ValueError("Đang khôi phục dữ liệu.")
+        cfg = await get_or_create_config(db)
+        settings_snapshot = _target_settings(cfg)
+        ids = (await db.scalars(
+            select(AccessEvent.id).where(*_unsynced_filter(bool(cfg.only_valid_auth)))
+            .order_by(AccessEvent.timestamp, AccessEvent.id)
+        )).all()
+        run = dict(id=uuid.uuid4().hex, state="running" if ids else "completed",
+                   total=len(ids), processed=0, remaining=len(ids), failed=0,
+                   skipped_no_id=0, message="", started_at=datetime.now(timezone.utc).isoformat())
+        await audit_service.log(db, actor, "SQL_SERVER_SYNC_ALL", "third_party_db", "default",
+                                f"run={run['id']} total={len(ids)}")
+        await db.commit()
+        _drain_status = run
+        if ids:
+            _drain_task = asyncio.create_task(_drain(ids, settings_snapshot, run))
+        return drain_status()
+
+
+async def _drain(ids, settings_snapshot, run):
+    try:
+        for offset in range(0, len(ids), 500):
+            batch = ids[offset:offset + 500]
+            async with async_session_factory() as db:
+                cfg = await get_or_create_config(db)
+                if _target_settings(cfg) != settings_snapshot:
+                    run.update(state="stopped", message="Cấu hình SQL đã thay đổi.")
+                    return
+                res = await sync_pending_events(db, limit=500, force=True, event_ids=batch)
+                await db.commit()
+            skipped = res.get("skipped_no_id", 0)
+            done = res.get("synced", 0) + skipped
+            run["processed"] += done
+            run["remaining"] -= done
+            run["skipped_no_id"] += skipped
+            run["failed"] += res.get("failed", 0)
+            if res.get("status") != "ok" or run["failed"]:
+                message = {
+                    "skipped": "Đang khôi phục dữ liệu.",
+                    "unconfigured": "Kiểm tra cấu hình SQL Server.",
+                }.get(res.get("status"), "Lỗi đẩy SQL. Kiểm tra kết nối và bản ghi lỗi.")
+                run.update(state="stopped", message=message)
+                return
+            if done != len(batch):
+                run.update(state="stopped", message="Lô không tiến triển đầy đủ. Kiểm tra hàng chờ.")
+                return
+        run.update(state="completed")
+    except asyncio.CancelledError:
+        run.update(state="stopped", message="Tác vụ bị ngắt.")
+        raise
+    except Exception as exc:
+        invalidate_stats_cache()
+        logger.warning("SQL drain %s stopped (%s)", run["id"], type(exc).__name__)
+        run.update(state="stopped", message="Không thể hoàn tất lô. Kiểm tra nhật ký máy chủ.")
+
+
+async def finish_drain():
+    if draining():
+        await asyncio.shield(_drain_task)
+
+
 async def sync_pending_events(
     db: AsyncSession,
     limit: int = 500,
     force: bool = False,
+    *,
+    event_ids: list[int] | None = None,
 ) -> dict[str, Any]:
     """Push unsynced AccessEvent records to configured SQL Server."""
     from app.services import backup_service
+    if draining() and asyncio.current_task() is not _drain_task:
+        return {"status": "busy", "synced": 0, "failed": 0, "pending": 0}
     if backup_service.is_restore_in_progress():
         return {"status": "skipped", "synced": 0, "skipped_no_id": 0, "failed": 0, "pending": 0}
     async with _sync_lock:
+        if draining() and asyncio.current_task() is not _drain_task:
+            return {"status": "busy", "synced": 0, "failed": 0, "pending": 0}
         cfg = await get_or_create_config(db)
         if not cfg.enabled and not force:
             return {"status": "disabled", "synced": 0, "skipped_no_id": 0, "failed": 0, "pending": 0}
@@ -1300,6 +1405,8 @@ async def sync_pending_events(
             return {"status": "unconfigured", "synced": 0, "skipped_no_id": 0, "failed": 0, "error": "Chưa ánh xạ cột nào"}
 
         conds = _unsynced_filter(bool(cfg.only_valid_auth))
+        if event_ids is not None:
+            conds.append(AccessEvent.id.in_(event_ids))
         events = list((await db.execute(
             select(AccessEvent)
             .where(*conds)
@@ -1531,8 +1638,7 @@ async def _debounced_background_sync():
         if backup_service.is_restore_in_progress():
             return
         async with async_session_factory() as db:
-            res = await sync_pending_events(db, limit=1000)
-            await db.commit()
+            res = await sync_and_commit(db, limit=1000)
             if res.get("synced"):
                 logger.info("Realtime SQL Server sync pushed %d event(s)", res["synced"])
     except asyncio.CancelledError:

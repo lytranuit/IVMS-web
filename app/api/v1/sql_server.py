@@ -176,7 +176,9 @@ async def sync_now(
 ):
     limit = body.limit if body else 200
     force = body.force if body else True
-    res = await sql_server_service.sync_pending_events(db, limit=limit, force=force)
+    res = await sql_server_service.sync_and_commit(db, limit=limit, force=force)
+    if res["status"] == "busy":
+        raise HTTPException(409, "Đang đồng bộ tất cả. Xem tiến độ trên trang SQL Server.")
     await audit_service.log(
         db,
         current_user.username,
@@ -188,6 +190,17 @@ async def sync_now(
     )
     await db.commit()
     return res
+
+
+@router.post("/sync-all", dependencies=[Depends(require_csrf)])
+async def sync_all(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_role("ADMIN")),
+):
+    try:
+        return await sql_server_service.start_drain(db, current_user.username)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @router.get("/status")
@@ -202,6 +215,7 @@ async def get_status(
     base = str(request.base_url).rstrip("/")
     return {
         "stats": stats,
+        "drain": sql_server_service.drain_status(),
         "drivers": sql_server_service.detect_available_drivers(),
         "realtime": {
             **stream_info,

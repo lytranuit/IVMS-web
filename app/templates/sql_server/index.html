@@ -11,13 +11,29 @@
     <button class="btn btn-outline-secondary btn-sm" onclick="refreshStatus()"><i class="bi bi-arrow-clockwise"></i> Làm mới</button>
     {% if user_role == 'ADMIN' %}
     <button class="btn btn-outline-info btn-sm" id="btnTestConn" onclick="testConnection()"><i class="bi bi-plug"></i> Test Connection</button>
-    <button class="btn btn-outline-warning btn-sm" id="btnSyncNow" onclick="syncNow()"><i class="bi bi-send-check"></i> Đẩy bù sự kiện chưa đồng bộ</button>
+    <button class="btn btn-outline-warning btn-sm" id="btnSyncNow" onclick="syncNow()"><i class="bi bi-send-check"></i> Đẩy bù tối đa 500</button>
+    <button class="btn btn-success btn-sm" id="btnSyncAll" onclick="syncAll()"><i class="bi bi-send-check"></i> Đồng bộ tất cả</button>
     <button class="btn btn-primary btn-sm" id="btnSaveCfg" onclick="saveConfig()"><i class="bi bi-save"></i> Lưu cấu hình</button>
     {% endif %}
   </div>
 </div>
 
 <div id="pageAlert" class="alert d-none"></div>
+<section class="card mb-3" aria-label="Tiến độ đồng bộ SQL">
+  <div class="card-body py-3">
+    <div class="d-flex flex-wrap justify-content-between gap-2">
+      <strong id="drainState">Đồng bộ tất cả sang SQL Server</strong>
+      <span class="small text-muted" id="queueUpdated"></span>
+    </div>
+    <div id="drainProgress" hidden>
+      <div class="progress my-2" style="height:10px">
+        <div id="drainBar" class="progress-bar" role="progressbar" aria-label="Tỷ lệ đã xử lý" aria-valuemin="0" aria-valuemax="100"></div>
+      </div>
+      <div id="drainDetails" class="small" aria-live="polite"></div>
+    </div>
+    <div class="small text-muted mt-1">Chỉ xử lý hàng chờ SQL tại lúc bắt đầu. Có thể đóng trang khi đang chạy. Sự kiện mới được tính riêng.</div>
+  </div>
+</section>
 
 <!-- Summary stats -->
 <div class="row g-3 mb-3">
@@ -461,9 +477,52 @@ function renderDrivers(d){
   document.getElementById('driverBadges').textContent = parts.length ? parts.join(', ') : 'Chưa cài driver';
 }
 
+let startingDrain=false, sendingBatch=false, drainRunning=false, statusSeq=0, refreshTimer;
+function updateSyncButtons(){
+  for(const id of ['btnSyncAll','btnSyncNow']){
+    const btn=document.getElementById(id);
+    if(btn) btn.disabled=startingDrain||sendingBatch||drainRunning;
+  }
+}
+function renderDrain(run){
+  drainRunning=run?.state==='running';
+  updateSyncButtons();
+  document.getElementById('drainProgress').hidden=!run;
+  const state=document.getElementById('drainState');
+  if(!run){ state.textContent='Đồng bộ tất cả sang SQL Server'; return; }
+  const stopped=run.state==='stopped';
+  state.textContent='Đồng bộ tất cả · '+(drainRunning?'Đang chạy':stopped?'Đã dừng':run.total?'Hoàn tất':'Không có bản ghi chờ');
+  const percent=run.total?Math.floor(100*run.processed/run.total):100;
+  const bar=document.getElementById('drainBar');
+  bar.style.width=percent+'%';
+  bar.setAttribute('aria-valuenow',String(percent));
+  bar.className='progress-bar '+(stopped?'bg-danger':drainRunning?'progress-bar-striped progress-bar-animated':'bg-success');
+  document.getElementById('drainDetails').textContent=
+    'Đã xử lý '+run.processed+' / '+run.total+' ('+percent+'%) · Còn '+run.remaining+' · Lỗi '+run.failed+
+    ' · Bỏ qua do thiếu ID '+run.skipped_no_id+(run.message?' · '+run.message:'');
+}
+async function syncAll(){
+  if(startingDrain||sendingBatch||drainRunning) return;
+  startingDrain=true;
+  updateSyncButtons();
+  try{
+    const run=await api('/api/v1/sql-server/sync-all',{method:'POST'});
+    renderDrain(run);
+  }catch(e){ showAlert('Không thể xác nhận tác vụ: '+e.message,'danger'); }
+  finally{
+    startingDrain=false;
+    updateSyncButtons();
+    refreshStatus();
+  }
+}
 async function refreshStatus(){
+  const seq=++statusSeq;
+  clearTimeout(refreshTimer);
   try {
     const data = await api('/api/v1/sql-server/status');
+    if(seq!==statusSeq) return;
+    renderDrain(data.drain);
+    document.getElementById('queueUpdated').textContent='Cập nhật lúc '+new Date().toLocaleTimeString('vi-VN');
     const st = data.stats || {};
     document.getElementById('statSynced').textContent = st.synced_count ?? 0;
     document.getElementById('statPending').textContent = st.pending_count ?? 0;
@@ -549,7 +608,10 @@ async function refreshStatus(){
       errCard.classList.add('d-none');
     }
   } catch(e) {
+    if(seq===statusSeq) document.getElementById('queueUpdated').textContent='Chưa cập nhật được. Đang thử lại…';
     console.warn('Status refresh error:', e);
+  } finally {
+    if(seq===statusSeq) refreshTimer=setTimeout(refreshStatus,drainRunning?2000:10000);
   }
 }
 
@@ -621,6 +683,9 @@ async function createTableOnSql(){
 }
 
 async function syncNow(){
+  if(startingDrain||sendingBatch||drainRunning) return;
+  sendingBatch=true;
+  updateSyncButtons();
   const btn = document.getElementById('btnSyncNow');
   btn.disabled = true;
   btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Đang đẩy...';
@@ -636,8 +701,9 @@ async function syncNow(){
   } catch(e) {
     showAlert('Lỗi đẩy bù: ' + e.message, 'danger');
   }
-  btn.disabled = false;
-  btn.innerHTML = '<i class="bi bi-send-check"></i> Đẩy bù sự kiện chưa đồng bộ';
+  sendingBatch=false;
+  updateSyncButtons();
+  btn.innerHTML = '<i class="bi bi-send-check"></i> Đẩy bù tối đa 500';
 }
 
 loadConfig();
