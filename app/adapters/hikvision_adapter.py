@@ -3208,9 +3208,11 @@ class HikvisionAdapter(DeviceAdapter):
     ) -> list[dict]:
         events: list[dict] = []
         self.last_error = None
+        self.events_truncated = False
         try:
             caps = await self.get_event_capabilities()
             if self.auth_failed or not caps["supported"]:
+                self.last_error = self.last_error or "AcsEvent unavailable"
                 return []
             # Keep-Alive persistent connection + shared DigestAuth is used by default;
             # single-write fallback still activates automatically if an older firmware resets POSTs.
@@ -3302,17 +3304,34 @@ class HikvisionAdapter(DeviceAdapter):
                     break
                 data = load_event_json(text)
                 search = data.get("AcsEvent", data)
+                if not isinstance(search, dict) or not any(
+                    key in search for key in ("InfoList", "totalMatches", "numOfMatches")
+                ):
+                    raise ValueError("Malformed AcsEvent response")
                 page = search.get("InfoList", []) or []
                 if isinstance(page, dict):
                     page = [page]
+                if not isinstance(page, list) or not all(isinstance(row, dict) for row in page):
+                    raise ValueError("Invalid AcsEvent list")
+                if int(search.get("numOfMatches", len(page))) != len(page):
+                    raise ValueError("Inconsistent AcsEvent page length")
                 events.extend(page)
                 total = int(search.get("totalMatches") or 0)
                 state = search.get("responseStatusStrg", "")
                 position += len(page)
-                if len(events) >= limit:
+                state = str(state).strip().upper()
+                if state not in ("", "OK", "MORE", "NO MATCH", "NOMATCH"):
+                    raise ValueError("Unexpected AcsEvent search status")
+                more = total > position or (not total and state == "MORE")
+                if more and not page:
+                    raise ValueError("Incomplete AcsEvent page")
+                if len(events) >= limit or page_idx + 1 == effective_max_pages:
+                    self.events_truncated = more or len(events) > limit or (
+                        not total and not state and len(page) >= page_size
+                    )
                     events = events[:limit]
                     break
-                if _should_stop_pagination(page, state, total, position, page_size):
+                if not more and _should_stop_pagination(page, state, total, position, page_size):
                     break
         except Exception as e:
             self.last_error = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__

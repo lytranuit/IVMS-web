@@ -5,7 +5,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -26,7 +26,7 @@ ANY_ROLE = ("ADMIN", "HR", "VIEWER")
 
 
 class EventSyncIn(BaseModel):
-    hours: float = 24
+    hours: float = Field(default=24, ge=0.1, le=744, allow_inf_nan=False)
     device_id: int | None = None
     device_ids: list[int] | None = None
     start: str | None = None
@@ -134,17 +134,19 @@ async def sync_events(
     current_user: User = Depends(require_role("ADMIN")),
 ):
     payload = body or EventSyncIn()
-    hours = max(0.1, min(float(payload.hours or 24), 168.0))
+    hours = payload.hours
     device_ids = list(payload.device_ids or [])
     if payload.device_id:
         device_ids = [payload.device_id]
 
     start_dt = person_service.parse_datetime_input(payload.start) if payload.start else None
     end_dt = person_service.parse_datetime_input(payload.end) if payload.end else None
-    effective_end = ensure_aware_utc(end_dt) if end_dt is not None else (datetime.now(timezone.utc) + timedelta(minutes=5))
+    if (payload.start and start_dt is None) or (payload.end and end_dt is None):
+        raise HTTPException(422, "Invalid sync date")
+    effective_end = ensure_aware_utc(end_dt) if end_dt is not None else datetime.now(timezone.utc)
     effective_start = ensure_aware_utc(start_dt) if start_dt is not None else (effective_end - timedelta(hours=hours))
-    if effective_start >= effective_end:
-        effective_start = effective_end - timedelta(hours=hours)
+    if not timedelta(0) < effective_end - effective_start <= timedelta(hours=744):
+        raise HTTPException(422, "Sync interval must be positive and at most 744 hours")
 
     # Phase 1 (read-only): load target devices without acquiring a DB write lock
     devices = await event_service.load_sync_devices(db, device_ids=device_ids or None, active_only=True)

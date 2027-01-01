@@ -39,15 +39,19 @@ _last_polled_at_by_device: dict[int, datetime] = {}
 _last_poll_mono_by_device: dict[int, float] = {}
 _backfill_failures_by_device: dict[int, int] = {}
 _in_flight_device_ids: set[int] = set()
+# Retry a bounded prefix when the controller exhausts the page budget.
+_pending_ranges: dict[int, tuple[datetime, datetime]] = {}
 
 
 def reset_poll_watermarks(device_id: int | None = None) -> None:
     """Clear in-memory poller watermark(s) so the next poll runs a 24h backfill."""
     if device_id is None:
+        _pending_ranges.clear()
         _last_polled_at_by_device.clear()
         _last_poll_mono_by_device.clear()
         _backfill_failures_by_device.clear()
     else:
+        _pending_ranges.pop(device_id, None)
         _last_polled_at_by_device.pop(device_id, None)
         _last_poll_mono_by_device.pop(device_id, None)
         _backfill_failures_by_device.pop(device_id, None)
@@ -65,6 +69,9 @@ def _compute_poll_window(
         now_utc = now_utc.replace(tzinfo=timezone.utc)
     end = now_utc + timedelta(minutes=5)
     next_watermark = end - timedelta(minutes=5)
+    if device_id in _pending_ranges:
+        start, stop = _pending_ranges[device_id]
+        return start, stop, min(stop, now_utc), False
     last_polled = _last_polled_at_by_device.get(device_id)
     if last_polled is None:
         # Guard against an infinite 24h backfill death spiral on busy DS-K2604T controllers:
@@ -83,6 +90,31 @@ def _compute_poll_window(
         last_polled = last_polled.replace(tzinfo=timezone.utc)
     start = last_polled - timedelta(minutes=lookback_minutes)
     return start, end, next_watermark, False
+
+
+def _poll_error(adapter, device_id, start, end):
+    if getattr(adapter, "events_truncated", False):
+        start = start.replace(microsecond=0)
+        seconds = int((end - start).total_seconds())
+        if seconds < 1:
+            return "AcsEvent exceeds page budget within one second"
+        _pending_ranges[device_id] = (start, start + timedelta(seconds=seconds // 2))
+        return "AcsEvent page budget reached, retrying a smaller window"
+    return getattr(adapter, "last_error", None)
+
+
+def _committed_window(device_id, item):
+    # Only advance after SQLite commit. Catch up from the next inclusive second
+    # without re-reading the same dense lookback on every tick.
+    _last_polled_at_by_device[device_id] = item["next_watermark"]
+    if device_id in _pending_ranges and item["end"] < datetime.now(timezone.utc):
+        _pending_ranges[device_id] = (item["end"] + timedelta(seconds=1),
+                                      datetime.now(timezone.utc) + timedelta(minutes=5))
+        _last_poll_mono_by_device.pop(device_id, None)
+    else:
+        _pending_ranges.pop(device_id, None)
+        _last_poll_mono_by_device[device_id] = time.monotonic()
+    _backfill_failures_by_device.pop(device_id, None)
 
 
 async def _fetch_events_safe(
@@ -204,7 +236,7 @@ async def run_fast_poll_once(device_ids: list[int] | None = None) -> dict:
                             ),
                             timeout=25.0,
                         )
-                        err = getattr(adapter, "last_error", None)
+                        err = _poll_error(adapter, device.id, start, end)
                         auth_failed = bool(getattr(adapter, "auth_failed", False))
                         if not err and not auth_failed:
                             device_connection_manager.record_success(
@@ -260,12 +292,10 @@ async def run_fast_poll_once(device_ids: list[int] | None = None) -> dict:
                         )
                         synced = int(res.get("synced") or 0)
                         err = res.get("error")
-                        if not err:
-                            _last_polled_at_by_device[device.id] = item["next_watermark"]
-                            _last_poll_mono_by_device[device.id] = time.monotonic()
-                            _backfill_failures_by_device.pop(device.id, None)
                         if synced > 0 or err or item.get("auth_failed"):
                             await db.commit()
+                        if not err:
+                            _committed_window(device.id, item)
                         total_synced += synced
                         alert_stream.alert_stream_manager.record_fast_poll_result(
                             device.id, synced=synced, error=err
@@ -387,7 +417,7 @@ async def run_poll_once():
                             ),
                             timeout=60.0 if is_backfill else 30.0,
                         )
-                        err = getattr(adapter, "last_error", None)
+                        err = _poll_error(adapter, device.id, start, end)
                         auth_failed = bool(getattr(adapter, "auth_failed", False))
                         if not err and not auth_failed:
                             device_connection_manager.record_success(
@@ -445,15 +475,13 @@ async def run_poll_once():
                             prefetched_raw_401_body=item.get("raw_401_body"),
                             person_index=person_index,
                         )
+                        await db.commit()
                         if not res.get("error"):
-                            _last_polled_at_by_device[device.id] = item["next_watermark"]
-                            _last_poll_mono_by_device[device.id] = time.monotonic()
-                            _backfill_failures_by_device.pop(device.id, None)
+                            _committed_window(device.id, item)
                         elif item.get("is_backfill"):
                             _backfill_failures_by_device[device.id] = (
                                 _backfill_failures_by_device.get(device.id, 0) + 1
                             )
-                        await db.commit()
                         total_synced += res.get("synced", 0)
                         if res.get("error"):
                             logger.warning("Event sync %s: %s", device.name, res["error"])

@@ -6,11 +6,36 @@
   <h2 class="mb-0"><i class="bi bi-door-open"></i> Sự kiện truy cập</h2>
   <div class="d-flex gap-2">
     {% if user_role == 'ADMIN' %}
-    <button class="btn btn-primary btn-sm" id="btnSync" onclick="syncEvents()"><i class="bi bi-cloud-arrow-down"></i> Đồng bộ từ thiết bị</button>
+    <button class="btn btn-primary btn-sm" id="btnSync" onclick="openSync()"><i class="bi bi-cloud-arrow-down"></i> Đồng bộ từ thiết bị</button>
     {% endif %}
     <a class="btn btn-outline-secondary btn-sm" id="btnExport" href="/api/v1/events/export.csv" download><i class="bi bi-download"></i> Xuất CSV</a>
   </div>
 </div>
+{% if user_role == 'ADMIN' %}
+<dialog id="syncDialog" class="border-0 rounded shadow p-4" style="width:min(30rem,95vw)" aria-labelledby="syncTitle">
+  <form onsubmit="event.preventDefault(); syncEvents()">
+    <h3 id="syncTitle" class="h5">Đồng bộ từ thiết bị</h3>
+    <p id="syncScope" class="fw-semibold"></p>
+    <label class="form-label" for="syncMode">Khoảng đồng bộ</label>
+    <select id="syncMode" class="form-select mb-2" onchange="updateSync()">
+      <option value="24">24 giờ gần nhất</option>
+      <option value="168">7 ngày gần nhất (168 giờ)</option>
+      <option value="744">1 tháng gần nhất (31 ngày, 744 giờ)</option>
+      <option value="month">Chọn tháng theo lịch</option>
+      <option value="custom">Nhập số giờ (0,1–744)</option>
+      <option value="filters">Dùng thời gian trên bộ lọc</option>
+    </select>
+    <input id="syncHours" aria-label="Số giờ" type="number" min="0.1" max="744" step="any" value="24" oninput="updateSync()" class="form-control mb-2">
+    <input id="syncMonth" aria-label="Tháng cần đồng bộ" type="month" oninput="updateSync()" class="form-control mb-2">
+    <p id="syncRange" class="small" aria-live="polite"></p>
+    <p class="small text-muted">Khoảng dài có thể mất nhiều phút. Đồng bộ áp dụng cho mọi cửa của thiết bị đã chọn.</p>
+    <div class="d-flex justify-content-end gap-2">
+      <button type="button" class="btn btn-outline-secondary" onclick="document.getElementById('syncDialog').close()">Hủy</button>
+      <button id="syncConfirm" class="btn btn-primary" type="submit">Đồng bộ</button>
+    </div>
+  </form>
+</dialog>
+{% endif %}
 <div id="pageAlert" class="alert d-none"></div>
 
 <div class="card mb-3">
@@ -157,18 +182,55 @@ async function loadEvents(page){
     tbody.innerHTML='<tr><td colspan="9" class="text-danger text-center py-4">Lỗi: '+esc(e.message)+'</td></tr>';
   }
 }
+const syncEl=id=>document.getElementById(id);
+let syncNow;
+function openSync(){
+  const device=syncEl('fDevice');
+  syncEl('syncScope').textContent=device.selectedOptions[0].textContent;
+  syncNow=new Date();
+  syncNow.setMilliseconds(0);
+  syncEl('syncMode').value=(syncEl('fStart').value || syncEl('fEnd').value) ? 'filters' : '24';
+  syncEl('syncHours').value='24';
+  const prev=new Date(syncNow.getFullYear(),syncNow.getMonth()-1,1);
+  syncEl('syncMonth').value=prev.getFullYear()+'-'+String(prev.getMonth()+1).padStart(2,'0');
+  updateSync();
+  syncEl('syncDialog').showModal();
+}
+function updateSync(){
+  const mode=syncEl('syncMode').value;
+  const custom=syncEl('syncHours'), month=syncEl('syncMonth');
+  custom.hidden=custom.disabled=mode!=='custom';
+  month.hidden=month.disabled=mode!=='month';
+  let hours=Number(mode==='custom'?custom.value:mode);
+  let end=syncNow, start;
+  if(mode==='month'){
+    const [y,m]=month.value.split('-').map(Number);
+    start=new Date(y,m-1,1);
+    end=new Date(new Date(y,m,1).getTime()-1000);
+    hours=(end-start+1000)/3600000;
+  }else{
+    if(mode==='filters'){
+      hours=24;
+      if(syncEl('fEnd').value) end=new Date(syncEl('fEnd').value);
+      if(syncEl('fStart').value) start=new Date(syncEl('fStart').value);
+    }
+    if(!start) start=new Date(end.getTime()-hours*3600000);
+  }
+  const ok=hours>=0.1 && hours<=744 && end>start && end-start<=744*3600000;
+  syncEl('syncConfirm').disabled=!ok;
+  syncEl('syncRange').textContent=ok
+    ? start.toLocaleString('vi-VN')+' – '+end.toLocaleString('vi-VN')+' ('+Intl.DateTimeFormat().resolvedOptions().timeZone+')'
+    : 'Kiểm tra thời gian bắt đầu và kết thúc. Tối đa 744 giờ.';
+  if(!ok) return null;
+  const payload={hours,start:start.toISOString(),end:end.toISOString()};
+  if(syncEl('fDevice').value) payload.device_id=Number(syncEl('fDevice').value);
+  return payload;
+}
 async function syncEvents(){
-  const btn=document.getElementById('btnSync');
-  const devId=document.getElementById('fDevice').value;
-  const scopeLabel=devId ? 'thiết bị đang chọn' : 'tất cả thiết bị';
-  const hours=prompt('Đồng bộ sự kiện nhân sự ('+scopeLabel+') trong bao nhiêu giờ gần nhất? (tối đa 168)', '24');
-  if(hours===null) return;
-  const payload={hours:parseFloat(hours)||24};
-  if(devId) payload.device_id=parseInt(devId,10);
-  const startIso=toIso(document.getElementById('fStart').value);
-  const endIso=toIso(document.getElementById('fEnd').value);
-  if(startIso) payload.start=startIso;
-  if(endIso) payload.end=endIso;
+  const btn=syncEl('btnSync');
+  const payload=updateSync();
+  if(!payload || btn.disabled) return;
+  syncEl('syncDialog').close();
   btn.disabled=true; btn.innerHTML='<span class="spinner-border spinner-border-sm"></span> Đang đồng bộ...';
   try{
     const res=await api('/api/v1/events/sync',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
@@ -180,8 +242,10 @@ async function syncEvents(){
     if(noPerson>0) skipParts.push(noPerson+' sự kiện không có người');
     if(dups>0) skipParts.push(dups+' trùng lặp');
     if(skipParts.length) msg+=' (bỏ qua '+skipParts.join(', ')+')';
-    if(t.failed_devices>0) msg+=', '+t.failed_devices+' thiết bị lỗi';
-    showAlert(msg, t.failed_devices?'warning':'success');
+    if(t.failed_devices>0) msg+=', '+t.failed_devices+' thiết bị lỗi. Kiểm tra nhật ký và thử khoảng ngắn hơn.';
+    const busy=(res.devices||[]).filter(d=>d.status==='SKIPPED_BUSY').length;
+    if(busy) msg+=', '+busy+' thiết bị bận chưa được đồng bộ';
+    showAlert(msg, (t.failed_devices||busy)?'warning':'success');
     loadEvents(1);
   }catch(e){showAlert('Lỗi: '+e.message,'danger');}
   btn.disabled=false; btn.innerHTML='<i class="bi bi-cloud-arrow-down"></i> Đồng bộ từ thiết bị';

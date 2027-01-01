@@ -25,7 +25,7 @@ from app.models.person import Person, PersonCard
 logger = logging.getLogger("hik-access")
 
 SYNC_CONCURRENCY = 14
-SYNC_DEVICE_TIMEOUT_SECONDS = 60.0
+SYNC_DEVICE_TIMEOUT_SECONDS = 300.0
 _SQLITE_IN_CHUNK = 300
 # 40 rows x 22 columns = 880 bind parameters (< 999 legacy SQLite limit and << 32,766 modern limit)
 _INSERT_BATCH_SIZE = 40
@@ -773,6 +773,43 @@ async def ingest_raw_events_batch(
     }
 
 
+async def fetch_manual_window(adapter, start, end, timeout=SYNC_DEVICE_TIMEOUT_SECONDS):
+    """Read inclusive AC seconds. Keep polling and its watermarks independent."""
+    if not timedelta(0) < end - start <= timedelta(hours=744):
+        raise ValueError("Invalid manual sync interval")
+    cursor = start.replace(microsecond=0)
+    end = end.replace(microsecond=0)
+    result = []
+    while cursor <= end:
+        stop = min(end, cursor + timedelta(days=1) - timedelta(seconds=1))
+        if stop + timedelta(seconds=1) == end:
+            stop = end
+        while True:
+            try:
+                page = await asyncio.wait_for(
+                    adapter.fetch_events_raw(start_time=cursor, end_time=stop),
+                    timeout=timeout,
+                )
+            except asyncio.TimeoutError as exc:
+                # Split a dense day once it exceeds the per-search timeout.
+                if stop - cursor < timedelta(hours=1) or timeout < SYNC_DEVICE_TIMEOUT_SECONDS:
+                    raise RuntimeError(f"AC timeout at {cursor.isoformat()} after {timeout}s") from exc
+                stop = cursor + timedelta(seconds=int((stop - cursor).total_seconds()) // 2)
+                continue
+            if getattr(adapter, "auth_failed", False) or getattr(adapter, "last_error", None):
+                return []
+            # The adapter caps one search at 5000. Retry a smaller interval
+            # without accepting the truncated prefix or advancing the cursor.
+            if not getattr(adapter, "events_truncated", len(page) >= 5000):
+                break
+            if stop == cursor:
+                raise ValueError("AC limit reached within one second")
+            stop = cursor + timedelta(seconds=int((stop - cursor).total_seconds()) // 2)
+        result.extend(page)
+        cursor = stop + timedelta(seconds=1)
+    return result
+
+
 async def sync_device_events(db: AsyncSession, device: Device, hours: float = 24,
                              start_time: datetime | None = None,
                              end_time: datetime | None = None,
@@ -799,7 +836,7 @@ async def sync_device_events(db: AsyncSession, device: Device, hours: float = 24
         }
 
     if end_time is None:
-        end_time = datetime.now(timezone.utc) + timedelta(minutes=5)
+        end_time = datetime.now(timezone.utc)
     if start_time is None:
         start_time = end_time - timedelta(hours=hours)
     synced = 0
@@ -816,7 +853,7 @@ async def sync_device_events(db: AsyncSession, device: Device, hours: float = 24
             fetch_error = prefetched_error
         else:
             adapter = adapter_for_device(device)
-            raw_events = await adapter.fetch_events_raw(start_time=start_time, end_time=end_time)
+            raw_events = await fetch_manual_window(adapter, start_time, end_time)
             auth_failed = bool(getattr(adapter, "auth_failed", False))
             fetch_error = getattr(adapter, "last_error", None)
 
@@ -949,9 +986,8 @@ async def fetch_devices_events_concurrent(
                 adapter = None
                 try:
                     adapter = adapter_for_device(device)
-                    raw_events = await asyncio.wait_for(
-                        adapter.fetch_events_raw(start_time=start_time, end_time=end_time),
-                        timeout=per_device_timeout,
+                    raw_events = await fetch_manual_window(
+                        adapter, start_time, end_time, per_device_timeout,
                     )
                     return {
                         "device": device,
